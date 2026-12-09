@@ -1,6 +1,10 @@
 # DeepSeek-V4.1-Flash-1017 on 4× NVIDIA DGX Spark (Pico v2 `spark-max`)
 
 <p align="center">
+  <img src="assets/deepseek-4x-spark-retina-card.png" alt="DeepSeek-V4.1-Flash-1017 on 4x NVIDIA DGX Spark (Pico v2 spark-max Wave 12 Final) — 90.02/100 OpenLLMs IQ v1, 96.67% AIME, 90.40% GPQA, 99.39% HE, 1,677 tok/s Peak (126 Slots), 1M Context (0.289s Cached, 0 Swap), Bit-Exact CERT=2" width="100%" />
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1017-0f172a?style=flat-square&labelColor=000000" alt="Model">
   <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
   <img src="https://img.shields.io/badge/IQ%20Index%20v1-90.02%2F100%20max%20%7C%2088.11%20low-7c3aed?style=flat-square&labelColor=000000" alt="OpenLLMs IQ">
