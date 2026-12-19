@@ -1074,19 +1074,81 @@ class Server {
     trim_hist(keep);
   }
   // A request's session (or a fork's base) that was spilled comes back to the store before its plan
-  // sees it. The slots' sessions stay where they are (every command pins them).
-  void unspill(const fe::SubmitHeader& h) {
-    Session* x = find(h.session_id);
+  // sees it. The slots' sessions stay where they are (every command pins them). MFlashKV-inspired
+  // partial unspill (DSGB10_PARTIAL_UNSPILL=1, default): inspect the common prefix before touching SSD
+  // — skip disk reads completely on cold starts, and trim discarded tail pages on disk before reading
+  // when continuing an own session from an earlier snapshot.
+  void unspill(const fe::SubmitHeader& h, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans,
+               bool allow_drop) {
+    Session* S = find(h.session_id);
+    Session* x = S;
     uint64_t id = h.session_id;
     if (!x && h.base_session_id) x = find(h.base_session_id), id = h.base_session_id;
     if (!x) return;
     const model::Model::StateInfo si = m_.state_info(x->h);
     if (!si.on_disk) return;
+    static const bool partial_on = [] {
+      const char* e = std::getenv("DSGB10_PARTIAL_UNSPILL");
+      return !e || !*e || std::atoi(e) != 0;
+    }();
+    size_t read_bytes = si.disk_bytes;
+    if (partial_on) {
+      const int n = (int)prompt.size();
+      const uint32_t h_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
+      const bool reuse_src = (x->mode_flags == h_mode);  // engine-side mode isolation
+      int p = reuse_src ? std::min(lcp(x->hist, prompt), std::max(0, n - 1)) : 0;
+      // Wave 11E: collision-free vision prefix guard — clamp common prefix before any differing image span
+      if (reuse_src && (!x->img_spans.empty() || !spans.empty())) {
+        const size_t ncmp = std::max(x->img_spans.size(), spans.size());
+        for (size_t k = 0; k < ncmp; ++k) {
+          const bool ha = k < x->img_spans.size(), hb = k < spans.size();
+          if (ha && hb && x->img_spans[k].start == spans[k].start &&
+              x->img_spans[k].rows == spans[k].rows && x->img_spans[k].hash == spans[k].hash)
+            continue;
+          int cut = p;
+          if (ha) cut = std::min(cut, (int)x->img_spans[k].start);
+          if (hb) cut = std::min(cut, (int)spans[k].start);
+          p = std::max(0, cut);
+          break;
+        }
+        for (const fe::ImageSpan& sp : spans)
+          if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
+      }
+      const Plan pre_pl = reuse_src ? choose(*x, false, p, n) : Plan{};
+      if (pre_pl.how == kCold) {
+        if (!allow_drop) return;  // leave go() to validate and drop cleanly
+        if (x == S) {
+          state({{kStDrop, x->h, 0, 0}});
+          x->pe_snap = -1;
+          x->tail_snap = -1;
+          x->enc_snaps.clear();
+        }
+        std::printf("serve: session %016llx cold-skip disk unspill (%.1f MiB skipped, common prefix %d)\n",
+                    (unsigned long long)id, si.disk_bytes / 1048576.0, p);
+        return;
+      }
+      if (allow_drop && x == S && pre_pl.how == kSnap) {
+        const int drop_at = std::max(pre_pl.q, pre_pl.snap);
+        if (drop_at < si.saved || si.end_pos > drop_at) {
+          state({{kStDrop, x->h, drop_at, 0}});
+          if (x->pe_snap > drop_at) x->pe_snap = -1;
+          if (x->tail_snap > drop_at) x->tail_snap = -1;
+          x->enc_snaps.erase(std::remove_if(x->enc_snaps.begin(), x->enc_snaps.end(),
+                                            [drop_at](int e) { return e > drop_at; }),
+                             x->enc_snaps.end());
+          const model::Model::StateInfo si2 = m_.state_info(x->h);
+          read_bytes = si2.disk_bytes;
+          std::printf("serve: session %016llx partial unspill <= %d of %zu positions (%.1f -> %.1f MiB)\n",
+                      (unsigned long long)id, drop_at, x->hist.size(), si.disk_bytes / 1048576.0,
+                      read_bytes / 1048576.0);
+        }
+      }
+    }
     const double t0 = now_s();
     state({{kStUnspill, x->h, 0, 0}});
     m_.drain();
     std::printf("serve: session %016llx back from disk: %.1f MiB, %zu positions, in %.1f ms\n", (unsigned long long)id,
-                si.disk_bytes / 1048576.0, x->hist.size(), 1e3 * (now_s() - t0));
+                read_bytes / 1048576.0, x->hist.size(), 1e3 * (now_s() - t0));
     forget_evicted();
   }
 
@@ -1218,7 +1280,7 @@ class Server {
         const Request& rq = ready_[i];
         const int n = (int)rq.prompt.size();
         if (n < 1 || n > kBatchWarmMaxCtx || !rq.spans.empty() || Io::cancelled(rq)) continue;
-        unspill(rq.h);
+        unspill(rq.h, rq.prompt, rq.spans, false);
         if (Session* ex = find(rq.h.session_id)) {
           if (!flying_.count(rq.h.session_id) && ex->slot >= 0 && fits(ex->slot, need_clamped(rq)))
             own_res[ex->slot] = 1;
@@ -1809,7 +1871,7 @@ class Server {
     Turn resumed;
     Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
     forget_evicted();
-    unspill(h);
+    unspill(h, prompt, f.rq.spans, true);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);

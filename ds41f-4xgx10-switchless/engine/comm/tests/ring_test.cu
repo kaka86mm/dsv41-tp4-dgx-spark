@@ -897,8 +897,8 @@ void print_trace(Ring& ring, int n) {
     a[0].push_back(d(last));
     a[1].push_back(d(std::max(r.arrive[comm::kWaitPrevA], r.arrive[comm::kWaitPrevB])));
     a[2].push_back(d(std::max(r.arrive[comm::kWaitNextA], r.arrive[comm::kWaitNextB])));
-    a[3].push_back(d(r.arrive[comm::kWaitOpp0]));
-    a[4].push_back(d(r.arrive[comm::kWaitOpp1]));
+    a[3].push_back(std::max(d(r.arrive[comm::kWaitOpp0a]), d(r.arrive[comm::kWaitOpp0b])));
+    a[4].push_back(std::max(d(r.arrive[comm::kWaitOpp1a]), d(r.arrive[comm::kWaitOpp1b])));
     a[5].push_back(d(r.relay[0]));
     a[6].push_back(d(r.relay[1]));
     if (t[s + 1].post) a[7].push_back(((double)t[s + 1].post - (double)last) / 1000.0);

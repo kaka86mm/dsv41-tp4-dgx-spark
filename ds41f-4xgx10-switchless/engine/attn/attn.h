@@ -62,6 +62,8 @@ struct IndexKeys {       // the indexer keys of the same entries
 // ---- q / kv preparation -------------------------------------------------------------------------
 // RMSNorm(1280) of wq_a's output: qr = q_norm(qa). bf16 in and out.
 void q_norm(const uint16_t* qa, const uint16_t* w, uint16_t* qr, int rows, cudaStream_t s);
+// Fused q_norm + act_quant (bit-exact with q_norm followed by dsk::act_quant; zero qr DRAM traffic).
+void q_norm_act_quant(const uint16_t* qa, const uint16_t* w, uint8_t* qq, uint8_t* qs, int rows, cudaStream_t s);
 // RoPE on the last 64 dims of each of `heads` heads of width `dim`, in place (bf16), at pos[row].
 // The attention kernels fuse this; it is exposed for tests and for the DSpark path.
 void rope_rows(uint16_t* x, int rows, int heads, int dim, const int* pos, const float2* table,

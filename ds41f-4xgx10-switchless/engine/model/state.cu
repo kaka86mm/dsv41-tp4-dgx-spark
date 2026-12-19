@@ -492,14 +492,15 @@ void Model::Impl::state_unspill(int h) {
   const double t1 = wall_s();
   size_t got = 0;
   std::vector<size_t> back;  // the file offsets of the blocks that came back
-  const auto read = [&](uint8_t* dst, size_t bytes, size_t off) {
-    s.disk->read(dst, bytes, off, st);
-    sum_block(dst, bytes, s.disk->sum(off, true), st);
+  std::vector<SpillFile::ReadReq> reqs;
+  const auto enqueue_read = [&](uint8_t* dst, size_t bytes, size_t off) {
+    reqs.push_back(SpillFile::ReadReq{dst, bytes, off});
     back.push_back(off);
     got += Pool::round(bytes);
   };
   // Load into locals and commit only if every needed block fits: on an allocation failure the partially
   // loaded RAM copies are freed and the whole disk image stays intact (never destroy a spilled session).
+  // No disk read is queued until every block has been allocated.
   const int saved0 = ss.saved, end_pos0 = ss.end_pos;
   bool all_loaded = true;
   std::vector<uint8_t*> loaded_pages;
@@ -513,8 +514,8 @@ void Model::Impl::state_unspill(int h) {
       all_loaded = false;
       break;
     }
-    read(p, kPageBytes, ss.dpages[i]);
     loaded_pages.push_back(p);
+    enqueue_read(p, kPageBytes, ss.dpages[i]);
   }
   const int loaded_saved = std::min(saved0, (int)loaded_pages.size() * kPagePos);
   if (all_loaded && ss.dend != Pool::kNone && end_pos0 <= loaded_saved) {
@@ -522,8 +523,8 @@ void Model::Impl::state_unspill(int h) {
     if (!loaded_end) {
       all_loaded = false;
     } else {
-      read(loaded_end, end_bytes(sp), ss.dend);
       loaded_end_pos = end_pos0;
+      enqueue_read(loaded_end, end_bytes(sp), ss.dend);
     }
   }
   if (all_loaded) {
@@ -534,8 +535,8 @@ void Model::Impl::state_unspill(int h) {
         all_loaded = false;
         break;
       }
-      read(b, snap_bytes(sp), i->second);
       loaded_snaps.emplace(i->first, b);
+      enqueue_read(b, snap_bytes(sp), i->second);
     }
   }
   s.pinned.pop_back();
@@ -548,11 +549,18 @@ void Model::Impl::state_unspill(int h) {
                 "(%zu of %zu blocks loaded)\n", rank, h, loaded_pages.size(), ss.dpages.size());
     return;
   }
-  ss.pages = std::move(loaded_pages);
-  ss.saved = loaded_saved;
-  ss.end = loaded_end;
-  ss.end_pos = loaded_end ? loaded_end_pos : -1;
-  ss.snaps = std::move(loaded_snaps);
+  struct ReadSumCtx {
+    SpillFile* disk;
+    const SpillFile::ReadReq* reqs;
+    cudaStream_t st;
+  } rctx{s.disk.get(), reqs.data(), st};
+  s.disk->read_batch(
+      reqs.data(), reqs.size(), st,
+      [](void* p, size_t i) {
+        auto* c = static_cast<ReadSumCtx*>(p);
+        sum_block(static_cast<uint8_t*>(c->reqs[i].dst), c->reqs[i].bytes, c->disk->sum(c->reqs[i].off, true), c->st);
+      },
+      &rctx);
   CUDA_CHECK(cudaStreamSynchronize(st));
   const double t2 = wall_s();
   size_t bad = 0;
@@ -562,13 +570,18 @@ void Model::Impl::state_unspill(int h) {
   if (bad)
     die("state: session %d: %zu of %zu spilled blocks corrupted on rank %d (kept=%d)", h, bad, back.size(), rank,
         (int)ss.kept);
+  ss.pages = std::move(loaded_pages);
+  ss.saved = loaded_saved;
+  ss.end = loaded_end;
+  ss.end_pos = loaded_end ? loaded_end_pos : -1;
+  ss.snaps = std::move(loaded_snaps);
   ss.kept = false;
   disk_release(s, ss, sp);
   ss.disk = false;
   if (rank == 0)
-    std::printf("state: session %d back from disk: %.1f MiB in %.1f ms (%.2f GB/s; %.1f ms waiting for its writes; "
+    std::printf("state: session %d back from disk: %.1f MiB in %.1f ms (%.2f GB/s%s; %.1f ms waiting for its writes; "
                 "%zu blocks checked, %016llx)\n", h, got / 1048576.0, 1e3 * (t2 - t0), got / std::max(1e-9, t2 - t1) / 1e9,
-                1e3 * (t1 - t0), back.size(), (unsigned long long)fp);
+                s.disk->using_uring() ? ", io_uring" : "", 1e3 * (t1 - t0), back.size(), (unsigned long long)fp);
 }
 
 namespace {

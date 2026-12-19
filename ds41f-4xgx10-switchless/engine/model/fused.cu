@@ -551,7 +551,14 @@ void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, b
   if (R < 1 || R > kMaxRows) die("allreduce_bulk_hc: %d rows", R);
   const bool wire_bf16 = !f32 || bf16_wire;
   const size_t nbytes = (size_t)R * kDim * (wire_bf16 ? 2 : 4);
-  const uint32_t chunk = wire_bf16 ? (ch.cap & ~63u) : (ch.cap & ~127u);
+  static const uint32_t env_chunk = [] {
+    const char* e = getenv("DSGB10_BULK_CHUNK");
+    return (e && *e) ? (uint32_t)std::strtoul(e, nullptr, 0) : 0u;
+  }();
+  const uint32_t mask = wire_bf16 ? 63u : 127u;
+  const uint32_t raw_cap = (env_chunk && env_chunk < ch.cap) ? env_chunk : ch.cap;
+  uint32_t chunk = raw_cap & ~mask;
+  if (chunk < 128u) chunk = ch.cap & ~mask;
   const uint8_t* p = static_cast<const uint8_t*>(part);
   const uint16_t* r = reinterpret_cast<const uint16_t*>(res);
   uint16_t* st_o = reinterpret_cast<uint16_t*>(stream);
@@ -681,7 +688,14 @@ void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool 
   const size_t nbytes = (size_t)R * cols * (wire_bf16 ? 2 : 4);
   if (nbytes % (wire_bf16 ? 64 : 128))
     die("allreduce_bulk_hc_strip: unaligned nbytes=%zu (R=%d cols=%d)", nbytes, R, cols);
-  const uint32_t chunk = wire_bf16 ? (ch.cap & ~63u) : (ch.cap & ~127u);
+  static const uint32_t env_chunk = [] {
+    const char* e = getenv("DSGB10_BULK_CHUNK");
+    return (e && *e) ? (uint32_t)std::strtoul(e, nullptr, 0) : 0u;
+  }();
+  const uint32_t mask = wire_bf16 ? 63u : 127u;
+  const uint32_t raw_cap = (env_chunk && env_chunk < ch.cap) ? env_chunk : ch.cap;
+  uint32_t chunk = raw_cap & ~mask;
+  if (chunk < 128u) chunk = ch.cap & ~mask;
   const int part_col0 = (part_stride == kDim) ? col0 : 0;
   const uint8_t* p = static_cast<const uint8_t*>(part);
   const uint16_t* r = reinterpret_cast<const uint16_t*>(res);

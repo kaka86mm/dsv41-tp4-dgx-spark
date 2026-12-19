@@ -4605,6 +4605,236 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs(comm::DevChannel ch, Strip
   comm::finish_grid(ch, s0 + npieces - 1);
 }
 
+
+// Wave-5 PACK_V2: high-BW warp-per-2-rows pack + 2x ILP hoisted 4-rank RS reduce (DSGB10_PF_PACK_V2=7),
+// bit-exact with k_moe_strip_rs for kBf16Strip/kBf16Wire/shout/sh_sub/zero_on_consume. Each warp handles 64
+// consecutive 16-byte send units (two 512B bursts, i.e. two 256-col rows), with power-of-two shift/mask
+// replacing integer div/mod and STG.EF stores for the single-use send buffer.
+template <bool kBf16Strip, bool kBf16Wire, bool kZero, bool POW2>
+__global__ void __launch_bounds__(256) k_moe_strip_rs_v2(comm::DevChannel ch, StripRsArgs a, uint32_t piece) {
+  const uint64_t pol_ef = l2_policy(1);
+  const uint64_t s0 = comm::next_seq(ch);
+  const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  const int lane = threadIdx.x & 31;
+  const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int nwarps = (gridDim.x * blockDim.x) >> 5;
+  constexpr size_t kElemB = kBf16Wire ? 2 : 4;
+  constexpr int kGroup = kBf16Wire ? 8 : 4;  // elements in one 16-byte wire unit
+  const int colsG = a.cols / kGroup;
+  const int cshift = __ffs(colsG) - 1;
+  const int cmask = colsG - 1;
+  const size_t qbytes = (size_t)a.rq * a.cols * kElemB, npieces = (qbytes + piece - 1) / piece;
+  const size_t pl_full = piece / 16;
+  auto len = [&](size_t i) { return (uint32_t)(qbytes - i * piece < piece ? qbytes - i * piece : piece); };
+  auto copy = [&](size_t i, uint64_t s) {
+    const uint32_t pl = len(i) / 16;
+    uint4* sb = reinterpret_cast<uint4*>(comm::send_buf(ch, s));
+    const size_t base_u = i * pl_full;
+    if constexpr (kBf16Strip && kBf16Wire) {
+      if (!a.shout) {
+        // Pure contiguous streaming copy: quarter k of y_strip [M][cols] is contiguous in memory.
+        const size_t q_u4 = (size_t)a.rq * (a.cols / 8);
+        const size_t max_u4 = (size_t)a.M * (a.cols / 8);
+        uint4* ys = reinterpret_cast<uint4*>(const_cast<void*>(a.y_strip));
+        const bool aligned128 = ((reinterpret_cast<uintptr_t>(ys) & 127u) == 0);
+        for (int k = 0; k < 4; ++k) {
+          uint4* dstk = sb + (size_t)k * pl;
+          const size_t base = (size_t)k * q_u4 + base_u;
+          for (uint32_t jb = (uint32_t)warp_g * 64; jb < pl; jb += (uint32_t)nwarps * 64) {
+            for (int u = 0; u < 2; ++u) {
+              const uint32_t j = jb + u * 32 + lane;
+              if (j >= pl) continue;
+              const size_t idx = base + j;
+              uint4 outv = make_uint4(0, 0, 0, 0);
+              if (idx < max_u4) {
+                outv = kZero ? ys[idx] : __ldcs(ys + idx);
+                if constexpr (kZero) {
+                  stg128<true>(ys + idx, make_uint4(0, 0, 0, 0), pol_ef);
+                } else {
+                  __syncwarp(__activemask());
+                  if (aligned128 && (lane & 7) == 0)
+                    asm volatile("discard.global.L2 [%0], 128;" ::"l"(ys + idx) : "memory");
+                }
+              }
+              stg128<true>(dstk + j, outv, pol_ef);
+            }
+          }
+        }
+        return;
+      }
+    }
+    for (int k = 0; k < 4; ++k) {
+      uint4* dstk = sb + (size_t)k * pl;
+      for (uint32_t jb = (uint32_t)warp_g * 64; jb < pl; jb += (uint32_t)nwarps * 64) {
+        for (int u = 0; u < 2; ++u) {
+          const uint32_t j = jb + u * 32 + lane;
+          if (j >= pl) continue;
+          const size_t uu = base_u + j;
+          int r, cg;
+          if constexpr (POW2) {
+            r = (int)(uu >> cshift);
+            cg = (int)(uu & cmask);
+          } else {
+            r = (int)(uu / colsG);
+            cg = (int)(uu % colsG);
+          }
+          const int m = k * a.rq + r;
+          const int col = a.c0 + cg * kGroup;
+          uint4 outv = make_uint4(0, 0, 0, 0);
+          if (m < a.M) {
+            if constexpr (kBf16Strip && kBf16Wire) {
+              uint4* yp = reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(const_cast<void*>(a.y_strip)) +
+                                                   (size_t)m * a.cols + cg * 8);
+              outv = kZero ? *yp : __ldcs(yp);
+              if constexpr (kZero) *yp = make_uint4(0, 0, 0, 0);
+              const uint4 sv = __ldcs(reinterpret_cast<const uint4*>(a.shout + (size_t)m * kDimP + col));
+              outv = make_uint4(pack_bf16x2(bf16_lo(outv.x) + bf16_lo(sv.x), bf16_hi(outv.x) + bf16_hi(sv.x)),
+                                pack_bf16x2(bf16_lo(outv.y) + bf16_lo(sv.y), bf16_hi(outv.y) + bf16_hi(sv.y)),
+                                pack_bf16x2(bf16_lo(outv.z) + bf16_lo(sv.z), bf16_hi(outv.z) + bf16_hi(sv.z)),
+                                pack_bf16x2(bf16_lo(outv.w) + bf16_lo(sv.w), bf16_hi(outv.w) + bf16_hi(sv.w)));
+            } else if constexpr (kBf16Strip && !kBf16Wire) {
+              uint2* yp = reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(const_cast<void*>(a.y_strip)) +
+                                                   (size_t)m * a.cols + cg * 4);
+              const uint2 v = kZero ? *yp : __ldcs(yp);
+              if constexpr (kZero) *yp = make_uint2(0, 0);
+              float f0 = bf16_lo(v.x), f1 = bf16_hi(v.x), f2 = bf16_lo(v.y), f3 = bf16_hi(v.y);
+              if (a.shout) {
+                const uint2 sv = __ldcs(reinterpret_cast<const uint2*>(a.shout + (size_t)m * kDimP + col));
+                f0 += bf16_lo(sv.x), f1 += bf16_hi(sv.x), f2 += bf16_lo(sv.y), f3 += bf16_hi(sv.y);
+              }
+              outv = make_uint4(__float_as_uint(f0), __float_as_uint(f1), __float_as_uint(f2), __float_as_uint(f3));
+            } else if constexpr (!kBf16Strip && !kBf16Wire) {
+              uint4* yp = reinterpret_cast<uint4*>(static_cast<float*>(const_cast<void*>(a.y_strip)) +
+                                                   (size_t)m * a.cols + cg * 4);
+              outv = kZero ? *yp : __ldcs(yp);
+              if constexpr (kZero) *yp = make_uint4(0, 0, 0, 0);
+              if (a.shout) {
+                const uint2 sv = __ldcs(reinterpret_cast<const uint2*>(a.shout + (size_t)m * kDimP + col));
+                float f0 = __uint_as_float(outv.x) + bf16_lo(sv.x);
+                float f1 = __uint_as_float(outv.y) + bf16_hi(sv.x);
+                float f2 = __uint_as_float(outv.z) + bf16_lo(sv.y);
+                float f3 = __uint_as_float(outv.w) + bf16_hi(sv.y);
+                outv = make_uint4(__float_as_uint(f0), __float_as_uint(f1), __float_as_uint(f2), __float_as_uint(f3));
+              }
+            } else {
+              uint4* yp0 = reinterpret_cast<uint4*>(static_cast<float*>(const_cast<void*>(a.y_strip)) +
+                                                    (size_t)m * a.cols + cg * 8);
+              const uint4 v0 = kZero ? yp0[0] : __ldcs(yp0);
+              const uint4 v1 = kZero ? yp0[1] : __ldcs(yp0 + 1);
+              if constexpr (kZero) {
+                yp0[0] = make_uint4(0, 0, 0, 0);
+                yp0[1] = make_uint4(0, 0, 0, 0);
+              }
+              float f[8] = {__uint_as_float(v0.x), __uint_as_float(v0.y), __uint_as_float(v0.z), __uint_as_float(v0.w),
+                            __uint_as_float(v1.x), __uint_as_float(v1.y), __uint_as_float(v1.z), __uint_as_float(v1.w)};
+              if (a.shout) {
+                const uint4 sv = __ldcs(reinterpret_cast<const uint4*>(a.shout + (size_t)m * kDimP + col));
+                f[0] += bf16_lo(sv.x), f[1] += bf16_hi(sv.x), f[2] += bf16_lo(sv.y), f[3] += bf16_hi(sv.y);
+                f[4] += bf16_lo(sv.z), f[5] += bf16_hi(sv.z), f[6] += bf16_lo(sv.w), f[7] += bf16_hi(sv.w);
+              }
+              outv = make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]), pack_bf16x2(f[4], f[5]),
+                                pack_bf16x2(f[6], f[7]));
+            }
+          }
+          stg128<true>(dstk + j, outv, pol_ef);
+        }
+      }
+    }
+  };
+  copy(0, s0);
+  comm::post_grid(ch, s0, 4 * len(0), comm::kOpReduceScatter);
+  if (npieces > 1) copy(1, s0 + 1);
+  for (size_t i = 0; i < npieces; i++) {
+    const uint64_t s = s0 + i;
+    comm::wait_all(ch, s);
+    if (i + 1 < npieces) comm::post_grid(ch, s + 1, 4 * len(i + 1), comm::kOpReduceScatter);
+    const uint32_t pl = len(i) / 16;
+    const size_t qoff = (size_t)ch.rank * pl * 16;
+    const uint8_t* p0 = comm::src(ch, s, 0) + qoff;
+    const uint8_t* p1 = comm::src(ch, s, 1) + qoff;
+    const uint8_t* p2 = comm::src(ch, s, 2) + qoff;
+    const uint8_t* p3 = comm::src(ch, s, 3) + qoff;
+    const size_t base_u = i * pl_full;
+    auto emit = [&](uint32_t j, uint4 v0, uint4 v1, uint4 v2, uint4 v3) {
+      const size_t uu = base_u + j;
+      int r, cg;
+      if constexpr (POW2) {
+        r = (int)(uu >> cshift);
+        cg = (int)(uu & cmask);
+      } else {
+        r = (int)(uu / colsG);
+        cg = (int)(uu % colsG);
+      }
+      const int col = a.c0 + cg * kGroup;
+      if constexpr (!kBf16Wire) {
+        float f0 = __uint_as_float(v0.x), f1 = __uint_as_float(v0.y), f2 = __uint_as_float(v0.z),
+              f3 = __uint_as_float(v0.w);
+        f0 += __uint_as_float(v1.x), f1 += __uint_as_float(v1.y), f2 += __uint_as_float(v1.z),
+            f3 += __uint_as_float(v1.w);
+        f0 += __uint_as_float(v2.x), f1 += __uint_as_float(v2.y), f2 += __uint_as_float(v2.z),
+            f3 += __uint_as_float(v2.w);
+        f0 += __uint_as_float(v3.x), f1 += __uint_as_float(v3.y), f2 += __uint_as_float(v3.z),
+            f3 += __uint_as_float(v3.w);
+        if (a.sh_sub) {
+          const uint2 sv = *reinterpret_cast<const uint2*>(a.sh_sub + (size_t)r * a.ld_out + col);
+          f0 += bf16_lo(sv.x), f1 += bf16_hi(sv.x), f2 += bf16_lo(sv.y), f3 += bf16_hi(sv.y);
+        }
+        *reinterpret_cast<uint2*>(a.out + (size_t)r * a.ld_out + col) =
+            make_uint2(pack_bf16x2(f0, f1), pack_bf16x2(f2, f3));
+      } else {
+        float f[8];
+        comm::bf16x8_to_f32(v0, f);
+        {
+          float t[8];
+          comm::bf16x8_to_f32(v1, t);
+#pragma unroll
+          for (int q = 0; q < 8; ++q) f[q] += t[q];
+        }
+        {
+          float t[8];
+          comm::bf16x8_to_f32(v2, t);
+#pragma unroll
+          for (int q = 0; q < 8; ++q) f[q] += t[q];
+        }
+        {
+          float t[8];
+          comm::bf16x8_to_f32(v3, t);
+#pragma unroll
+          for (int q = 0; q < 8; ++q) f[q] += t[q];
+        }
+        if (a.sh_sub) {
+          const uint4 sv = *reinterpret_cast<const uint4*>(a.sh_sub + (size_t)r * a.ld_out + col);
+          f[0] += bf16_lo(sv.x), f[1] += bf16_hi(sv.x), f[2] += bf16_lo(sv.y), f[3] += bf16_hi(sv.y);
+          f[4] += bf16_lo(sv.z), f[5] += bf16_hi(sv.z), f[6] += bf16_lo(sv.w), f[7] += bf16_hi(sv.w);
+        }
+        *reinterpret_cast<uint4*>(a.out + (size_t)r * a.ld_out + col) =
+            make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]), pack_bf16x2(f[4], f[5]),
+                       pack_bf16x2(f[6], f[7]));
+      }
+    };
+    uint32_t j = t0;
+    for (; j + stride < pl; j += 2 * stride) {
+      const size_t j1 = j + stride;
+      const size_t o0 = (size_t)j * 16, o1 = j1 * 16;
+      const uint4 a0 = comm::ld_cv16(p0 + o0), a1 = comm::ld_cv16(p1 + o0), a2 = comm::ld_cv16(p2 + o0),
+                  a3 = comm::ld_cv16(p3 + o0);
+      const uint4 b0 = comm::ld_cv16(p0 + o1), b1 = comm::ld_cv16(p1 + o1), b2 = comm::ld_cv16(p2 + o1),
+                  b3 = comm::ld_cv16(p3 + o1);
+      emit(j, a0, a1, a2, a3);
+      emit((uint32_t)j1, b0, b1, b2, b3);
+    }
+    for (; j < pl; j += stride) {
+      const size_t o0 = (size_t)j * 16;
+      emit(j, comm::ld_cv16(p0 + o0), comm::ld_cv16(p1 + o0), comm::ld_cv16(p2 + o0), comm::ld_cv16(p3 + o0));
+    }
+    if (i + 2 < npieces) {
+      if (i > 0) comm::wait_posted(ch, s + 1);
+      copy(i + 2, s + 2);
+    }
+  }
+  comm::finish_grid(ch, s0 + npieces - 1);
+}
+
 size_t align256(size_t b) { return (b + 255) & ~(size_t)255; }
 
 // Workspace carve-up (shared by moe_prefill and its size query).
@@ -4615,8 +4845,24 @@ struct MoePWs {
   float* perm_w;
   uint8_t *hq, *hs, *shq, *shs;
   __nv_bfloat16 *dout, *shout;
+  size_t dout_bytes;
   size_t bytes;
 };
+
+static bool pf_lean_mem_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("DSGB10_PF_LEAN_MEM");
+    return e && *e && std::atoi(e) != 0;
+  }();
+  return on;
+}
+static int pf_moe_at_env() {
+  static const int v = [] {
+    const char* e = std::getenv("DSGB10_PF_MOE_AT");
+    return (e && *e) ? std::atoi(e) : 0;
+  }();
+  return v;
+}
 
 MoePWs carve(void* base, int M, int E) {
   const size_t P = (size_t)M * kTopK, maxt = E + P / 16 + 1;
@@ -4647,7 +4893,13 @@ MoePWs carve(void* base, int M, int E) {
   w.hs = take(P * kKB2P);
   w.shq = take((size_t)M * kInterP);
   w.shs = take((size_t)M * kKB2P);
-  w.dout = reinterpret_cast<__nv_bfloat16*>(take(P * kDimP * 2));
+  // LEAN_MEM: large non-fused prefill chunks (M > 2730, PF_MOE_AT > 0) write straight into ping-pong
+  // L2 strips and never touch dout. Omit dout for those M (saving 960 MiB/rank at M=16384), while keeping
+  // full dout for small/fused M <= 2730 (CUDA Graph wide decode + short prompts + CED replay; <= 205 MiB,
+  // which fits inside the 220 MiB M=16384 non-dout workspace with zero extra VRAM and zero runtime malloc!).
+  const bool lean_dout = pf_lean_mem_on() && pf_moe_at_env() > 0 && !moe_prefill_fuses(M);
+  w.dout_bytes = lean_dout ? 0 : P * kDimP * 2;
+  w.dout = lean_dout ? nullptr : reinterpret_cast<__nv_bfloat16*>(take(w.dout_bytes));
   w.shout = reinterpret_cast<__nv_bfloat16*>(take((size_t)M * kDimP * 2));
   w.bytes = o;
   return w;
@@ -5075,7 +5327,15 @@ void prefill_tune_poll() {
   pf_apply(text);
 }
 
-size_t moe_prefill_workspace_bytes(int M, int E) { return carve(nullptr, M, E).bytes; }
+size_t moe_prefill_workspace_bytes(int M, int E) {
+  size_t b = carve(nullptr, M, E).bytes;
+  if (pf_lean_mem_on() && pf_moe_at_env() > 0 && !moe_prefill_fuses(M)) {
+    constexpr int kMaxFuseM = (12u << 20) / (kTopK * (256 + kInterP));  // 2730
+    const size_t fb = carve(nullptr, std::min(M, kMaxFuseM), E).bytes;
+    if (fb > b) b = fb;
+  }
+  return b;
+}
 __nv_bfloat16* moe_prefill_shout(void* ws, int M, int E) { return carve(ws, M, E).shout; }
 
 bool moe_prefill_fuses(int M) {
@@ -5089,6 +5349,8 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, 
   if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 8)
     die("moe_combine_rs: columns %d +%d, rq %d, M %d", col0, cols, rq, M);
   const MoePWs b = carve(ws, M, E);
+  if (!b.dout)
+    die("moe_prefill: non-L2 down requires full dout (unset DSGB10_PF_LEAN_MEM or set DSGB10_PF_MOE_AT>0)");
   CombRsArgs a{b.dout, sh_sub ? nullptr : b.shout, sh_sub, b.pos_srt, M, rq, col0, cols, out, ld_out};
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   const uint32_t piece = (ch.cap / 4) & ~63u;
@@ -5113,7 +5375,7 @@ void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_st
   const int l2 = g_tune.l2 >= 0 ? g_tune.l2 : 7;
   const int cb0 = col0 / 128, ncb = cols / 128;
   MoePArgs a{nullptr, nullptr, nullptr, nullptr, M, E, w, b.cnt, b.off, b.cursor, b.ntiles, b.tiles, b.perm_tok,
-             b.perm_w, b.pos_of, b.hq, b.hs, b.dout, b.shout, nullptr, b.done, cb0, ncb, l2, ncb, 0};
+             b.perm_w, b.pos_of, b.hq, b.hs, b.dout, b.shout, nullptr, b.done, cb0, ncb, l2, ncb, 0, 0, 0, 0};
   const bool h = l2 != 0, cs2 = w.c2.code != nullptr;
   using K = void (*)(MoePArgs, void*, int);
   if (fp4_act) {
@@ -5194,6 +5456,53 @@ void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, boo
     const char* e = std::getenv("DSGB10_PF_ZERO_ON_CONSUME");
     return e && std::atoi(e) != 0;
   }();
+  static const int pack_v2 = [] {
+    const char* e = std::getenv("DSGB10_PF_PACK_V2");
+    return (e && *e) ? std::atoi(e) : 0;
+  }();
+  if (pack_v2 != 0) {
+    const int colsG = cols / (bf16_wire ? 8 : 4);
+    const bool pow2 = (colsG & (colsG - 1)) == 0;
+    if (zero_on_consume) {
+      if (bf16_strip) {
+        if (bf16_wire) {
+          if (pow2) k_moe_strip_rs_v2<true, true, true, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+          else k_moe_strip_rs_v2<true, true, true, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+        } else {
+          if (pow2) k_moe_strip_rs_v2<true, false, true, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+          else k_moe_strip_rs_v2<true, false, true, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+        }
+      } else {
+        if (bf16_wire) {
+          if (pow2) k_moe_strip_rs_v2<false, true, true, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+          else k_moe_strip_rs_v2<false, true, true, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+        } else {
+          if (pow2) k_moe_strip_rs_v2<false, false, true, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+          else k_moe_strip_rs_v2<false, false, true, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+        }
+      }
+    } else {
+      if (bf16_strip) {
+        if (bf16_wire) {
+          if (pow2) k_moe_strip_rs_v2<true, true, false, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+          else k_moe_strip_rs_v2<true, true, false, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+        } else {
+          if (pow2) k_moe_strip_rs_v2<true, false, false, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+          else k_moe_strip_rs_v2<true, false, false, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+        }
+      } else {
+        if (bf16_wire) {
+          if (pow2) k_moe_strip_rs_v2<false, true, false, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+          else k_moe_strip_rs_v2<false, true, false, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+        } else {
+          if (pow2) k_moe_strip_rs_v2<false, false, false, true><<<blocks, 256, 0, st>>>(ch, a, piece);
+          else k_moe_strip_rs_v2<false, false, false, false><<<blocks, 256, 0, st>>>(ch, a, piece);
+        }
+      }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   if (zero_on_consume) {
     if (bf16_strip) {
       if (bf16_wire) k_moe_strip_rs<true, true, true><<<blocks, 256, 0, st>>>(ch, a, piece);
@@ -5223,6 +5532,8 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
   // block (P x (256 + 576) B) fit L2 comfortably: up to M ~ 2.5k (saves ~0.7 ms at M = 2048); beyond,
   // the re-read h rows thrash L2 and a separate combine over outputs in DRAM is faster.
   const bool fused = moe_prefill_fuses(M);
+  if ((cfg.phases & (8 | 16)) && !b.dout)
+    die("moe_prefill: non-L2 down requires full dout (unset DSGB10_PF_LEAN_MEM or set DSGB10_PF_MOE_AT>0)");
   const int up_v2 = moe_up_v2_mode();
   const int G = g_tune.dgrp >= 0 ? g_tune.dgrp : fused ? kDownGroupF : g_tune.down_m > 0 && M >= g_tune.down_m ? 10 : kDownGroup;
   const int tr = (cfg.tile_rows == 16 || cfg.tile_rows == 32) && !cfg.fp4_act && G == 0 ? cfg.tile_rows : kTileRows;
@@ -5344,6 +5655,8 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
                        : (h ? k_moe_down_p<true, true> : k_moe_down_p<true, false>),
                    dim3(maxt, ncb), dim3(128), 0, st, true, a);
     } else {
+      if (!a.dout)
+        die("moe_prefill: non-L2 down requires full dout (unset DSGB10_PF_LEAN_MEM or set DSGB10_PF_MOE_AT>0)");
       if (tr == 16)
         launch_pdl(cs2 ? (h ? k_moe_down_p16<false, true, true> : k_moe_down_p16<false, false, true>)
                        : (h ? k_moe_down_p16<false, true, false> : k_moe_down_p16<false, false, false>),

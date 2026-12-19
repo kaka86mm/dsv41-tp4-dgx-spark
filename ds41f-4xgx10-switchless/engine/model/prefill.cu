@@ -50,6 +50,27 @@ namespace model {
 
 using namespace detail;
 
+static bool pf_env_flag(const char* name) {
+  const char* e = std::getenv(name);
+  return e && *e && std::atoi(e) != 0;
+}
+static bool pf_lean_mem_on() {
+  static const bool v = pf_env_flag("DSGB10_PF_LEAN_MEM");
+  return v;
+}
+static bool pf_qnorm_fuse_on() {
+  static const bool v = pf_env_flag("DSGB10_PF_QNORM_FUSE");
+  return v;
+}
+static bool pf_ag_comp_on() {
+  static const bool v = pf_env_flag("DSGB10_PF_AG_COMP");
+  return v;
+}
+static bool pf_ag_kvq_on() {
+  static const bool v = pf_env_flag("DSGB10_PF_AG_KVQ");
+  return v;
+}
+
 void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (pf) return;
   dsk::prefill_tune_env(rank);  // DSGB10_PF_TUNE
@@ -113,7 +134,19 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.part = dalloc<bf16>((size_t)M4 * kDim);
   p.qa = dalloc<bf16>((size_t)M4 * kQLora);
   p.kvx = dalloc<bf16>((size_t)M4 * kHead);
-  p.qr = dalloc<bf16>((size_t)M4 * kQLora);
+  const bool lean_mem = pf_lean_mem_on();
+  const bool qnorm_fuse = pf_qnorm_fuse_on();
+  const bool rep_fp4_env =
+      std::getenv("DSGB10_PF_REPLAY_FP4") && std::atoi(std::getenv("DSGB10_PF_REPLAY_FP4")) != 0;
+  const int wqb_minl_env = std::getenv("DSGB10_PF_WQB_MINL") ? std::atoi(std::getenv("DSGB10_PF_WQB_MINL")) : 2;
+  const bool any_wqb_4 = (p.dense_fp4 & 1) && p.dp_attn && wqb_minl_env < 20;
+  const bool has_loop = loop_depth >= 2 || loop_st.loaded;
+  if (lean_mem && qnorm_fuse && !any_wqb_4 && !has_loop && !rep_fp4_env)
+    p.qr = nullptr;
+  else if (lean_mem && qnorm_fuse)
+    p.qr = dalloc<bf16>((size_t)M * kQLora);  // M rows (general L20..39 path / rep_fp4 / loop LoRA need M)
+  else
+    p.qr = dalloc<bf16>((size_t)M4 * kQLora);
   p.q = dalloc<bf16>((size_t)M4 * kQ);
   p.o = dalloc<bf16>((size_t)M4 * kQ);
   p.ckvf = dalloc<float>((size_t)M4 * kHead);
@@ -166,9 +199,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (p.moe_at > 0) {
     const int scols = kDim / p.moe_at;
     const size_t elem_b = p.moe_at_bf16 ? 2 : 4;
+    const size_t strip_bytes = (size_t)M4 * scols * elem_b;
     for (int k = 0; k < 2; ++k) {
-      p.ymoe_strip[k] = dalloc<uint8_t>((size_t)M4 * scols * elem_b);
-      CUDA_CHECK(cudaMemset(p.ymoe_strip[k], 0, (size_t)M4 * scols * elem_b));
+      p.ymoe_strip[k] = dalloc<uint8_t>(strip_bytes);
+      CUDA_CHECK(cudaMemset(p.ymoe_strip[k], 0, strip_bytes));
     }
   }
   if (p.dp_sh) {
@@ -525,6 +559,19 @@ static comm::DevChannel pf_ag_ch(const comm::DevChannel& ch) {
   return c;
 }
 
+// AG_COMP carry fix: local compressor_emit on ranks 0..3 leaves each rank's own last 16 rows in its carry;
+// all ranks need the chunk's true last 16 rows (rank 3's rows for M = 4Q, Q >= 16). Broadcast rank 3's
+// carry_kv + carry_sc (64 KiB/rank) into every rank's carry buffers via p.part scratch (>= 1.25 MiB).
+static void pf_broadcast_carry3(const comm::DevChannel& ch, Prefill& p, const KvSrc& k, cudaStream_t st) {
+  const size_t bytes = (size_t)16 * kHead * sizeof(float);  // 32 KiB each
+  if ((size_t)4 * p.rq * kDim * 2 < 8 * bytes) die("pf_broadcast_carry3: p.part scratch too small");
+  uint8_t* buf = reinterpret_cast<uint8_t*>(p.part);
+  comm::allgather(pf_ag_ch(ch), k.carry_kv, buf, bytes, st);
+  comm::allgather(pf_ag_ch(ch), k.carry_sc, buf + 4 * bytes, bytes, st);
+  CUDA_CHECK(cudaMemcpyAsync(k.carry_kv, buf + 3 * bytes, bytes, cudaMemcpyDeviceToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(k.carry_sc, buf + 4 * bytes + 3 * bytes, bytes, cudaMemcpyDeviceToDevice, st));
+}
+
 // Wave 4A: Slice-pipelined bndA -> agF(yq4, ys4) overlap (default S=2, tunable via DSGB10_PF_AG_SLICES=1|2|4).
 // Splits bndA into S row slices of qs = Q/S rows writing slice-major [s][4][qs] into the same yq4/ys4 buffer,
 // launching agF slice s on idle p.cs immediately after bndA slice s completes (hiding agF behind bndA + router + dp_sh).
@@ -693,13 +740,58 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
   const attn::Window win{p.lin_kv, p.lin_sc, -1, base};
+  const bool qnorm_fuse = pf_qnorm_fuse_on();
+  const bool do_ag_kvq = pf_ag_kvq_on() && win_lo < 0;
+  const int comp_ratio = ncomp ? ratio_of(L) : 0;
+  const size_t comp_j0 = ncomp ? (size_t)(a / comp_ratio) : 0;
+  const size_t comp_qe = ncomp ? (size_t)(Q / comp_ratio) : 0;
+  bool do_ag_comp = false;
+  if (ncomp && pf_ag_comp_on() && M == 4 * Q && (a % (4 * comp_ratio) == 0) && (Q % (4 * comp_ratio) == 0) &&
+      (comp_ratio == 1 || Q >= 16)) {
+    const KvSrc& k = kvs[kv_slot(L)];
+    if ((k.cap % 4 == 0) && (comp_j0 + 4 * comp_qe <= (size_t)k.cap) &&
+        ((((uintptr_t)(k.iksc + comp_j0 * 4)) & 15) == 0))
+      do_ag_comp = true;
+  }
+  if (n > 0 && (do_ag_kvq || do_ag_comp)) {
+    if (do_ag_kvq)
+      attn::kv_write(U(p.kvx + (size_t)r0 * kHead), U(w.kv_norm), p.pos + r0, tab, win, nullptr, n, st);
+    if (do_ag_comp) {
+      const KvSrc& k = kvs[kv_slot(L)];
+      const attn::CompressorWeights cw{comp_ratio, nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
+      attn::compressor_emit(p.ckvf + (size_t)r0 * kHead, ncomp > 1 ? p.cscf + (size_t)r0 * kHead : nullptr,
+                            p.pos + r0, n, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
+                            k.compressed(), k.keys(), nullptr, 0, st);
+      if (comp_ratio > 1) pf_broadcast_carry3(ch, p, k, st);
+    }
+  }
   if (pr) prof_rec(p, Prefill::kPrAgAttn, st);
   if (p.dp_attn && L < 20) {
     cs_after(p, st, 0);
-    const comm::AgSeg ag[3] = {{p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
-                               {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
-                               {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
-    comm::allgather_multi(pf_ag_ch(ch), ag, 1 + ncomp, p.cs, kRsBlocks);
+    comm::AgSeg ag[comm::kMaxAgSegs];
+    int nag = 0;
+    if (do_ag_kvq) {
+      uint8_t* lkv0 = p.lin_kv + (size_t)(a - base) * kHead;
+      uint8_t* lsc0 = p.lin_sc + (size_t)(a - base) * (kHead / 32);
+      ag[nag++] = {lkv0 + (size_t)r0 * kHead, lkv0, (size_t)Q * kHead};
+      ag[nag++] = {lsc0 + (size_t)r0 * (kHead / 32), lsc0, (size_t)Q * (kHead / 32)};
+    } else {
+      ag[nag++] = {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2};
+    }
+    if (ncomp) {
+      if (do_ag_comp) {
+        const KvSrc& k = kvs[kv_slot(L)];
+        const size_t my_j = comp_j0 + (size_t)rank * comp_qe;
+        ag[nag++] = {k.ckv + my_j * 256, k.ckv + comp_j0 * 256, comp_qe * 256};
+        ag[nag++] = {k.csc + my_j * 32, k.csc + comp_j0 * 32, comp_qe * 32};
+        ag[nag++] = {k.ik + my_j * 64, k.ik + comp_j0 * 64, comp_qe * 64};
+        ag[nag++] = {k.iksc + my_j * 4, k.iksc + comp_j0 * 4, comp_qe * 4};
+      } else {
+        ag[nag++] = {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4};
+        if (ncomp > 1) ag[nag++] = {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4};
+      }
+    }
+    comm::allgather_multi(pf_ag_ch(ch), ag, nag, p.cs, kRsBlocks);
     if (pr) prof_rec(p, Prefill::kPrQproj, st);
     if (n > 0) {
       if (g.wqb_4) {
@@ -709,6 +801,10 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         dsk::rmsnorm_1280_mxf4(p.qa + (size_t)r0 * kQLora, w.q_norm, n, kNormEps, q4, s4,
                                idx_src(L) ? p.qq : nullptr, idx_src(L) ? p.qs : nullptr, st);
         dsk::gemm_mxf4_k64_p(q4, s4, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
+      } else if (qnorm_fuse && !g.wqb_4) {
+        attn::q_norm_act_quant(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), p.qq, p.qs, n, st);
+        const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
+        dsk::gemm_fp8_p(p.qq, p.qs, n, &qseg, 1, kQLora, st);
       } else {
         attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
         dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
@@ -719,8 +815,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     rs_join(p, st);
     if (pr) prof_rec(p, Prefill::kPrKv, st);
     ring_copy(L, base, a, base, true);
-    attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, st);
-    if (ncomp) {
+    if (!do_ag_kvq) attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, st);
+    if (ncomp && !do_ag_comp) {
       const KvSrc& k = kvs[kv_slot(L)];
       const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
       attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
@@ -873,16 +969,41 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     }
     return;
   }
-  const comm::AgSeg ag[4] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
-                             {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
-                             {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
-                             {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
-  comm::allgather_multi(pf_ag_ch(ch), ag, 2 + ncomp, st);
+  comm::AgSeg ag[comm::kMaxAgSegs];
+  int nag = 0;
+  ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
+  if (do_ag_kvq) {
+    uint8_t* lkv0 = p.lin_kv + (size_t)(a - base) * kHead;
+    uint8_t* lsc0 = p.lin_sc + (size_t)(a - base) * (kHead / 32);
+    ag[nag++] = {lkv0 + (size_t)r0 * kHead, lkv0, (size_t)Q * kHead};
+    ag[nag++] = {lsc0 + (size_t)r0 * (kHead / 32), lsc0, (size_t)Q * (kHead / 32)};
+  } else {
+    ag[nag++] = {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2};
+  }
+  if (ncomp) {
+    if (do_ag_comp) {
+      const KvSrc& k = kvs[kv_slot(L)];
+      const size_t my_j = comp_j0 + (size_t)rank * comp_qe;
+      ag[nag++] = {k.ckv + my_j * 256, k.ckv + comp_j0 * 256, comp_qe * 256};
+      ag[nag++] = {k.csc + my_j * 32, k.csc + comp_j0 * 32, comp_qe * 32};
+      ag[nag++] = {k.ik + my_j * 64, k.ik + comp_j0 * 64, comp_qe * 64};
+      ag[nag++] = {k.iksc + my_j * 4, k.iksc + comp_j0 * 4, comp_qe * 4};
+    } else {
+      ag[nag++] = {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4};
+      if (ncomp > 1) ag[nag++] = {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4};
+    }
+  }
+  if (nag <= comm::kMaxAgSegs) {
+    comm::allgather_multi(pf_ag_ch(ch), ag, nag, st);
+  } else {
+    comm::allgather_multi(pf_ag_ch(ch), ag, 3, st);
+    comm::allgather_multi(pf_ag_ch(ch), ag + 3, nag - 3, st);
+  }
   if (pr) prof_rec(p, Prefill::kPrQproj, st);
   // queries + kv
   ring_copy(L, base, a, base, true);
-  attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, st);
-  if (ncomp) {
+  if (!do_ag_kvq) attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, st);
+  if (ncomp && !do_ag_comp) {
     const KvSrc& k = kvs[kv_slot(L)];
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
     attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
@@ -903,6 +1024,12 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     }
     dsk::quant_mxf4_perm_p(p.qr, M, kQLora, p.qq, p.qs, st);
     dsk::gemm_mxf4_k64_p(p.qq, p.qs, M, w.wqb_4, w.sqb_4, kQ, kQLora, p.q, st);
+  } else if (qnorm_fuse && !g.wqb_4 && !ll) {
+    attn::q_norm_act_quant(U(p.qa), U(w.q_norm), p.qq, p.qs, M, st);
+    const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
+    dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
+    if (pr) prof_rec(p, Prefill::kPrIdx, st);
+    if (idx_src(L)) index_p(L, a, M);
   } else {
     attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
     dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
@@ -1044,7 +1171,7 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool rep_moe_opt = rep_moe_env && fuses && !moe_fp4 && M <= 256;
   const int ag_s = p.ag_slices;
   p.ag_slices = 1;
-  const bool early_ag = (ag_s == 1) && (((dp_sh && had_fp4) || (!dp_sh && rep_moe_opt)) && ag_split);
+  const bool early_ag = (ag_s == 1) && (((dp_sh && p.dp_attn) || (!dp_sh && rep_moe_opt)) && ag_split);
   const comm::AgSeg ag[4] = {
       moe_fp4 ? comm::AgSeg{p.yq4 + (size_t)r0 * (kDim / 2), p.yq4, (size_t)Q * (kDim / 2)}
               : comm::AgSeg{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
@@ -1151,8 +1278,8 @@ void Model::Impl::ffn_p(int L, int M) {
     mc.tile_rows = 32;
     if (!dp_sh && !ll) mc.side = p.cs;  // overlap shared expert with k_moe_bucket + up wave-tail on idle p.cs
   }
-  dsk::moe_prefill_sliced(moe_fp4 ? p.yq4 : p.yq, moe_fp4 ? p.ys4 : p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws,
-                          p.ymoe, st, mc, ag_s, Q);
+  dsk::moe_prefill_sliced(moe_fp4 ? p.yq4 : p.yq, moe_fp4 ? p.ys4 : p.ys, M, p.ridx, p.rwts, kExperts, w.moe,
+                          p.moe_ws, p.ymoe, st, mc, ag_s, Q);
   mc.side = nullptr;
   if (pr) prof_rec(p, Prefill::kPrMoeDownRs, st);
   static const int fstrips = [] {
@@ -1273,8 +1400,12 @@ void Model::Impl::last_layer_m1_p(int a, int M, const std::vector<std::pair<int,
 
   // 3) 1-row attention + wo_a + wo_b (TP=4) + rank-order BF16 all-reduce
   const bf16* qa_last = p.qa + (size_t)owner * kQLora;
-  attn::q_norm(U(qa_last), U(w.q_norm), U(p.qr), 1, st);
-  dsk::act_quant(p.qr, 1, kQLora, p.qq, p.qs, st);
+  if (pf_qnorm_fuse_on() && !g.wqb_4) {
+    attn::q_norm_act_quant(U(qa_last), U(w.q_norm), p.qq, p.qs, 1, st);
+  } else {
+    attn::q_norm(U(qa_last), U(w.q_norm), U(p.qr), 1, st);
+    dsk::act_quant(p.qr, 1, kQLora, p.qq, p.qs, st);
+  }
   const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
   dsk::gemm_fp8_p(p.qq, p.qs, 1, &qseg, 1, kQLora, st);
   const int* tk_last = p.topk[idx_slot(index_source(L))] + (size_t)last_r * kIdxTopk;
@@ -1387,12 +1518,28 @@ void Model::Impl::ced_project(int M) {
     dsk::gemm_bf16_p(p.y, p.n, p.pl[L].ckv, kHead, kDim, p.ckvf + (size_t)p.r0 * kHead, st);
     ops::round_bf16(p.ckvf + (size_t)p.r0 * kHead, (size_t)p.n * kHead, st);  // ratio 1: model.py projects in bf16
   }
-  const comm::AgSeg ag{p.ckvf + (size_t)p.r0 * kHead, p.ckvf, (size_t)p.rq * kHead * 4};
-  comm::allgather_multi(pf_ag_ch(ch), &ag, 1, st);
   const KvSrc& k = kvs[kv_slot(L)];
   const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-  attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
-                        k.compressed(), k.keys(), nullptr, 0, st);
+  const size_t j0 = (size_t)p.a_cur, qe = (size_t)p.rq;
+  const bool do_ag_comp = pf_ag_comp_on() && M == 4 * p.rq && (p.a_cur % 4 == 0) && (p.rq % 4 == 0) &&
+                          (k.cap % 4 == 0) && (j0 + 4 * qe <= (size_t)k.cap) &&
+                          ((((uintptr_t)(k.iksc + j0 * 4)) & 15) == 0);
+  if (do_ag_comp) {
+    attn::compressor_emit(p.ckvf + (size_t)p.r0 * kHead, nullptr, p.pos + p.r0, p.n, cw,
+                          attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn, k.compressed(), k.keys(),
+                          nullptr, 0, st);
+    const size_t my_j = j0 + (size_t)rank * qe;
+    const comm::AgSeg ag[4] = {{k.ckv + my_j * 256, k.ckv + j0 * 256, qe * 256},
+                               {k.csc + my_j * 32, k.csc + j0 * 32, qe * 32},
+                               {k.ik + my_j * 64, k.ik + j0 * 64, qe * 64},
+                               {k.iksc + my_j * 4, k.iksc + j0 * 4, qe * 4}};
+    comm::allgather_multi(pf_ag_ch(ch), ag, 4, st);
+  } else {
+    const comm::AgSeg ag{p.ckvf + (size_t)p.r0 * kHead, p.ckvf, (size_t)p.rq * kHead * 4};
+    comm::allgather_multi(pf_ag_ch(ch), &ag, 1, st);
+    attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
+                          k.compressed(), k.keys(), nullptr, 0, st);
+  }
 }
 
 // After an encoder chunk [a, a + M): the layer-20 input of its last kReplay positions (this rank's rows
@@ -1812,21 +1959,33 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
                                {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
     comm::allgather_multi(pf_ag_ch(ch), ag, 1 + ncomp, p.cs, kRsBlocks);
     if (n > 0) {
-      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
-      if (need_idx) {
-        dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
-        const dsk::Fp8Seg iqs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
-        dsk::gemm_fp8_p(p.qq, p.qs, n, &iqs, 1, kQLora, st);
-        dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
-        ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
-      }
-      if (g.wqb_4) {
-        dsk::quant_mxf4_perm_p(p.qr, n, kQLora, p.qq, p.qs, st);
-        dsk::gemm_mxf4_k64_p(p.qq, p.qs, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
-      } else {
-        if (!need_idx) dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
+      if (pf_qnorm_fuse_on() && !g.wqb_4) {
+        attn::q_norm_act_quant(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), p.qq, p.qs, n, st);
+        if (need_idx) {
+          const dsk::Fp8Seg iqs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
+          dsk::gemm_fp8_p(p.qq, p.qs, n, &iqs, 1, kQLora, st);
+          dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
+          ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
+        }
         const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
         dsk::gemm_fp8_p(p.qq, p.qs, n, &qseg, 1, kQLora, st);
+      } else {
+        attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
+        if (need_idx) {
+          dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
+          const dsk::Fp8Seg iqs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
+          dsk::gemm_fp8_p(p.qq, p.qs, n, &iqs, 1, kQLora, st);
+          dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
+          ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
+        }
+        if (g.wqb_4) {
+          dsk::quant_mxf4_perm_p(p.qr, n, kQLora, p.qq, p.qs, st);
+          dsk::gemm_mxf4_k64_p(p.qq, p.qs, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
+        } else {
+          if (!need_idx) dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
+          const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
+          dsk::gemm_fp8_p(p.qq, p.qs, n, &qseg, 1, kQLora, st);
+        }
       }
     }
     rs_join(p, st);
@@ -1934,15 +2093,21 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
     }
     comm::allgather(ch, p.topk_mine, p.topk[0], (size_t)Q * kIdxTopk * 4, st);
   };
-  attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
   if (use_rep_fp4) {
+    attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
     if (need_idx) {
       dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
       run_batch_idx();
     }
     dsk::quant_mxf4_perm_p(p.qr, M, kQLora, p.qq, p.qs, st);
     dsk::gemm_mxf4_k64_p(p.qq, p.qs, M, w.wqb_4, w.sqb_4, kQ, kQLora, p.q, st);
+  } else if (pf_qnorm_fuse_on()) {
+    attn::q_norm_act_quant(U(p.qa), U(w.q_norm), p.qq, p.qs, M, st);
+    const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
+    dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
+    run_batch_idx();
   } else {
+    attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
     dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
     const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
     dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
