@@ -312,6 +312,9 @@ struct MoeCfg {
 };
 
 size_t moe_workspace_bytes();
+// Test-only override of the decode MoE port optimizations (tu95 port): -1 = env/default, 0 = force OFF,
+// >0 = force ON (fused_min: minimum rows for k_moe_fused_r16, 0 = disabled).
+void moe_decode_port_override(int up_opt, int up16_opt, int dn_opt, int fused_min);
 // The workspace of a call of M rows, with RB = row_budget(M) (tests read moe_up's output from it): hq
 // [RB * kTopK + 1][RB][576] e4m3 (the union's slots, then the shared expert's), at moe_hs_offset(M) hs
 // [..][RB][18] ue8m0; moe_up's task counters at the end.

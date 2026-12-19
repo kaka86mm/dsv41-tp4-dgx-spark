@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "comm/ring_dev.cuh"
 #include "model/nvtx.h"
 #include "model/prefill.h"
 #include "model/spec_batch.h"
@@ -69,9 +70,63 @@ constexpr int kSegs = dspark::kMaxGatherSegs;
 struct GatherArgs {
   dspark::GatherSeg s[kSegs];
   uint32_t off[kSegs];  // the segment's bytes in a rank's block
+  uint32_t used_words;  // exact 4-byte words before 16-byte tail alignment
   uint32_t total;       // a rank's block, rounded up to 16 bytes
   int n;
 };
+
+// Single-launch fused all-gather for DSpark's small segments (eliminates pack/allgather/unpack launch & global roundtrip;
+// bit-identical to the 3-kernel path). Adapted from DeepSeek-V4.1-Flash-1214-Thor-TP4 (MIT) for switchless ring_dev.cuh.
+__global__ void __launch_bounds__(256, 2) k_spec_allgather(comm::DevChannel ch, GatherArgs a) {
+  const uint64_t s = comm::next_seq(ch);
+  uint8_t* sb_bytes = comm::send_buf(ch, s);
+  uint32_t* sb = reinterpret_cast<uint32_t*>(sb_bytes);
+  for (int i = 0; i < a.n; ++i) {
+    const dspark::GatherSeg& g = a.s[i];
+    const bool align16 = ((g.width | a.off[i] | g.src_ld) & 15u) == 0 && (((uintptr_t)g.src) & 15u) == 0;
+    if (align16) {
+      const int vecs = (int)(g.width / 16);
+      for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < g.rows * vecs; t += gridDim.x * blockDim.x) {
+        const int r = t / vecs, k = t % vecs;
+        reinterpret_cast<uint4*>(sb_bytes + a.off[i] + r * g.width)[k] =
+            reinterpret_cast<const uint4*>(static_cast<const char*>(g.src) + r * g.src_ld)[k];
+      }
+    } else {
+      const int words = (int)(g.width / 4);
+      for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < g.rows * words; t += gridDim.x * blockDim.x) {
+        const int r = t / words, k = t % words;
+        sb[(a.off[i] + r * g.width) / 4 + k] =
+            reinterpret_cast<const uint32_t*>(static_cast<const char*>(g.src) + r * g.src_ld)[k];
+      }
+    }
+  }
+  if (blockIdx.x == 0 && threadIdx.x < 4 && a.used_words + threadIdx.x < a.total / 4)
+    sb[a.used_words + threadIdx.x] = 0u;
+  comm::post_grid(ch, s, a.total);
+  comm::wait_all(ch, s);
+  for (int i = 0; i < a.n; ++i) {
+    const dspark::GatherSeg& g = a.s[i];
+    const bool align16 = ((g.width | a.off[i] | g.dst_ld) & 15u) == 0 && (((uintptr_t)g.dst) & 15u) == 0;
+    if (align16) {
+      const int vecs = (int)(g.width / 16), per = g.rows * vecs;
+      for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < kRanks * per; t += gridDim.x * blockDim.x) {
+        const int q = t / per, r = t % per / vecs, k = t % vecs;
+        const uint32_t byte_off = (a.off[i] + r * (uint32_t)g.width) + (uint32_t)k * 16u;
+        const uint8_t* sp = comm::src(ch, s, q) + byte_off;
+        reinterpret_cast<uint4*>(static_cast<char*>(g.dst) + r * g.dst_ld + q * g.width)[k] = comm::ld_cv16(sp);
+      }
+    } else {
+      const int words = (int)(g.width / 4), per = g.rows * words;
+      for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < kRanks * per; t += gridDim.x * blockDim.x) {
+        const int q = t / per, r = t % per / words, k = t % words;
+        const uint32_t byte_off = (a.off[i] + r * (uint32_t)g.width) + (uint32_t)k * 4u;
+        const uint32_t* sp = reinterpret_cast<const uint32_t*>(comm::src(ch, s, q) + byte_off);
+        reinterpret_cast<uint32_t*>(static_cast<char*>(g.dst) + r * g.dst_ld + q * g.width)[k] = __ldcv(sp);
+      }
+    }
+  }
+  comm::finish_grid(ch, s);
+}
 
 // this rank's rows of each segment into its block (4-byte words)
 __global__ void k_gather_pack(GatherArgs a, uint32_t* send) {
@@ -109,12 +164,12 @@ ops::StepSamp samp_of(const Sampling& s) { return ops::StepSamp{s.seed, s.temper
 // stack4: cert_bodies > 0: the certified bodies follow the plain ones; a step takes them when every row's session is
 // greedy and asks no top logprobs (the sampler then needs the argmax alone).
 __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
-                          cudaGraphConditionalHandle h, int cert_bodies, int cert_sampled) {
+                          cudaGraphConditionalHandle h, int max_rows, int cert_bodies, int cert_sampled) {
   static_assert(sizeof(ops::StepIn) % 4 == 0, "StepIn");
   const uint32_t slot = *counter % ops::kInSlots;
   const ops::StepIn* src = ring + slot;
-  // Wave 3B: solo spec only ever uses [0..kMaxSessRows) and samp[0] (~260 B vs 29 KB)
-  if (threadIdx.x < kMaxSessRows) {
+  // Wave 3B: solo spec only ever uses [0..max_rows) and samp[0] (~260 B vs 29 KB)
+  if (threadIdx.x < max_rows) {
     d->tokens[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->tokens)[threadIdx.x];
     d->pos[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->pos)[threadIdx.x];
     d->slot[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->slot)[threadIdx.x];
@@ -131,7 +186,7 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
     if (d->spec == ops::kSpecVerify) {
       const int R = ss->next_rows;
       d->rows = R;
-      for (int r = 0; r < kMaxSessRows; ++r) {
+      for (int r = 0; r < max_rows; ++r) {
         d->tokens[r] = r < R ? ss->next_tok[r] : 0;
         d->pos[r] = ss->next_pos0 + min(r, R - 1);
       }
@@ -147,7 +202,7 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
         const bool gum_ok = cert_sampled && sp.temperature > 0.f && sp.top_p >= 1.f && tk == 0;
         ok = (greedy || gum_ok) && sp.n_top <= 0;
       }
-      if (ok) cv = cert_bodies;
+      if (ok) cv = max_rows;  // plain bodies 0 .. max_rows - 1, certified follow
     }
     cudaGraphSetConditional(h, (unsigned)(d->rows - 1 + cv));
   }
@@ -157,7 +212,7 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
 // pinned ring's slot of this step, for the host to write out (cmd.cpp).
 __global__ void k_mh_dump(const uint16_t* mh, const ops::StepIn* in, uint16_t* buf) {
   const int r = blockIdx.x;
-  if (r >= in->rows) return;
+  if (r >= in->rows || r >= kMaxSessRows) return;
   uint16_t* d = buf + ((size_t)(in->step % ops::kOutSlots) * kMaxSessRows + r) * dspark::kMainK;
   const uint16_t* s = mh + (size_t)r * dspark::kMainK;
   for (int i = threadIdx.x; i < dspark::kMainK; i += blockDim.x) d[i] = s[i];
@@ -169,41 +224,507 @@ __global__ void k_spec_dyn(const ops::SpecState* ss, cudaGraphConditionalHandle 
   if (threadIdx.x == 0) cudaGraphSetConditional(h, ss->count - 1 >= L ? 1u : 0u);
 }
 
-// After the draft pass: the drafts the next step verifies, by the gate (ops.h; at most max_drafts, its
-// rows below pos_end); then the step is published.
+// ---- Consensus PLD (DSGB10_PLD, MIT-adapted from DeepSeek-V4.1-Flash-1214-Thor-TP4): 100% target-lossless ----
+int spec_pld_mode() {
+  static const int m = [] {
+    const char* e = getenv("DSGB10_PLD");
+    return (e && *e) ? atoi(e) : 0;
+  }();
+  return m;
+}
+int spec_pld_cap() {
+  static const int cap = [] {
+    const char* e = getenv("DSGB10_PLD_CAP");
+    const int v = (e && *e) ? atoi(e) : (kDecodeRows - 1);
+    return std::max(dspark::draft_rows(), std::min(kDecodeRows - 1, v));
+  }();
+  return cap;
+}
+float spec_pld_thresh() {
+  static const float th = [] {
+    const char* e = getenv("DSGB10_PLD_THRESH");
+    return (e && *e) ? (float)atof(e) : 0.15f;
+  }();
+  return th;
+}
+float spec_pld_accept() {
+  static const float th = [] {
+    const char* e = getenv("DSGB10_PLD_ACCEPT");
+    return (e && *e) ? (float)atof(e) : -1.f;
+  }();
+  return th;
+}
+struct StepMs16 {
+  int mode;  // 0: off (use in->gate), 1: full 0..15 ratio, 2: hybrid (thresh for 0..base_k, ratio for base_k..15)
+  float ms[kDecodeRows];
+};
+StepMs16 spec_step_ms16() {
+  static const StepMs16 cfg = [] {
+    StepMs16 c{};
+    const char* re = getenv("DSGB10_PLD_RATIO");
+    c.mode = (re && *re) ? atoi(re) : 0;
+    const float def[kDecodeRows] = {
+        21.1f, 25.4f, 29.3f, 32.8f, 35.6f, 38.7f, 41.7f, 44.7f,
+        47.0f, 49.2f, 51.3f, 53.4f, 55.5f, 57.6f, 59.7f, 61.8f};
+    for (int i = 0; i < kDecodeRows; ++i) c.ms[i] = def[i];
+    if (const char* e = getenv("DSGB10_STEP_MS16")) {
+      char* p = const_cast<char*>(e);
+      for (int i = 0; i < kDecodeRows && *p; ++i) {
+        char* end = nullptr;
+        const float v = std::strtof(p, &end);
+        if (end == p) break;
+        if (v > 0.f) c.ms[i] = v;
+        p = (*end == ',' || *end == ' ') ? end + 1 : end;
+      }
+    }
+    return c;
+  }();
+  return cfg;
+}
+
+__global__ void k_spec_acc_split(const ops::SpecState* ss, int* c1, int* p1, int* c2, int* p2,
+                                 cudaGraphConditionalHandle hacc2) {
+  if (threadIdx.x != 0) return;
+  const int n = ss->count;
+  const int p0 = ss->pos0;
+  *c1 = min(n, dspark::kMaxAcc);
+  *p1 = p0;
+  if (n > dspark::kMaxAcc) {
+    *c2 = n - dspark::kMaxAcc;
+    *p2 = p0 + dspark::kMaxAcc;
+    cudaGraphSetConditional(hacc2, 1u);
+  } else {
+    *c2 = 1;
+    *p2 = p0;
+    cudaGraphSetConditional(hacc2, 0u);
+  }
+}
+
+__global__ void k_pld_record(const ops::StepIn* in, const ops::SpecState* ss, int* pld_hist, int* pld_lo) {
+  constexpr int kMask = 8191;
+  const int t = threadIdx.x;
+  const int cnt = ss->count;
+  const int p0 = ss->pos0;
+  if (t < cnt) pld_hist[(p0 + t) & kMask] = in->tokens[t];
+  if (t == 0) {
+    const int P = p0 + cnt;
+    pld_hist[P & kMask] = ss->bonus;
+    int lo = *pld_lo;
+    if (in->spec == ops::kSpecGiven && p0 < lo) lo = p0;
+    if (P - lo > 4096) lo = P - 4096;
+    *pld_lo = lo;
+  }
+}
+
+// Greedy-only Consensus PLD extension (~0.005 ms on GPU): extends DSpark's base_k drafts (5 or 7) up to cap <= 15
+// using 2-occurrence suffix consensus, 1-gap skip-gram consensus, and 2-gram consensus over pld_hist.
+// Every extended draft is strictly verified by the exact target model: zero target quality change.
+__global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, const int* drafts, const float* surv,
+                               int draft_rows, int dynL, int* ctok, float* csurv, int cap, const int* pld_hist,
+                               const int* pld_lo, int pld_mode, float pld_thresh) {
+  constexpr int kMask = 8191;
+  constexpr int kTrainedK = dspark::kDraftModel;  // 5
+  __shared__ unsigned long long s_b1[8];
+  __shared__ unsigned long long s_b2[8];
+  __shared__ int s_emitted;
+  const int tid = threadIdx.x;
+  const int dr = (dynL > 0 && draft_rows > kTrainedK && ss->count - 1 < dynL) ? kTrainedK : draft_rows;
+  const int base_k = min(dr, max(0, in->max_drafts));
+  if (tid < kDecodeRows) {
+    if (tid < base_k) {
+      ctok[tid] = drafts[tid];
+      csurv[tid] = surv[tid];
+    } else {
+      ctok[tid] = 0;
+      csurv[tid] = 0.f;
+    }
+  }
+  if (tid == 0) s_emitted = 0;
+  __syncthreads();
+  const bool greedy = !(in->samp[0].temperature > 0.f);
+  const int P = ss->pos0 + ss->count;
+  const bool adaptive = (pld_mode == 7);
+  const bool consensus = (pld_mode >= 8 && pld_mode <= 12);
+  const bool use_sg = (pld_mode >= 9 && pld_mode <= 12);
+  const bool use_ng2 = (pld_mode >= 10 && pld_mode <= 12);
+  const bool use_v11 = (pld_mode == 11);
+  const bool use_v12 = (pld_mode == 12);
+  const int min_ng = (adaptive || consensus) ? 3 : pld_mode;
+  const bool can_ext = greedy && pld_mode >= 4 && in->max_drafts > 0 && base_k >= 2 && cap > base_k &&
+                       (P + base_k + 1 < in->pos_end);
+  if (!can_ext) return;
+
+  auto ins2 = [](unsigned long long& b1, unsigned long long& b2, unsigned long long sc) {
+    if (sc == 0ull) return;
+    const int sj = (int)(sc & 0xFFFFFFFFu);
+    const int j1 = (int)(b1 & 0xFFFFFFFFu);
+    const int d1 = sj > j1 ? (sj - j1) : (j1 - sj);
+    if (sc > b1) {
+      if (b1 > 0ull && d1 >= 2) b2 = b1;
+      b1 = sc;
+    } else if (sc > b2 && d1 >= 2) {
+      b2 = sc;
+    }
+  };
+
+  auto reduce_top2 = [&](unsigned long long my_b1, unsigned long long my_b2, unsigned long long& out1,
+                         unsigned long long& out2) {
+    for (int o = 16; o > 0; o >>= 1) {
+      const unsigned long long o1 = __shfl_xor_sync(0xffffffffu, my_b1, o);
+      const unsigned long long o2 = __shfl_xor_sync(0xffffffffu, my_b2, o);
+      ins2(my_b1, my_b2, o1);
+      ins2(my_b1, my_b2, o2);
+    }
+    if ((tid & 31) == 0) {
+      s_b1[tid >> 5] = my_b1;
+      s_b2[tid >> 5] = my_b2;
+    }
+    __syncthreads();
+    out1 = 0ull;
+    out2 = 0ull;
+    if (tid == 0) {
+      for (int w = 0; w < 8; ++w) {
+        ins2(out1, out2, s_b1[w]);
+        ins2(out1, out2, s_b2[w]);
+      }
+    }
+  };
+
+  auto search_suffix_top2 = [&](int end_k, int req_ng, unsigned long long& out1, unsigned long long& out2) {
+    unsigned long long my_b1 = 0ull, my_b2 = 0ull;
+    const int max_m = min(end_k + 1, 8);
+    int pat[8];
+    for (int i = 0; i < end_k && i < 8; ++i) pat[i] = ctok[end_k - 1 - i];
+    if (end_k < 8) pat[end_k] = pld_hist[P & kMask];
+    const int lo = max(*pld_lo, P - 4096);
+    for (int j = lo + req_ng - 1 + tid; j < P; j += blockDim.x) {
+      if (pld_hist[j & kMask] != pat[0]) continue;
+      if (pld_hist[(j - 1) & kMask] != pat[1]) continue;
+      int ng = 2;
+      while (ng < max_m && pld_hist[(j - ng) & kMask] == pat[ng]) ++ng;
+      if (ng >= req_ng) {
+        const unsigned long long sc = ((unsigned long long)ng << 32) | (unsigned int)j;
+        ins2(my_b1, my_b2, sc);
+      }
+    }
+    reduce_top2(my_b1, my_b2, out1, out2);
+  };
+
+  if (csurv[base_k - 1] >= pld_thresh) {
+    unsigned long long b1 = 0ull, b2 = 0ull;
+    search_suffix_top2(base_k, min_ng, b1, b2);
+    if (tid == 0 && b1 > 0ull) {
+      const int ng1 = (int)(b1 >> 32);
+      const int bj1 = (int)(b1 & 0xFFFFFFFFu);
+      const int max_lim = min(min(cap - base_k, P - bj1), in->pos_end - 1 - (P + base_k));
+      if (consensus) {
+        int avail = 0;
+        float decay = 0.96f;
+        const int ng2 = (b2 > 0ull) ? (int)(b2 >> 32) : 0;
+        const bool valid_pair = (b2 > 0ull) && (ng2 >= min(ng1, 4));
+        if (valid_pair) {
+          const int bj2 = (int)(b2 & 0xFFFFFFFFu);
+          const int lim = min(max_lim, P - bj2);
+          int agree = 0;
+          while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+          if (agree >= 2) {
+            avail = agree;
+            decay = 0.96f;
+          } else if (ng1 >= 6 && ng2 < 5) {
+            avail = min(5, max_lim);
+            decay = 0.92f;
+          }
+        } else if (ng1 >= 5) {
+          avail = min((ng1 >= 6) ? 6 : 4, max_lim);
+          decay = (ng1 >= 6) ? 0.94f : 0.90f;
+        } else if (use_v11 && b2 == 0ull && ng1 == 4 && csurv[base_k - 1] >= 0.45f) {
+          avail = min(4, max_lim);
+          decay = 0.88f;
+        }
+        if (avail >= 3 || (avail == 2 && csurv[base_k - 1] >= 0.40f)) {
+          float p = fmaxf(csurv[base_k - 1], 0.25f);
+          for (int q = 0; q < avail; ++q) {
+            p *= decay;
+            ctok[base_k + q] = pld_hist[(bj1 + 1 + q) & kMask];
+            csurv[base_k + q] = p;
+          }
+          s_emitted = avail;
+        }
+      } else {
+        const bool ok_ng = !adaptive || ng1 >= 4 || (csurv[base_k - 1] >= fmaxf(pld_thresh, 0.40f));
+        if (ok_ng) {
+          int max_ext = cap - base_k;
+          if (adaptive) {
+            if (ng1 == 3) max_ext = min(max_ext, 4);
+            else if (ng1 == 4) max_ext = min(max_ext, 6);
+          }
+          const int avail = min(max_ext, max_lim);
+          if (avail >= 1) {
+            const float decay = (ng1 >= 6) ? 0.96f : ((ng1 == 5) ? 0.92f : ((ng1 == 4) ? 0.85f : 0.78f));
+            float p = csurv[base_k - 1];
+            for (int q = 0; q < avail; ++q) {
+              p *= decay;
+              ctok[base_k + q] = pld_hist[(bj1 + 1 + q) & kMask];
+              csurv[base_k + q] = p;
+            }
+            s_emitted = avail;
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (use_sg && s_emitted == 0) {
+      int ctx[16];
+      const int nh = 16 - base_k;
+      for (int i = 0; i < nh; ++i) ctx[i] = pld_hist[(P - (nh - 1) + i) & kMask];
+      for (int i = 0; i < base_k; ++i) ctx[nh + i] = ctok[i];
+      const int tail0 = ctx[15], tail1 = ctx[14];
+      const int lo = max(*pld_lo, P - 4096);
+      unsigned long long sg1 = 0ull, sg2 = 0ull;
+      for (int j = lo + 12 + tid; j < P; j += blockDim.x) {
+        if (pld_hist[j & kMask] != tail0) continue;
+        const int tlen = (pld_hist[(j - 1) & kMask] == tail1) ? 2 : 1;
+        int best_sc = 0;
+        for (int c = 1; c <= 9 && (15 - tlen - c - 2) >= 0; ++c) {
+          const int a0 = ctx[15 - tlen - c];
+          const int a1 = ctx[15 - tlen - c - 1];
+          const int a2 = ctx[15 - tlen - c - 2];
+          for (int g = 1; g <= 12 && (j - tlen - g - 2) >= lo; ++g) {
+            if (pld_hist[(j - tlen - g) & kMask] == a0 && pld_hist[(j - tlen - g - 1) & kMask] == a1 &&
+                pld_hist[(j - tlen - g - 2) & kMask] == a2) {
+              best_sc = 6 + tlen;
+              break;
+            }
+          }
+          if (best_sc > 0) break;
+        }
+        if (best_sc > 0) {
+          const unsigned long long sc = ((unsigned long long)best_sc << 32) | (unsigned int)j;
+          ins2(sg1, sg2, sc);
+        }
+      }
+      unsigned long long o1 = 0ull, o2 = 0ull;
+      reduce_top2(sg1, sg2, o1, o2);
+      if (tid == 0 && o1 > 0ull && o2 > 0ull) {
+        const int bj1 = (int)(o1 & 0xFFFFFFFFu);
+        const int bj2 = (int)(o2 & 0xFFFFFFFFu);
+        const int lim = min(min(min(cap - base_k, P - bj1), P - bj2), in->pos_end - 1 - (P + base_k));
+        int agree = 0;
+        while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+        if (agree >= 3 || (agree == 2 && csurv[base_k - 1] >= 0.45f)) {
+          float p = fmaxf(csurv[base_k - 1], 0.25f);
+          for (int q = 0; q < agree; ++q) {
+            p *= 0.94f;
+            ctok[base_k + q] = pld_hist[(bj1 + 1 + q) & kMask];
+            csurv[base_k + q] = p;
+          }
+          s_emitted = agree;
+        }
+      }
+    }
+    __syncthreads();
+    if (use_ng2 && s_emitted == 0) {
+      unsigned long long n1 = 0ull, n2 = 0ull;
+      search_suffix_top2(base_k, 2, n1, n2);
+      if (tid == 0 && n1 > 0ull && n2 > 0ull) {
+        const int bj1 = (int)(n1 & 0xFFFFFFFFu);
+        const int bj2 = (int)(n2 & 0xFFFFFFFFu);
+        const int lim = min(min(min(cap - base_k, P - bj1), P - bj2), in->pos_end - 1 - (P + base_k));
+        int agree = 0;
+        while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+        if (agree >= 3) {
+          float p = fmaxf(csurv[base_k - 1], 0.25f);
+          for (int q = 0; q < agree; ++q) {
+            p *= 0.92f;
+            ctok[base_k + q] = pld_hist[(bj1 + 1 + q) & kMask];
+            csurv[base_k + q] = p;
+          }
+          s_emitted = agree;
+        }
+      }
+    }
+    __syncthreads();
+    if (use_v12 && s_emitted == 0 && base_k > kTrainedK && csurv[kTrainedK - 1] >= 0.35f &&
+        csurv[base_k - 1] < 0.75f) {
+      unsigned long long r1 = 0ull, r2 = 0ull;
+      const int ek6 = base_k - 1;
+      search_suffix_top2(ek6, 3, r1, r2);
+      if (tid == 0 && r1 > 0ull && r2 > 0ull) {
+        const int ng1 = (int)(r1 >> 32), ng2 = (int)(r2 >> 32);
+        if (ng2 >= min(ng1, 4)) {
+          const int bj1 = (int)(r1 & 0xFFFFFFFFu), bj2 = (int)(r2 & 0xFFFFFFFFu);
+          const int lim = min(min(min(cap - ek6, P - bj1), P - bj2), in->pos_end - 1 - (P + ek6));
+          int agree = 0;
+          while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+          if (agree >= 4) {
+            float p = fmaxf(csurv[ek6 - 1], 0.30f);
+            for (int q = 0; q < agree; ++q) {
+              p *= 0.96f;
+              ctok[ek6 + q] = pld_hist[(bj1 + 1 + q) & kMask];
+              csurv[ek6 + q] = p;
+            }
+            for (int q = ek6 + agree; q < kDecodeRows; ++q) csurv[q] = 0.f;
+            s_emitted = agree;
+          }
+        }
+      }
+      __syncthreads();
+      if (s_emitted == 0) {
+        unsigned long long k1 = 0ull, k2 = 0ull;
+        search_suffix_top2(kTrainedK, 3, k1, k2);
+        if (tid == 0 && k1 > 0ull && k2 > 0ull) {
+          const int ng1 = (int)(k1 >> 32), ng2 = (int)(k2 >> 32);
+          if (ng2 >= min(ng1, 4)) {
+            const int bj1 = (int)(k1 & 0xFFFFFFFFu), bj2 = (int)(k2 & 0xFFFFFFFFu);
+            const int lim = min(min(min(cap - kTrainedK, P - bj1), P - bj2), in->pos_end - 1 - (P + kTrainedK));
+            int agree = 0;
+            while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+            if (agree >= 5) {
+              float p = fmaxf(csurv[kTrainedK - 1], 0.30f);
+              for (int q = 0; q < agree; ++q) {
+                p *= 0.96f;
+                ctok[kTrainedK + q] = pld_hist[(bj1 + 1 + q) & kMask];
+                csurv[kTrainedK + q] = p;
+              }
+              for (int q = kTrainedK + agree; q < kDecodeRows; ++q) csurv[q] = 0.f;
+              s_emitted = agree;
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (use_v11 && s_emitted == 0 && base_k > kTrainedK && csurv[kTrainedK - 1] >= 0.55f &&
+        csurv[base_k - 1] < 0.40f) {
+      unsigned long long r1 = 0ull, r2 = 0ull;
+      search_suffix_top2(kTrainedK, 4, r1, r2);
+      if (tid == 0 && r1 > 0ull && r2 > 0ull) {
+        const int bj1 = (int)(r1 & 0xFFFFFFFFu), bj2 = (int)(r2 & 0xFFFFFFFFu);
+        const int lim = min(min(min(cap - kTrainedK, P - bj1), P - bj2), in->pos_end - 1 - (P + kTrainedK));
+        int agree = 0;
+        while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+        if (agree >= 3) {
+          float p = csurv[kTrainedK - 1];
+          for (int q = 0; q < agree; ++q) {
+            p *= 0.95f;
+            ctok[kTrainedK + q] = pld_hist[(bj1 + 1 + q) & kMask];
+            csurv[kTrainedK + q] = p;
+          }
+          for (int q = kTrainedK + agree; q < kDecodeRows; ++q) csurv[q] = 0.f;
+          s_emitted = agree;
+        }
+      }
+    }
+  } else if ((adaptive || consensus) && base_k > kTrainedK && csurv[kTrainedK - 1] >= 0.45f &&
+             csurv[base_k - 1] < 0.25f) {
+    unsigned long long b1 = 0ull, b2 = 0ull;
+    search_suffix_top2(kTrainedK, 4, b1, b2);
+    if (tid == 0 && b1 > 0ull) {
+      const int ng1 = (int)(b1 >> 32);
+      const int bj1 = (int)(b1 & 0xFFFFFFFFu);
+      const int max_lim = min(min(cap - kTrainedK, P - bj1), in->pos_end - 1 - (P + kTrainedK));
+      int avail = 0;
+      if (consensus && b2 > 0ull) {
+        const int bj2 = (int)(b2 & 0xFFFFFFFFu);
+        const int lim = min(max_lim, P - bj2);
+        while (avail < lim && pld_hist[(bj1 + 1 + avail) & kMask] == pld_hist[(bj2 + 1 + avail) & kMask]) ++avail;
+      } else if (!consensus || ng1 >= 5) {
+        const int max_ext = (ng1 >= 5) ? (cap - kTrainedK) : min(cap - kTrainedK, 6);
+        avail = min(max_ext, max_lim);
+      }
+      if (avail >= 2) {
+        const float decay = (ng1 >= 5) ? 0.94f : 0.88f;
+        float p = csurv[kTrainedK - 1];
+        for (int q = 0; q < avail; ++q) {
+          p *= decay;
+          ctok[kTrainedK + q] = pld_hist[(bj1 + 1 + q) & kMask];
+          csurv[kTrainedK + q] = p;
+        }
+        for (int q = kTrainedK + avail; q < kDecodeRows; ++q) csurv[q] = 0.f;
+        s_emitted = avail;
+      }
+    }
+  }
+}
+
+// After the draft pass: the drafts the next step verifies, by the gate (ops.h; at most max_drafts or ext_cap
+// for greedy PLD, its rows below pos_end); then the step is published.
 __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv,
-                            ops::SampleOut* outs, const float* cf, const int32_t* dsml_state, float think_thresh) {
+                            ops::SampleOut* outs, const float* cf, const int32_t* dsml_state, float think_thresh,
+                            int ext_cap, float ext_thresh, StepMs16 ms16, int draft_rows, int dynL) {
   if (threadIdx.x != 0) return;
   ops::SampleOut& o = outs[in->step % ops::kOutSlots];
   const int P = ss->pos0 + ss->count;
-  const int maxk = min(min(ops::kDrafts, in->max_drafts), in->pos_end - 1 - P);
   float eff_thresh = in->thresh;
   if (dsml_state && think_thresh > eff_thresh) {
     const int u = min(max(in->slot[0], 0), kMaxUnits - 1);
     if (dsml_state[2 * kMaxUnits + u] == P && dsml_state[3 * kMaxUnits + u] == ss->bonus)
       eff_thresh = think_thresh;
   }
+  const bool pld = ext_cap > ops::kDrafts;
+  const bool greedy = !(in->samp[0].temperature > 0.f);
+  const int dr = (dynL > 0 && draft_rows > dspark::kDraftModel && ss->count - 1 < dynL) ? dspark::kDraftModel : draft_rows;
+  const int base_k = min(dr, max(0, in->max_drafts));
+  const int raw_cap = (pld && in->max_drafts > 0 && greedy) ? ext_cap : min(ops::kDrafts, in->max_drafts);
+  const int maxk = min(min(raw_cap, kDecodeRows - 1), in->pos_end - 1 - P);
   int k = 0;
-  if (in->gate == ops::kGateRatio) {
-    // a step emits 1 + its accepted drafts, and d_1 .. d_n are all accepted with probability survival[n - 1]
-    float e = 1.f, best = 1.f / in->step_ms[0];
+  if (pld && greedy && ms16.mode == 1) {
+    float e = 1.f, best = 1.f / ms16.ms[0];
     for (int n = 1; n <= maxk; ++n) {
+      if (surv[n - 1] <= 0.f) break;
+      e += surv[n - 1];
+      const float r = e / ms16.ms[n];
+      if (r > best) best = r, k = n;
+    }
+  } else if (pld && greedy && ms16.mode == 2) {
+    const int base_max = min(maxk, base_k);
+    while (k < base_max && surv[k] >= eff_thresh) ++k;
+    if (k == base_k && maxk > base_k && surv[base_k] > 0.f) {
+      float e = 1.f;
+      for (int j = 0; j < base_k; ++j) e += surv[j];
+      float best = e / ms16.ms[base_k];
+      for (int n = base_k + 1; n <= maxk; ++n) {
+        if (surv[n - 1] <= 0.f) break;
+        e += surv[n - 1];
+        const float r = e / ms16.ms[n];
+        if (r > best) best = r, k = n;
+      }
+    }
+  } else if (in->gate == ops::kGateRatio) {
+    // a step emits 1 + its accepted drafts, and d_1 .. d_n are all accepted with probability survival[n - 1]
+    const int base_max = min(maxk, ops::kDrafts);
+    float e = 1.f, best = 1.f / in->step_ms[0];
+    for (int n = 1; n <= base_max; ++n) {
       e += surv[n - 1];
       const float r = e / in->step_ms[n];
       if (r > best) best = r, k = n;
     }
+    if (pld && k == base_k && maxk > base_k) {
+      const float th2 = ext_thresh >= 0.f ? ext_thresh : 0.15f;
+      while (k < maxk && surv[k] >= th2) ++k;
+    }
   } else if (in->gate == ops::kGateMarginal) {
-    while (k < maxk && surv[k] >= eff_thresh * (in->step_ms[k + 1] - in->step_ms[k])) ++k;
+    const int base_max = min(maxk, ops::kDrafts);
+    while (k < base_max && surv[k] >= eff_thresh * (in->step_ms[k + 1] - in->step_ms[k])) ++k;
+    if (pld && k == base_k && maxk > base_k) {
+      const float th2 = ext_thresh >= 0.f ? ext_thresh : in->thresh * (in->step_ms[min(base_k, ops::kDrafts)] - in->step_ms[max(0, min(base_k, ops::kDrafts) - 1)]);
+      while (k < maxk && surv[k] >= th2) ++k;
+    }
   } else {
-    while (k < maxk && surv[k] >= eff_thresh) ++k;
+    while (k < maxk) {
+      const float th = (pld && k >= base_k && ext_thresh >= 0.f) ? ext_thresh : eff_thresh;
+      if (!(surv[k] >= th)) break;
+      ++k;
+    }
   }
+  const int ntok = pld ? kDecodeRows : ops::kSessTok;
   ss->next_rows = 1 + k;
   ss->next_pos0 = P;
   ss->next_tok[0] = ss->bonus;
-  for (int j = 1; j < ops::kSessTok; ++j) ss->next_tok[j] = j <= k ? drafts[j - 1] : 0;
+  for (int j = 1; j < ntok; ++j) ss->next_tok[j] = j <= k ? drafts[j - 1] : 0;
   o.next_rows = 1 + k;
   o.next_pos0 = P;
-  for (int j = 0; j < ops::kSessTok; ++j) o.next_tok[j] = ss->next_tok[j];
+  for (int j = 0; j < ntok; ++j) o.next_tok[j] = ss->next_tok[j];
   for (int j = 0; j < ops::kDrafts; ++j) o.drafts[j] = drafts[j], o.survival[j] = surv[j];
   if (cf)
     for (int j = 0; j < 16; ++j) o.cf[j] = cf[j];
@@ -861,13 +1382,35 @@ class RingComm final : public dspark::Comm {
       off += (uint32_t)(g.width * g.rows);
       words = std::max(words, (int)(g.rows * g.width / 4));
     }
+    a.used_words = off / 4;
     a.total = (off + 15) / 16 * 16;
     a.n = n;
     if (a.total > kBlock) die("spec: all_gather of %u bytes", a.total);
+    static const bool fuse_ag = [] {
+      const char* e = getenv("DSGB10_SPEC_FUSE_AG");
+      return e && atoi(e) != 0;  // default off
+    }();
+    if (fuse_ag && a.total <= ch_.cap) {
+      const int blocks = std::max(1, std::min(16, (4 * words + 255) / 256));
+      k_spec_allgather<<<blocks, 256, 0, s>>>(ch_, a);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
     const int blocks = std::max(1, std::min(16, (words + 255) / 256));
     k_gather_pack<<<blocks, 256, 0, s>>>(a, send_);
     comm::allgather(ch_, send_, recv_, a.total, s);
     k_gather_unpack<<<std::min(64, 4 * blocks), 256, 0, s>>>(a, recv_);
+  }
+  bool all_reduce_hc(const void* src, bool f32, int R, const uint16_t* res, const float* post, const float* comb,
+                     uint16_t* dst, cudaStream_t s) override {
+    static const bool fuse_hc = [] {
+      const char* e = getenv("DSGB10_SPEC_FUSE_HC");
+      return e && atoi(e) != 0;  // default off
+    }();
+    if (!fuse_hc || R < 1 || R > kMaxRows || (size_t)R * kDim * (f32 ? 4 : 2) > ch_.cap) return false;
+    ops::allreduce_hc(ch_, src, f32, R, reinterpret_cast<const ops::bf16*>(res), post, comb, nullptr,
+                      reinterpret_cast<ops::bf16*>(dst), nullptr, nullptr, s);
+    return true;
   }
   void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) override {
     if (n > (size_t)dspark::kWideRows * dspark::kDim) die("spec: all_reduce of %zu", n);
@@ -945,6 +1488,15 @@ Spec::~Spec() {
   cudaFree(pf_mh);
   cudaFree(pf_acc);
   cudaFreeHost(pf_acc_h);
+  cudaFree(pld_tok);
+  cudaFree(pld_surv);
+  cudaFree(acc1_cnt);
+  cudaFree(acc1_pos);
+  cudaFree(acc2_cnt);
+  cudaFree(acc2_pos);
+  cudaFree(pld_hist);
+  cudaFree(pld_lo);
+  cudaFreeHost(pld_stage_h);
 }
 
 }  // namespace detail
@@ -979,6 +1531,23 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     comm::allgather(ch, b.gate, g, (size_t)dspark::kExperts / kRanks * kDim * 2, st);
     b.gate_all = g;
     sp.whole.push_back(g);
+    static const bool draft_sc = [] {
+      const char* e = getenv("DSGB10_DRAFT_SC");
+      return e && atoi(e) != 0;  // default off
+    }();
+    if (draft_sc) {
+      const size_t n13 = dsk::scale_code_words(dspark::kExperts, kInterPart, kDim / 32);
+      const size_t n2 = dsk::scale_code_words(dspark::kExperts, kDim, kInterPart / 32);
+      uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
+      int b1, b3, b2;
+      dsk::scale_code(b.moe.s1, dspark::kExperts, kInterPart, kDim / 32, code, &b1, st);
+      dsk::scale_code(b.moe.s3, dspark::kExperts, kInterPart, kDim / 32, code + n13, &b3, st);
+      dsk::scale_code(b.moe.s2, dspark::kExperts, kDim, kInterPart / 32, code + 2 * n13, &b2, st);
+      b.moe.c1 = {code, (uint32_t)b1 * 0x01010101u};
+      b.moe.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
+      b.moe.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
+      sp.whole.push_back(code);
+    }
   }
   if (opt.draft_fp8 || opt.draft_head4) {
     uint8_t* q = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim);
@@ -1159,6 +1728,24 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sp.pf_mh = dalloc<uint16_t>((size_t)kRanks * sp.pf_rows * dspark::kMainK);
   sp.pf_acc = dalloc<int>(2 * (size_t)sp.pf_groups);
   sp.pf_acc_h = halloc<int>(2 * (size_t)sp.pf_groups);
+  if (spec_pld_mode() > 0) {
+    sp.pld_tok = dalloc<int>(kDecodeRows);
+    sp.pld_surv = dalloc<float>(kDecodeRows);
+    sp.acc1_cnt = dalloc<int>(1);
+    sp.acc1_pos = dalloc<int>(1);
+    sp.acc2_cnt = dalloc<int>(1);
+    sp.acc2_pos = dalloc<int>(1);
+    sp.pld_hist = dalloc<int>(8192);
+    sp.pld_lo = dalloc<int>(1);
+    sp.pld_stage_h = halloc<int>(8193);
+    CUDA_CHECK(cudaMemsetAsync(sp.pld_tok, 0, kDecodeRows * sizeof(int), st));
+    CUDA_CHECK(cudaMemsetAsync(sp.pld_surv, 0, kDecodeRows * sizeof(float), st));
+    CUDA_CHECK(cudaMemsetAsync(sp.pld_hist, 0, 8192 * sizeof(int), st));
+    CUDA_CHECK(cudaMemsetAsync(sp.pld_lo, 0, sizeof(int), st));
+    if (rank == 0)
+      std::fprintf(stderr, "spec: Consensus PLD on (DSGB10_PLD=%d, cap=%d, thresh=%.2f, accept=%.2f, ratio=%d)\n",
+                   spec_pld_mode(), spec_pld_cap(), spec_pld_thresh(), spec_pld_accept(), spec_step_ms16().mode);
+  }
   sync();
 }
 
@@ -1250,10 +1837,15 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   CUDA_CHECK(cudaGraphCreate(&g, 0));
   cudaGraphConditionalHandle h;
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&h, g, 0, 0));
+  const int pld_mode = spec_pld_mode();
+  const int pld_cap = pld_mode > 0 ? spec_pld_cap() : 0;
+  const bool pld_on = pld_mode > 0 && pld_cap > dspark::draft_rows();
+  const int kBodies = pld_on ? std::min(kDecodeRows, std::max(kMaxSessRows, pld_cap + 1)) : kMaxSessRows;
   // the step's rows, and the switch's value
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
-  const int cert_bodies = cert.on && head_coded ? kMaxSessRows : 0;  // stack4 + Wave 12 CERT=2
-  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, cert_bodies, cert.sampled ? 1 : 0);
+  // stack4 + Wave 12 CERT=2: model.cu's kCertRows = 12 certified bodies at most
+  const int cert_bodies = cert.on && head_coded ? std::min(kBodies, 12) : 0;
+  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, kBodies, cert_bodies, cert.sampled ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1264,8 +1856,6 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   // the switch: body R - 1 runs R rows. One session's step has at most kMaxSessRows rows (next_in: a given
   // step's, from serve's small turns of up to --small-rows; a verify step's 1 + kDrafts), so that many bodies,
   // whatever kMaxRows (B4: the batch steps of several sessions have graphs of their own).
-  constexpr int kBodies = kMaxSessRows;
-  static_assert(kBodies <= ops::kLowRows && kBodies >= 1 + ops::kDrafts, "the spec switch's bodies");
   cudaGraphNodeParams cp{};
   cp.type = cudaGraphNodeTypeConditional;
   cp.conditional.handle = h;
@@ -1290,15 +1880,43 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     nodes += k;
   }
   sp.nodes = nodes;
-  // the verdicts (the sampler's grid of kLowRows blocks: the bodies hold at most that many rows), the draft
-  // module, the next step's rows, the publication
-  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &sw, nullptr, 1, mode));
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, dsml_state);
-  if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
-  // the step's session's windows (every entry of its slot table holds its slot)
+  // the verdicts (the sampler's grid of kLowRows blocks, or kDecodeRows when PLD runs up to 16 rows), the draft
+  // module's accept (split into <=8 + conditional >8 when PLD is on), the next step's rows, the publication
   const int* slot = nunits > 1 ? in_d->slot : nullptr;
-  sp.draft->accept(sp.mh, &sp.ss->count, &sp.ss->pos0, st, slot);
   static const int dynL = getenv("DSGB10_DRAFT_DYN") ? atoi(getenv("DSGB10_DRAFT_DYN")) : 0;
+  const int draft_rows = dspark::draft_rows();
+  const int srows = kBodies <= ops::kLowRows ? ops::kLowRows : ops::kDecodeRows;
+  if (pld_on) {
+    cudaGraphConditionalHandle hacc2;
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&hacc2, g, 0, 0));
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &sw, nullptr, 1, mode));
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, srows, dsml_state);
+    k_pld_record<<<1, 32, 0, st>>>(in_d, sp.ss, sp.pld_hist, sp.pld_lo);
+    if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
+    k_spec_acc_split<<<1, 32, 0, st>>>(sp.ss, sp.acc1_cnt, sp.acc1_pos, sp.acc2_cnt, sp.acc2_pos, hacc2);
+    sp.draft->accept(sp.mh, sp.acc1_cnt, sp.acc1_pos, st, slot);
+    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+    const std::vector<cudaGraphNode_t> acc1_tail(deps, deps + nd);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    cudaGraphNodeParams ap2{};
+    ap2.type = cudaGraphNodeTypeConditional;
+    ap2.conditional.handle = hacc2;
+    ap2.conditional.type = cudaGraphCondTypeIf;
+    ap2.conditional.size = 1;
+    cudaGraphNode_t if_acc2;
+    CUDA_CHECK(cudaGraphAddNode(&if_acc2, g, acc1_tail.data(), nullptr, acc1_tail.size(), &ap2));
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ap2.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
+    sp.draft->accept(sp.mh + (size_t)dspark::kMaxAcc * dspark::kMainK, sp.acc2_cnt, sp.acc2_pos, st,
+                     slot ? slot + dspark::kMaxAcc : nullptr);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &if_acc2, nullptr, 1, mode));
+  } else {
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &sw, nullptr, 1, mode));
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, srows, dsml_state);
+    if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
+    // the step's session's windows (every entry of its slot table holds its slot)
+    sp.draft->accept(sp.mh, &sp.ss->count, &sp.ss->pos0, st, slot);
+  }
   if (dynL > 0 && dspark::draft_rows() > dspark::kDraftModel) {  // blk7: a switch over two draft passes (5 rows / the long block)
     cudaGraphConditionalHandle hd;
     CUDA_CHECK(cudaGraphConditionalHandleCreate(&hd, g, 0, 0));
@@ -1338,8 +1956,18 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     }
     return 0.f;
   }();
-  k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw(),
-                                dsml_state, think_thresh);
+  const StepMs16 ms16 = spec_step_ms16();
+  if (pld_on) {
+    k_spec_pld_ext<<<1, 256, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), draft_rows, dynL,
+                                      sp.pld_tok, sp.pld_surv, pld_cap, sp.pld_hist, sp.pld_lo, pld_mode,
+                                      spec_pld_thresh());
+    CUDA_CHECK(cudaGetLastError());
+    k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.pld_tok, sp.pld_surv, out_h, sp.draft->cf_raw(),
+                                  dsml_state, think_thresh, pld_cap, spec_pld_accept(), ms16, draft_rows, dynL);
+  } else {
+    k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw(),
+                                  dsml_state, think_thresh, 0, -1.f, ms16, draft_rows, dynL);
+  }
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
@@ -1732,6 +2360,29 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     hist.resize(pos0);
     for (int r = 0; r < R; ++r) hist.push_back(tokens[r]);
     engram_prepare(pos0, R, seq);
+  }
+  if (spec_pld_mode() > 0 && spec->pld_hist) {
+    if (n && !store) wait_done(n - 1);  // ensure prior step finished reading pinned staging
+    const int n_avail = (int)std::min<size_t>(hist.size(), (size_t)pos0);
+    const int lo = std::max(0, n_avail - 4096);
+    if (n_avail > lo) {
+      for (int p = lo; p < n_avail; ++p) spec->pld_stage_h[p & 8191] = hist[p];
+      spec->pld_stage_h[8192] = lo;
+      const int i0 = lo & 8191, i1 = (n_avail - 1) & 8191;
+      if (i0 <= i1) {
+        CUDA_CHECK(cudaMemcpyAsync(spec->pld_hist + i0, spec->pld_stage_h + i0, (size_t)(i1 - i0 + 1) * sizeof(int),
+                                   cudaMemcpyHostToDevice, st));
+      } else {
+        CUDA_CHECK(cudaMemcpyAsync(spec->pld_hist + i0, spec->pld_stage_h + i0, (size_t)(8192 - i0) * sizeof(int),
+                                   cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(spec->pld_hist, spec->pld_stage_h, (size_t)(i1 + 1) * sizeof(int),
+                                   cudaMemcpyHostToDevice, st));
+      }
+      CUDA_CHECK(cudaMemcpyAsync(spec->pld_lo, spec->pld_stage_h + 8192, sizeof(int), cudaMemcpyHostToDevice, st));
+    } else {
+      spec->pld_stage_h[8192] = pos0;
+      CUDA_CHECK(cudaMemcpyAsync(spec->pld_lo, spec->pld_stage_h + 8192, sizeof(int), cudaMemcpyHostToDevice, st));
+    }
   }
   const cudaGraphExec_t e = spec_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);
