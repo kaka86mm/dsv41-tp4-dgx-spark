@@ -38,7 +38,7 @@ using ops::SampleOut;
 // are picked by the request's own noise. Greedy requests are never on it.
 int gsample_mode();  // model.cu: DSGB10_GSAMPLE, read once
 inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {
-  int32_t k = top_k > 0 ? (top_k < ops::kSampExact ? top_k : ops::kSampExact - 1) : 0;
+  int32_t k = top_k > 0 ? (top_k < ops::kSampGlp ? top_k : ops::kSampTopKMask) : 0;
   const int mode = gsample_mode();
   if (mode <= 0) return top_k > 0 ? k : top_k;
   const bool trunc = k > 0 || top_p < 1.f;
@@ -168,6 +168,10 @@ struct Options {
   // EXPERIMENT, bench only (docs/engine.md, "Draft trees"): every spec step's draft pass also runs the
   // drafter's probe (dspark::Draft::probe) along SpecCfg::probe, into SampleOut::probe
   bool tree_probe = false;
+  // GLP spec v3 (model/glp.h): --glp-file + optional --glp-alpha (< 0: glp.alpha_default). Loaded in the
+  // Model constructor (fail-closed: a bad file stops startup); requests opt in with kFlagGlp.
+  std::string glp_file;
+  float glp_alpha = -1.f;
 };
 
 class Model {
@@ -394,6 +398,10 @@ class Model {
   // Opt-in recurrent-depth looping (R5-A@300; default depth = 1, zero overhead).
   void set_loop_depth(int d);
   bool loop_loaded() const;
+  // GLP spec v3 (model/glp.h): enable/disable the prefill path's GLP hooks for the command; requests set
+  // ops::kSampGlp per row in Sampling::top_k for the decode path. glp_loaded(): --glp-file loaded.
+  void set_glp(bool on);
+  bool glp_loaded() const;
 
   int rank() const;
   cudaStream_t stream() const;

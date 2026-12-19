@@ -197,7 +197,7 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
       bool ok = d->rows >= 1 && d->rows <= cert_bodies;
       for (int r = 0; ok && r < d->rows; ++r) {
         const ops::StepSamp& sp = d->samp[min(max(d->sess[r], 0), ops::kMaxSess - 1)];
-        const int tk = sp.top_k > 0 ? (sp.top_k & (ops::kSampExact - 1)) : 0;
+        const int tk = sp.top_k > 0 ? (sp.top_k & ops::kSampTopKMask) : 0;
         const bool greedy = !(sp.temperature > 0.f);
         const bool gum_ok = cert_sampled && sp.temperature > 0.f && sp.top_p >= 1.f && tk == 0;
         ok = (greedy || gum_ok) && sp.n_top <= 0;

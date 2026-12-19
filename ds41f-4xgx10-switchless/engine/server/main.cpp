@@ -309,6 +309,9 @@ struct Args {
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;
   bool head_raw = false, no_l2pf = false;
   std::string draft_weights;  // --draft-weights FILE: the drafter (mtp.*) from this rank file instead of --weights
+  std::string glp_file;  // --glp-file FILE: GLP spec v3 (model/glp.h); requests opt in with kFlagGlp
+  float glp_alpha = -1.f;  // --glp-alpha: < 0 uses glp.alpha_default
+  bool glp_set = false;
   int spec_drafts = -1;  // blk7: -1: the one-session pass's rows (dspark::draft_rows(), DSGB10_DRAFT_MAX; 5 by default)
   float spec_thresh = -1.f;
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};
@@ -330,6 +333,12 @@ Args parse(int argc, char** argv) {
     else if (s == "--golden") a.golden = val();
     else if (s == "--weights") a.weights = val();
     else if (s == "--draft-weights") a.draft_weights = val();
+    else if (s == "--glp-file") {
+      if (a.glp_set) die("--glp-file given more than once");
+      a.glp_file = val();
+      a.glp_set = true;
+    }
+    else if (s == "--glp-alpha") a.glp_alpha = (float)std::atof(val().c_str());
     else if (s == "--hashmap") a.hashmap = val();
     else if (s == "--shard1") a.shard[0] = val();
     else if (s == "--shard14") a.shard[1] = val();
@@ -632,6 +641,8 @@ int main(int argc, char** argv) {
   mo.big_slots = a.big_slots;
   mo.bgraph_bodies = a.bgraph_bodies, mo.bgraph_noif = a.bgraph_noif, mo.bgraph_check = a.bgraph_check;
   mo.l2pf = !a.no_l2pf;
+  mo.glp_file = a.glp_file;
+  mo.glp_alpha = a.glp_alpha;
   model::Model m(a.rank, mo);
   m.use_slot(a.slot);
   // 2. the ring (waits for the other three ranks)

@@ -147,9 +147,15 @@ struct LoopScope {
   LoopScope(model::Model& m_, uint32_t fl) : m(m_) { m.set_loop_depth((fl & kCmdLoop) ? 2 : 1); }
   ~LoopScope() { m.set_loop_depth(1); }
 };
+struct GlpScope {
+  model::Model& m;
+  GlpScope(model::Model& m_, uint32_t fl) : m(m_) { m.set_glp((fl & kCmdGlp) != 0); }
+  ~GlpScope() { m.set_glp(false); }
+};
 
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
   LoopScope _ls(m, c.flags);
+  GlpScope _gs(m, c.flags);
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
   const uint64_t n =
       m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0);
@@ -159,6 +165,7 @@ uint64_t run_prefill(model::Model& m, const Cmd& c) {
 
 uint64_t run_rows(model::Model& m, const Cmd& c) {
   LoopScope _ls(m, c.flags);
+  GlpScope _gs(m, c.flags);
   uint64_t n;
   if (m.spec() && !(c.flags & kCmdLoop)) {  // the rows go into the draft module's windows too
     model::SpecCfg sc;
@@ -481,6 +488,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
 
 DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on0) {
   LoopScope _ls(m, c.flags);
+  GlpScope _gs(m, c.flags);
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   // exact (DSGB10_BITS_LOG=FILE, measurement only, rank 0): every emitted token with the bits of its logit and of its
   // log-probability, and the step that computed it (mode, the step's rows, the row)
@@ -565,6 +573,7 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
 std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                  const OnBatch& on) {
   LoopScope _ls(m, c.flags);
+  GlpScope _gs(m, c.flags);
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
   std::vector<BatchEnd> end(n);
@@ -697,6 +706,7 @@ void bcast_tf(comm::Ring& ring, const Cmd& c, std::vector<BatchEntry>& e, std::v
 std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
                                  const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on,
                                  model::Sink* sink) {
+  GlpScope _gs(m, c.flags);
   const int n = (int)e.size(), G = c.rows;
   const int gmax = getenv("DSGB10_TF_SESSROWS") ? model::kMaxRows : model::kMaxSessRows;  // exact: a test of long runs
   if (n < 1 || n > model::ops::kMaxSess || G < 1 || G > gmax || (int)tokens.size() != n)
@@ -746,6 +756,7 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
 
 void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
                           const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on) {
+  GlpScope _gs(m, c.flags);
   const int n = (int)e.size();
   std::vector<int> slots(n), lens(n), pos0(n);
   std::vector<model::Sampling> sps(n);
@@ -775,6 +786,7 @@ void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<Batch
 // B3 (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo) {
+  GlpScope _gs(m, c.flags);
   constexpr int kD = model::ops::kDrafts;
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();

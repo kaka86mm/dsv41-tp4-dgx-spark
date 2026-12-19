@@ -579,7 +579,7 @@ class Server {
     const Request& rf = ready_.front();
     // Skip coalescing sleep immediately for requests try_batch_start unconditionally rejects.
     const int rf_n = (int)rf.prompt.size();
-    if (rf_n < 1 || rf_n >= o_.max_ctx || !rf.spans.empty() || (rf.h.flags & fe::kFlagLoop) || Io::cancelled(rf)) return;
+    if (rf_n < 1 || rf_n >= o_.max_ctx || !rf.spans.empty() || (rf.h.flags & fe::kFlagLoop) || (rf.h.flags & fe::kFlagGlp) || Io::cancelled(rf)) return;
     const bool cold_snap_ok = rf_n < o_.snap_every || (bp.packed && o_.ced && rf_n >= kReplay && rf_n <= bp.max_len);
     bool coal_ok = rf_n <= bp.max_tok && cold_snap_ok;
     const Session* s0 = find(rf.h.session_id);
@@ -1242,7 +1242,7 @@ class Server {
       const fe::SubmitHeader& h = rq.h;
       const int n = (int)rq.prompt.size();
       bool ok = n >= 1 && n < o_.max_ctx && h.session_id != 0 && h.max_new_tokens >= 1 &&
-                rq.stop.size() <= (size_t)kMaxStop && rq.spans.empty() && !(h.flags & fe::kFlagLoop) && !Io::cancelled(rq) &&
+                rq.stop.size() <= (size_t)kMaxStop && rq.spans.empty() && !(h.flags & fe::kFlagLoop) && !(h.flags & fe::kFlagGlp) && !Io::cancelled(rq) &&
                 (h.temperature >= 0.f) && (h.top_p > 0.f && h.top_p <= 1.f) &&
                 !flying_.count(h.session_id) && !seen_sid.count(h.session_id);
       if (ok) {
@@ -1354,9 +1354,10 @@ class Server {
       f.t_start = now_s();
       f.sp.temperature = h.temperature;
       f.sp.top_p = h.top_p;
-      f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 29) - 1), h.temperature, h.top_p,
+      f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (uint32_t)model::ops::kSampTopKMask), h.temperature, h.top_p,
                                         (h.flags & fe::kFlagSeed) != 0);
       if (h.flags & fe::kFlagExact) f.sp.top_k |= model::ops::kSampExact;
+      if (h.flags & fe::kFlagGlp) f.sp.top_k |= model::ops::kSampGlp;
       f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
       if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
@@ -1663,6 +1664,7 @@ class Server {
     else if (h.max_new_tokens < 1) err = "max_new_tokens 0";
     else if (f.rq.stop.size() > (size_t)kMaxStop) err = "more than " + std::to_string(kMaxStop) + " stop ids";
     else if (!(h.temperature >= 0.f) || !(h.top_p > 0.f && h.top_p <= 1.f)) err = "bad sampling parameters";
+    else if ((h.flags & fe::kFlagGlp) && !m_.glp_loaded()) err = "GLP requested but engine started without --glp-file";
     for (const int32_t t : f.rq.prompt)
       if (err.empty() && (t < 0 || t >= model::kVocab)) err = "token id out of range";
     for (size_t i = 0, end = 0; err.empty() && i < f.rq.spans.size(); ++i) {  // vision: spans in order, all image ids
@@ -1680,9 +1682,10 @@ class Server {
     f.sp.top_p = h.top_p;
     // couple (DSGB10_GSAMPLE): the Gumbel-path bit rides in top_k (model.h); without the variable this is the old value
     // (a top-k of 2^30 or more keeps every token either way)
-    f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 29) - 1), h.temperature, h.top_p,
+    f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (uint32_t)model::ops::kSampTopKMask), h.temperature, h.top_p,
                                       (h.flags & fe::kFlagSeed) != 0);
     if (h.flags & fe::kFlagExact) f.sp.top_k |= model::ops::kSampExact;
+    if (h.flags & fe::kFlagGlp) f.sp.top_k |= model::ops::kSampGlp;
     f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
     // stack4: a request that wants logprobs keeps the full head (the certified head gives the argmax, not the partition sum)
     if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
@@ -1954,6 +1957,7 @@ class Server {
         all_pf = false;
         c.op = kCmdRows;
         if (h.flags & fe::kFlagLoop) c.flags |= kCmdLoop;
+        if (h.flags & fe::kFlagGlp) c.flags |= kCmdGlp;
         std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
         issue(c);
         const uint64_t k = run_rows(m_, c);
@@ -1963,7 +1967,8 @@ class Server {
         S->w = std::max(S->w, pos + R + (m_.spec() ? std::max(dspark::draft_rows(), dspark::draft_rows_batch()) : 0));  // its draft's block keys
       } else {
         c.op = kCmdPrefill;
-        c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | ((h.flags & fe::kFlagLoop) ? kCmdLoop : 0);
+        c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | ((h.flags & fe::kFlagLoop) ? kCmdLoop : 0) |
+                  ((h.flags & fe::kFlagGlp) ? kCmdGlp : 0);
         const int rest = n - pos - R;
         c.next = rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(o_.prefill_rows, rest) : 0;
         for (int i = 0; i < c.n_snaps; ++i)
@@ -2279,6 +2284,7 @@ class Server {
     c.snap_every = o_.snap_every;
     const bool is_loop = (h.flags & fe::kFlagLoop) != 0;
     if (is_loop) { c.flags |= kCmdLoop; c.ahead = 0; }
+    if (h.flags & fe::kFlagGlp) c.flags |= kCmdGlp;
     c.spec = is_loop ? 0 : o_.spec;
     c.spec_drafts = o_.spec_drafts;
     c.spec_thresh = o_.spec_thresh;
@@ -2354,7 +2360,9 @@ class Server {
     c.op = drafts ? kCmdSpecBatch : kCmdBatch;
     c.n = n;
     c.slot = e[0].slot;
-    c.flags = (o_.spec && !want_loop ? kBatchSolo : 0) | (want_loop ? kCmdLoop : 0);
+    bool want_glp = false;
+    for (int k = 0; k < n; ++k) want_glp = want_glp || ((fl[k].rq.h.flags & fe::kFlagGlp) != 0);
+    c.flags = (o_.spec && !want_loop ? kBatchSolo : 0) | (want_loop ? kCmdLoop : 0) | (want_glp ? kCmdGlp : 0);
     if (drafts) {
       c.spec = 1;
       c.spec_drafts = o_.spec_drafts;

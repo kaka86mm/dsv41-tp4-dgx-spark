@@ -14,6 +14,7 @@
 
 #include "attn/launch.h"
 #include "kernels/common.cuh"
+#include "model/glp.h"
 #include "model/impl.h"
 #include "model/prefill.h"
 #include "model/spec.h"
@@ -142,8 +143,16 @@ int ar_bulk_min(int attn) {
 // 95 = the whole exact wide body, fast. DSGB10_WIDE_EXACT_GQ (0, 2, 4): moe_rows' groups a pass.
 // copy drafts: with DSGB10_EXACT_SOLO (exact_solo(), below) only inside the solo bodies (g_xbody): every other step keeps
 // the kernels of before.
-int wide_exact() {
+int wide_exact(int R = 0) {
   static const int v = getenv("DSGB10_WIDE_EXACT") ? atoi(getenv("DSGB10_WIDE_EXACT")) : 0;
+  // DSGB10_WIDE_DENSE_RG / _HI (tu95): on wide steps (17..64 rows, non-xbody), run the row-group
+  // dense GEMV families for R <= 32 / 33..64 (bit 32 skips wq_b where prefill TC GEMM wins). Unset/0: stock pico.
+  static const int wd_lo = getenv("DSGB10_WIDE_DENSE_RG") ? atoi(getenv("DSGB10_WIDE_DENSE_RG")) : 0;
+  static const int wd_hi = getenv("DSGB10_WIDE_DENSE_RG_HI") ? atoi(getenv("DSGB10_WIDE_DENSE_RG_HI")) : 0;
+  if (!g_xbody && R > kDecodeRows && R <= 64) {
+    if (R <= 32 && wd_lo > 0) return wd_lo;
+    if (R > 32 && wd_hi > 0) return wd_hi;
+  }
   return exact_solo() && !g_xbody ? 0 : v;
 }
 int wide_gq() {
@@ -165,7 +174,7 @@ int wide_mt() {
 int norm_nt(const dsk::GemvCfg& c, int R) {
   static const bool on = getenv("DSGB10_NORM_EXACT") && atoi(getenv("DSGB10_NORM_EXACT"));
   if (exact_solo() && !g_xbody) return 0;  // copy drafts: the solo bodies only
-  return on && (R <= kDecodeRows || wide_exact()) ? 32 * c.wn * c.wk : 0;
+  return on && (R <= kDecodeRows || wide_exact(R)) ? 32 * c.wn * c.wk : 0;
 }
 // exact: DSGB10_R16_EXACT=bits runs parts of a 9..16-row step through the kernels of a step of at most 8 rows, in two
 // groups (the weights are read once per group): 1 wq_a + wkv and wq_b, 2 wo_a + wo_b, 4 the router gate, 8 the MoE,
@@ -384,6 +393,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
 }
 
 Model::Impl::~Impl() {
+  glp_release(this);
   loop::free_state(loop_st);
   for (int i = 0; i < loop::kCoreLayers; ++i) {
     if (loop_ring_kv0[i]) cudaFree(loop_ring_kv0[i]);
@@ -760,8 +770,8 @@ void Model::Impl::engram_apply(int L, int R) {
   ops::wait_seq(&e_done[e], &in_d->e_wait[e], st);
   comm::allgather(ch, e_send[e], e_gath, engram_seg(R), st);
   ops::engram_pack(e_gath, e_off[e], R, e_xq, e_xs, st);
-  const int eg = R > kDecodeRows ? ((wide_exact() & 16) ? kDecodeRows : 0) : R > dsk::kLowRows && (r16_exact() & 16) ? dsk::kLowRows : 0;
-  if (eg && R > kDecodeRows && (wide_exact() & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
+  const int eg = R > kDecodeRows ? ((wide_exact(R) & 16) ? kDecodeRows : 0) : R > dsk::kLowRows && (r16_exact() & 16) ? dsk::kLowRows : 0;
+  if (eg && R > kDecodeRows && (wide_exact(R) & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
     const dsk::Fp8Seg es{w.e_wkv, w.e_skv, e_kv, kEngramN};
     dsk::gemv_fp8_rows(e_xq, e_xs, R, &es, 1, kEngramK, c8k, st);
   } else if (eg) {  // exact: the decode GEMV in groups
@@ -818,6 +828,7 @@ void Model::Impl::project(const bf16* stream, int L, int h, int R) {
 // for the mixes to be worked out on the side stream (ops::mix_ranks) before its all-reduce needs them.
 void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0) {
   const LayerW& w = lw[L];
+  GlpState& gs = glp_of(this);
   project(x, L, 0, R);
   // attn_norm + wq_a + wkv of this rank in one launch (CTA 0 also writes the normed input y);
   // the compressor's slice, then all into the full rows by one fused all-gather
@@ -828,7 +839,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   float* pcs = pck + (size_t)R * kCompPart;
   const dsk::Fp8Seg seg[2] = {{w.wqa, w.sqa, pqa, kQaPart}, {w.wkv, w.skv, pkv, kKvPart}};
   const bool wide = R > kDecodeRows;  // wide64 (docs/wide64.md): the prefill GEMMs
-  const int wx = wide ? wide_exact() : 0;
+  const int wx = wide ? wide_exact(R) : 0;
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
   const loop::LayerLoRA* ll = active_loop_lora(L);
   // Wave 4B: y (BF16 normed attention input) is only read by dumps, compressor (ncomp), indexer (idx_src), or LoRA.
@@ -926,10 +937,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
       dsk::gemv_fp8_norm(qa + (size_t)r0 * kQLora, w.q_norm, kNormEps, std::min<int>(dsk::kLowRows, R - r0), g, idx_src(L) ? 2 : 1,
                          kQLora, c8k, st);
     }
-  } else if ((wx & 65) == 65) {  // exact wide
+  } else if ((wx & 97) == 65) {  // exact wide (bit 32 = skip wq_b on R > 32 where prefill TC GEMM wins)
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
-  } else if (wx & 1) {
+  } else if ((wx & 33) == 1) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const dsk::Fp8Seg g[2] = {{w.wqb, w.sqb, q + (size_t)r0 * kQ, kQ}, {w.ix_wqb, w.ix_sqb, iqpre + (size_t)r0 * kIdxQ, kIdxQ}};
@@ -1040,7 +1051,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (use_wide_woa4) {
     dsk::quant_mxf4_perm_p(o, R, kQ, o8q, o8s, st);
     dsk::gemm_mxf4_woa_p(o8q, o8s, R, w.woa_4, w.soa_4, kOPart, kWoaK, kOGroupRows, oq, os, st);
-    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min) {
+    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min && !gs.has_layer(L)) {
       const int scols = kDim / attn_pipe;
       for (int c = 0; c < attn_pipe; ++c) {
         const int col0 = c * scols;
@@ -1061,7 +1072,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (use_wide_wob4) {
     if (!fuse_o8) dsk::act_quant(o, R, kQ, o8q, o8s, st);
     dsk::gemm_woa_fp8_p(o8q, o8s, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, oq, os, st, true);
-    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min) {
+    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min && !gs.has_layer(L)) {
       const int scols = kDim / attn_pipe;
       for (int c = 0; c < attn_pipe; ++c) {
         const int col0 = c * scols;
@@ -1086,7 +1097,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     } else {
       dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);
     }
-    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min) {
+    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min && !gs.has_layer(L)) {
       const int scols = kDim / attn_pipe;
       for (int c = 0; c < attn_pipe; ++c) {
         const int col0 = c * scols;
@@ -1120,6 +1131,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   l2pf(4, L, R);
   join(sa);
+  // GLP spec v3 Site A (paired attention writer): project this rank's wo_b partial before its all-reduce;
+  // the projection is linear, so the summed stream is the projection of the summed writer. Inactive rows
+  // (StepIn::samp[..].top_k without ops::kSampGlp) are untouched.
+  if (!attn_ar_done && gs.has_layer(L)) glp_project_1copy(part, R, gs.dir(L), gs.alpha, in_d, st);
   if (!attn_ar_done) {
     if (attn_bulk) {  // fused bulk all-reduce + hc_post_pre (same bits, zero sub round-trip)
       ops::allreduce_bulk_hc(ch, part, false, true, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
@@ -1226,6 +1241,7 @@ void Model::Impl::loop_shared_expert(int L, int M, const bf16* y_in, const uint8
 void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const loop::LayerLoRA* ll = active_loop_lora(L);
   const LayerW& w = lw[L];
+  GlpState& gs = glp_of(this);
   float* next_pm = pm[(L + 1) & 1];
   project(mid, L, 1, R);
   tag_gpu(sa, 2, 100u + (uint32_t)L); tag_gpu(sa, 3, 20);
@@ -1239,7 +1255,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   // ffn_norm + the router's 384 logits in one launch (CTA 0 also quantises the normed input for the
   // experts); the MoE runs the top-6 selection itself
   const bool wide = R > kDecodeRows;
-  const int wx = wide ? wide_exact() : 0;
+  const int wx = wide ? wide_exact(R) : 0;
   const int* osess = oea_solo() ? nullptr : in_d->sess;  // exact: no re-routing of one session's rows
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
   // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide
@@ -1364,7 +1380,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     }();
     const int wide_moe_bm = wide_moe_bm_cfg < 0 ? (R <= 96 ? 16 : R <= 160 ? 32 : 64) : wide_moe_bm_cfg;
     const bool ffn_bulk_p = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
-    const bool do_pipe = wide_sh() && wide_pipe >= 2 && R >= wide_pipe_min && ffn_bulk_p && wide_ar2() && dsk::moe_prefill_fuses(R);
+    const bool do_pipe = wide_sh() && wide_pipe >= 2 && R >= wide_pipe_min && ffn_bulk_p && wide_ar2() && dsk::moe_prefill_fuses(R) && !gs.has_layer(L);
     if (do_pipe) {
       dsk::MoePCfg mc;
       mc.phases = 1 | 4;
@@ -1439,6 +1455,16 @@ ffn_after_moe:
     }
   } else {
     ops::allreduce_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
+  }
+  // GLP spec v3 Site B (post-FFN fold, pre-Engram / pre-next-layer): project the four copies of x on their
+  // mean, and update yraw (the next attention's pre-norm input) for non-Engram next layers. Inactive rows
+  // keep allreduce_hc's yraw and x bit for bit.
+  if (gs.has_layer(L)) {
+    // The next layer is an Engram layer with a store: its fresh hc_pre recomputes yraw after it changes x,
+    // so Site B leaves yraw alone. Otherwise yraw (next attention's input or the final head's input) must
+    // be recomputed from the projected stream, including at the last layer.
+    const bool engran_next = L + 1 < opt.n_layers && engram_layer(L + 1) && store;
+    glp_project_4copy(x, engran_next ? nullptr : yraw, engran_next ? nullptr : next_pm, R, gs.dir(L), gs.alpha, in_d, st);
   }
   if (dumps) {
     dump(sink, L, "ffn_out", pos0, R, sub, kDim * 2);
@@ -2150,7 +2176,7 @@ __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict_
         const ops::StepSamp sp = in_d->samp[min(max(in_d->sess[b], 0), ops::kMaxSess - 1)];
         const float T = sp.temperature;
         const bool greedy = !(T > 0.f);
-        const int top_k = sp.top_k > 0 ? (sp.top_k & (ops::kSampExact - 1)) : 0;
+        const int top_k = sp.top_k > 0 ? (sp.top_k & ops::kSampTopKMask) : 0;
         const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);
         const int n_top = min(max(sp.n_top, 0), ops::kTopLogprobs);
         if (trunc || n_top > 0 || (!greedy && !sampled) || (relax_ok && in_d->spec == ops::kSpecVerify)) {
@@ -3154,7 +3180,16 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
 
 // ---- Model ----------------------------------------------------------------------------------------
 
-Model::Model(int rank, const Options& opt) : d_(std::make_unique<Impl>(rank, opt)) {}
+Model::Model(int rank, const Options& opt) : d_(std::make_unique<Impl>(rank, opt)) {
+  if (!opt.glp_file.empty()) {
+    GlpState& gs = glp_of(d_.get());
+    std::string err;
+    if (!gs.load(opt.glp_file, kDim, kLayers, opt.glp_alpha, &err))
+      die("glp: %s", err.empty() ? "cannot load --glp-file" : err.c_str());
+    if (rank == 0)
+      std::printf("glp: %s: %d layers armed, alpha %.3f\n", opt.glp_file.c_str(), gs.n_armed, gs.alpha);
+  }
+}
 Model::~Model() = default;
 void Model::bind(dsw::WeightFile& wf, comm::Ring& ring) { d_->bind(wf, ring); }
 void Model::bind_ring2(comm::Ring& ring) { d_->ch2 = ring.dev(), d_->has_ch2 = true; }
@@ -3280,6 +3315,11 @@ bool Model::cert_stats(uint32_t out[8]) const {
 }
 void Model::set_loop_depth(int d) { d_->loop_depth = (d >= 2 && d_->loop_st.loaded) ? d : 1; d_->loop_pass = 0; }
 bool Model::loop_loaded() const { return d_->loop_st.loaded; }
+void Model::set_glp(bool on) {
+  glp_on_of(d_.get()) = on;
+  if (d_->pf) d_->pf->glp_on = on;
+}
+bool Model::glp_loaded() const { return glp_of(d_.get()).loaded; }
 int Model::rank() const { return d_->rank; }
 cudaStream_t Model::stream() const { return d_->st; }
 
