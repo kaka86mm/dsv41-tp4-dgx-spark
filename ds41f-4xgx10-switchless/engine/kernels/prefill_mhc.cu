@@ -1436,17 +1436,16 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
           for (int nt = 0; nt < 3; ++nt)
 #pragma unroll
             for (int p = 2; p >= 0; --p) {
-              const int idx = (nt * 3 + p) * 2;
+              const int idx = p * 12 + nt * 2;
               pa::mma_bf16(part[nt], af, pa::word_of(fr[idx >> 2], idx & 3),
                            pa::word_of(fr[(idx + 1) >> 2], (idx + 1) & 3));
             }
-          if (cb + 1 < kNBlk) fn_load_range(cb + 1, 0, 4);
           pa::ldsm_x4(af, sm.ytile[st] + mrow * kYStride + (pj * kBCols + ph * 32 + 16 + (lane >> 4) * 8) * 2);
 #pragma unroll
           for (int nt = 0; nt < 3; ++nt)
 #pragma unroll
             for (int p = 2; p >= 0; --p) {
-              const int idx = ((3 + nt) * 3 + p) * 2;
+              const int idx = p * 12 + 6 + nt * 2;
               pa::mma_bf16(part[nt], af, pa::word_of(fr[idx >> 2], idx & 3),
                            pa::word_of(fr[(idx + 1) >> 2], (idx + 1) & 3));
             }
@@ -1454,7 +1453,7 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
           for (int nt = 0; nt < 3; ++nt)
 #pragma unroll
             for (int i = 0; i < 4; ++i) acc[nt][i] = __fadd_rn(acc[nt][i], part[nt][i]);
-          if (cb + 1 < kNBlk) fn_load_range(cb + 1, 4, kFnU4);
+          if (cb + 1 < kNBlk) fn_load_range(cb + 1, 0, kFnU4);
         }
       }
     }
