@@ -66,6 +66,17 @@ struct Spec {
   uint16_t* pf_mh = nullptr;
   int* pf_acc = nullptr;    // device [pf_groups][2]: count, pos0
   int* pf_acc_h = nullptr;  // pinned staging
+  // Consensus PLD (DSGB10_PLD, MIT-adapted from DeepSeek-V4.1-Flash-1214-Thor-TP4): extends greedy one-session
+  // drafts past DSpark's 5..7 tokens up to 15 (R=1..16) with split accept (dspark::kMaxAcc == 8).
+  int* pld_tok = nullptr;      // device [kDecodeRows]: combined drafts (DSpark + PLD)
+  float* pld_surv = nullptr;   // device [kDecodeRows]: combined survival
+  int* acc1_cnt = nullptr;     // device [1]: first accept chunk count (<= kMaxAcc)
+  int* acc1_pos = nullptr;     // device [1]: first accept chunk pos0
+  int* acc2_cnt = nullptr;     // device [1]: second accept chunk count (when count > kMaxAcc)
+  int* acc2_pos = nullptr;     // device [1]: second accept chunk pos0
+  int* pld_hist = nullptr;     // device [8192]: GPU ring of accepted prompt + reply tokens
+  int* pld_lo = nullptr;       // device [1]: earliest valid position in pld_hist
+  int* pld_stage_h = nullptr;  // pinned [8193]: host staging for prompt tail [0..8191] + lo [8192]
   ~Spec();
 };
 

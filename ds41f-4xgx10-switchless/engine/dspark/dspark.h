@@ -179,6 +179,11 @@ class Comm {
   virtual void all_gather(const GatherSeg* segs, int n, cudaStream_t s) = 0;
   // dst [n] = bf16(the fp32 sum over the ranks of src [n], in rank order); src bf16 (f32 false) or fp32 partials
   virtual void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) = 0;
+  // Optional fused all_reduce + hc_post (bit-identical to all_reduce + attn::hc_post); returns false if unsupported.
+  virtual bool all_reduce_hc(const void* src, bool f32, int R, const uint16_t* res, const float* post,
+                             const float* comb, uint16_t* dst, cudaStream_t s) {
+    return false;
+  }
   // dst = the largest candidate over the ranks (ties: the lowest id)
   virtual void argmax(const Cand* src, Cand* dst, cudaStream_t s) = 0;
   // The same for `rows` candidates at once (dst[r] from src[r] of every rank, rows independent; a batch pass's
