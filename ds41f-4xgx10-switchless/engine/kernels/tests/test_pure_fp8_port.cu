@@ -20,7 +20,7 @@
 
 namespace dsk {
 void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
-                        const MoEWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg, int ag_slices,
+                        const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg, int ag_slices,
                         int ag_q);
 void prefill_pure_fp8_override(int swz, int tile, int woa, int up, int down);
 void prefill_mhc_override(int hc_v2);
