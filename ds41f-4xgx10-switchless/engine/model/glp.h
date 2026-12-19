@@ -428,6 +428,7 @@ struct GlpState {
   int n_armed = 0;
   float alpha = 1.f;
   int dim_ = 0;
+  uint64_t fingerprint = 0;  // FNV-1a of alpha, n_armed, layer ids and all loaded direction bytes
   float* d_dirs = nullptr;  // [kLayers][dim_], zero-filled for unarmed layers
   GlpState() = default;
   ~GlpState();

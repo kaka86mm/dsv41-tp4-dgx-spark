@@ -398,10 +398,16 @@ class Model {
   // Opt-in recurrent-depth looping (R5-A@300; default depth = 1, zero overhead).
   void set_loop_depth(int d);
   bool loop_loaded() const;
+  int loop_depth() const;
   // GLP spec v3 (model/glp.h): enable/disable the prefill path's GLP hooks for the command; requests set
   // ops::kSampGlp per row in Sampling::top_k for the decode path. glp_loaded(): --glp-file loaded.
   void set_glp(bool on);
   bool glp_loaded() const;
+  bool glp_on() const;
+  // Load --glp-file (normally after comm::Ring connects, so all ranks can compare fingerprints before
+  // weights load). Returns false with *err on a bad file; an empty path is a successful no-op.
+  bool load_glp(const std::string& path, float alpha, std::string* err = nullptr);
+  uint64_t glp_fingerprint() const;
 
   int rank() const;
   cudaStream_t stream() const;

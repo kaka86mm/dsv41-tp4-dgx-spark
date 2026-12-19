@@ -99,6 +99,7 @@ settings() {
   STORE_RAM_GIB=${DSGB10_STORE_RAM_GIB:-4}
   SESSION_MARGIN_GIB=${DSGB10_SESSION_MARGIN_GIB:-6.5}
   STORE_MIN_AVAIL_GIB=${DSGB10_STORE_MIN_AVAIL_GIB:-6.0}
+  STOP_WAIT_S="${STOP_WAIT_S:-90}"
 }
 
 # the front-end's addresses, one per line; its URLs; every address's /health code; all of them 200
@@ -125,13 +126,16 @@ check() {
   [ "$(addrs | sort | uniq -d)" = "" ] || die "DSGB10_ADDR names an address twice"
   [[ $PORT =~ ^[0-9]+$ ]] || die "DSGB10_PORT '$PORT' is not a port"
   [ "$PORT" != 8888 ] || [ "${DSGB10_PROD:-}" = 1 ] || die "port 8888 is the production endpoint: DSGB10_PROD=1"
-  [ -r "$KEY" ] || die "no API key file $KEY"
-  [ $((8#$(stat -c %a "$KEY") & 8#077)) = 0 ] || die "$KEY can be read by others: chmod 600 it"
+  if [ "$KEY" != "none" ]; then
+    [ -r "$KEY" ] || die "no API key file $KEY"
+    [ $((8#$(stat -c %a "$KEY") & 8#077)) = 0 ] || die "$KEY can be read by others: chmod 600 it"
+  fi
   [[ $YIELD_IDLE_S =~ ^[0-9]+$ && $HOLD_S =~ ^[0-9]+$ ]] || die "DSGB10_YIELD_IDLE_S and DSGB10_HOLD_S are seconds"
   [[ $KEEP_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_KEEP_GIB '$KEEP_GIB' is not GiB"
   [[ $STORE_RAM_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_STORE_RAM_GIB '$STORE_RAM_GIB' is not GiB"
   [[ $SESSION_MARGIN_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_SESSION_MARGIN_GIB '$SESSION_MARGIN_GIB' is not GiB"
   [[ $STORE_MIN_AVAIL_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_STORE_MIN_AVAIL_GIB '$STORE_MIN_AVAIL_GIB' is not GiB"
+  [[ $STOP_WAIT_S =~ ^[0-9]+$ ]] || die "STOP_WAIT_S '$STOP_WAIT_S' is not seconds"
   if [ "$MOCK" = 1 ]; then  # a test instance must share nothing with the service
     [ "$H" != "$(fleet_local "$FLEET_SERVICE_DIR")" ] || die "a mock instance needs its own DSGB10_HOME"
     [ "$LOCK" != "$FLEET_LOCK" ] || die "a mock instance needs its own RING_LOCK"
@@ -205,7 +209,8 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
 avail_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
 
 start_engine() {  # strays out, the model files' page cache dropped, memory checked; ranks 1-3, then rank 0
-  local ps=() w r a low= old
+  local ps=() w r a low= old n
+  local -a scrub=()
   if [ "$MOCK" = 1 ]; then  # dsfront's mock engine in place of the four ranks
     rotate "$LOGS/rank.0.log"
     rm -f "$SOCK"
@@ -249,21 +254,30 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
   done
   rotate "$LOGS/rank.0.log"
   rm -f "$SOCK"
-  "$H/bin/$NAME" --rank 0 $ARGS >> "$LOGS/rank.0.log" 2>&1 < /dev/null 6>&- 8>&- 9>&- &
+  # Rank 0's child environment must match ranks 1-3's: strip ambient DSGB10_* (the supervisor reads
+  # DSGB10_ENGINE_ARGS and friends, but only --setenv in EARGS should reach the engine itself).
+  while IFS='=' read -r n _; do
+    case $n in DSGB10_*) scrub+=(-u "$n") ;; esac
+  done < <(env)
+  if [ ${#scrub[@]} -gt 0 ]; then
+    env "${scrub[@]}" "$H/bin/$NAME" --rank 0 $ARGS >> "$LOGS/rank.0.log" 2>&1 < /dev/null 6>&- 8>&- 9>&- &
+  else
+    "$H/bin/$NAME" --rank 0 $ARGS >> "$LOGS/rank.0.log" 2>&1 < /dev/null 6>&- 8>&- 9>&- &
+  fi
   R0=$! R0_T=$(date +%s) READY=0 KILL_AT=0
   echo "$R0" > "$RUN/rank0.pid"
   log "engine started: rank 0 pid $R0, $H/bin/$NAME $ARGS"
 }
 
 stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight, keeps the sessions (DSGB10_KEEP_GIB) and stops ranks 1-3 (kCmdStop)
-  local i
+  local i w=${STOP_WAIT_S:-90}
   if [ -n "$R0" ] && kill -0 "$R0" 2> /dev/null; then
     kill -TERM "$R0"
-    for ((i = 0; i < 120; i++)); do
+    for ((i = 0; i < 2 * w; i++)); do
       kill -0 "$R0" 2> /dev/null || break
       sleep 0.5
     done
-    kill -0 "$R0" 2> /dev/null && log "rank 0 still running 60 s after SIGTERM: kill -9 (nothing kept)" && kill -9 "$R0"
+    kill -0 "$R0" 2> /dev/null && log "rank 0 still running $w s after SIGTERM: kill -9 (nothing kept)" && kill -9 "$R0"
   fi
   if [ -n "$R0" ]; then
     wait "$R0" 2> /dev/null
@@ -293,7 +307,9 @@ stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight,
 
 start_front() {
   rotate "$LOGS/front.log"
-  "$H/bin/dsfront" serve $(addrs | sed "s|.*|--listen &:$PORT|") --engine-socket "$SOCK" --api-key-file "$KEY" \
+  local -a key_arg=()
+  [ "$KEY" != "none" ] && key_arg=(--api-key-file "$KEY")
+  "$H/bin/dsfront" serve $(addrs | sed "s|.*|--listen &:$PORT|") --engine-socket "$SOCK" "${key_arg[@]}" \
     --admin-socket "$ADMIN" --hold-s "$HOLD_S" --table-file "$RUN/front.table" $FARGS >> "$LOGS/front.log" 2>&1 < /dev/null 6>&- 8>&- 9>&- &
   FE=$! FE_T=$(date +%s)
   echo "$FE" > "$RUN/front.pid"
@@ -402,7 +418,12 @@ supervise() {
     log "the ring is busy ($(cat "$OWNERF" 2> /dev/null)): the engine starts once no job waits; requests wait at the front-end meanwhile, and one that waits takes the ring back as during a lend"
     state waiting "for the ring; requests wait at the front-end, up to $HOLD_S s each"
   fi
-  local now rc eb=0 fb=0 next_e=0 next_f=0 last_w=0 why= w r gone jobs seen= g n
+  local now rc eb=0 fb=0 next_e=0 next_f=0 last_w=0 why= w r gone jobs seen= g n i idx prc old_rot=""
+  local -a wfails=() ppids=()
+  if [ ${#WS[@]} -gt 0 ]; then
+    for w in "${WS[@]}"; do wfails+=(0); done
+  fi
+  for ((i = KEEP - 1; i >= 1; i--)); do old_rot+="$i "; done
   while [ -z "$STOP" ]; do
     now=$(date +%s)
     # the front-end: it reconnects to the engine's socket by itself, so it outlives engine restarts
@@ -483,6 +504,9 @@ supervise() {
     if [ -n "$R0" ] && [ "$READY" = 0 ]; then
       if [ -S "$SOCK" ]; then
         READY=1 READY_T=$now
+        if [ ${#wfails[@]} -gt 0 ]; then
+          for idx in "${!wfails[@]}"; do wfails[$idx]=0; done
+        fi
         log "engine ready after $((now - R0_T)) s"
         state serving "$(urls); engine up since $(date -d "@$R0_T" '+%F %T')"
       elif ((now - R0_T > READY_S && KILL_AT == 0)); then
@@ -497,20 +521,40 @@ supervise() {
       KILL_AT=$((now + 3600))
     fi
     # every minute: ranks 1-3 still running (a worker that died between requests fails rank 0 only at
-    # the next request), and the logs
+    # the next request), live-rotate their oversized logs, and rotate ours; probe during startup too
+    # (after a 20 s grace), all workers in parallel.
     if ((now - last_w >= 60)); then
       last_w=$now
-      if [ "$READY" = 1 ] && ((KILL_AT == 0)); then
-        gone= r=1
+      if [ -n "$R0" ] && ((KILL_AT == 0)) && [ ${#WS[@]} -gt 0 ] && { [ "$READY" = 1 ] || ((now - R0_T >= 20)); }; then
+        ppids=()
+        r=1
         for w in "${WS[@]}"; do
-          "${SSH[@]}" "$w" "pgrep -x $NAME > /dev/null"
-          [ $? = 1 ] && gone="$gone rank $r ($w)"
+          rcmd="pgrep -x $NAME > /dev/null; rc=\$?; f=$RH/logs/rank.$r.log; if [ -s \"\$f\" ]; then sz=\$(stat -c %s \"\$f\" 2>/dev/null || echo 0); if [ \"\$sz\" -gt 104857600 ]; then for i in $old_rot; do [ -f \"\$f.\$i\" ] && mv -f \"\$f.\$i\" \"\$f.\$((i + 1))\" 2>/dev/null; done; cp \"\$f\" \"\$f.1\" 2>/dev/null && : > \"\$f\" 2>/dev/null; fi; fi; exit \$rc"
+          ( exec 6>&- 8>&- 9>&-; "${SSH[@]}" "$w" "$rcmd" ) &
+          ppids+=($!)
           r=$((r + 1))
         done
-        if [ -n "$gone" ]; then
-          log "not running:$gone; stopping rank 0 (SIGTERM) to restart the engine"
-          kill -TERM "$R0"
-          KILL_AT=$((now + 30))
+        gone=
+        for idx in "${!ppids[@]}"; do
+          wait "${ppids[$idx]}"
+          prc=$?
+          r=$((idx + 1))
+          w=${WS[$idx]}
+          if [ "$prc" = 0 ]; then
+            wfails[$idx]=0
+          elif [ "$prc" = 1 ]; then
+            gone="$gone rank $r ($w)"
+            wfails[$idx]=2
+          else
+            wfails[$idx]=$(( ${wfails[$idx]} + 1 ))
+            if [ "${wfails[$idx]}" -ge 2 ]; then
+              gone="$gone rank $r ($w rc=$prc)"
+            fi
+          fi
+        done
+        if [ -n "$gone" ] && [ -z "$STOP" ]; then
+          log "not running:$gone; killing rank 0 with SIGKILL to restart the engine"
+          kill -KILL "$R0"
         fi
       fi
       rotate_live "$LOGS/rank.0.log"
@@ -539,7 +583,7 @@ cmd_start() {
     return
   fi
   mkdir -p "$RUN" "$LOGS" && chmod 700 "$RUN" || die "cannot make $RUN"
-  declare -p ADDR PORT KEY EARGS FARGS NOTE BIN FBIN MIN_AVAIL_GIB YIELD_IDLE_S HOLD_S KEEP_GIB STORE_RAM_GIB SESSION_MARGIN_GIB STORE_MIN_AVAIL_GIB MOCK > "$RUN/settings"
+  declare -p ADDR PORT KEY EARGS FARGS NOTE BIN FBIN MIN_AVAIL_GIB YIELD_IDLE_S HOLD_S KEEP_GIB STORE_RAM_GIB SESSION_MARGIN_GIB STORE_MIN_AVAIL_GIB STOP_WAIT_S MOCK > "$RUN/settings"
   rm -f "$RUN/state"
   setsid nohup bash "$SELF" _supervise > /dev/null 2>&1 < /dev/null &
   p=$!
@@ -578,7 +622,7 @@ cmd_start() {
 }
 
 cmd_stop() {
-  local p i
+  local p i fpid rpid
   # a test instance's cleanup must not reach the ranks; its other settings stay those of this command
   # (restart starts with this environment's)
   [ "$(source "$RUN/settings" 2> /dev/null; echo "$MOCK")" = 1 ] && MOCK=1 WS=()
@@ -601,12 +645,30 @@ cmd_stop() {
   if [ -f "$RUN/rank0.pid" ] || [ -f "$RUN/front.pid" ]; then
     exec 9>> "$LOCK"
     if flock -n 9; then
-      p=$(cat "$RUN/front.pid" 2> /dev/null)
-      [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2> /dev/null)" = dsfront ] && kill -TERM "$p"
-      p=$(cat "$RUN/rank0.pid" 2> /dev/null)
+      fpid=$(cat "$RUN/front.pid" 2> /dev/null)
+      if [ -n "$fpid" ] && [ "$(cat "/proc/$fpid/comm" 2> /dev/null)" = dsfront ]; then
+        kill -TERM "$fpid"
+        # dsfront saves front.table on its way out: wait up to 10 s before returning, then kill -9
+        for ((i = 0; i < 20; i++)); do
+          kill -0 "$fpid" 2> /dev/null || break
+          sleep 0.5
+        done
+        if kill -0 "$fpid" 2> /dev/null; then
+          echo "service.sh: dsfront still running 10 s after SIGTERM: kill -9"
+          kill -9 "$fpid"
+        fi
+      fi
+      rpid=$(cat "$RUN/rank0.pid" 2> /dev/null)
       if [ "$MOCK" = 1 ]; then
-        [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2> /dev/null)" = dsfront ] && kill -TERM "$p"
-      elif [ -n "$p" ]; then
+        if [ -n "$rpid" ] && [ "$(cat "/proc/$rpid/comm" 2> /dev/null)" = dsfront ]; then
+          kill -TERM "$rpid"
+          for ((i = 0; i < 20; i++)); do
+            kill -0 "$rpid" 2> /dev/null || break
+            sleep 0.5
+          done
+          kill -0 "$rpid" 2> /dev/null && kill -9 "$rpid"
+        fi
+      elif [ -n "$rpid" ]; then
         pkill -x $NAME
       fi
       reap_all 10

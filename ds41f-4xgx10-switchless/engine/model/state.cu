@@ -212,7 +212,7 @@ uint64_t Model::Impl::state_kept_check(const std::string& base, uint64_t run_id,
     k.h = r.get<int32_t>(), k.saved = r.get<int32_t>(), k.end_pos = r.get<int32_t>();
     const int np = r.get<int32_t>(), ns = r.get<int32_t>(), he = r.get<int32_t>();
     k.used = r.get<uint64_t>();
-    if (!r.ok || k.h <= 0 || !hs.insert(k.h).second || np < 0 || np > max_pages || ns < 0 || ns > 4096 || (he != 0 && he != 1) ||
+    if (!r.ok || k.h <= 0 || !hs.insert(k.h).second || np < 0 || np > max_pages || ns < 0 || ns > 8192 || (he != 0 && he != 1) ||
         k.saved < 0 || k.saved > np * kPagePos || k.end_pos < -1 || k.end_pos > opt.max_ctx)
       return bad("a bad session record");
     for (int j = 0; j < np; ++j) {
@@ -498,35 +498,70 @@ void Model::Impl::state_unspill(int h) {
     back.push_back(off);
     got += Pool::round(bytes);
   };
+  // Load into locals and commit only if every needed block fits: on an allocation failure the partially
+  // loaded RAM copies are freed and the whole disk image stays intact (never destroy a spilled session).
+  const int saved0 = ss.saved, end_pos0 = ss.end_pos;
+  bool all_loaded = true;
+  std::vector<uint8_t*> loaded_pages;
+  std::map<int, uint8_t*> loaded_snaps;
+  uint8_t* loaded_end = nullptr;
+  int loaded_end_pos = -1;
   s.pinned.push_back(h);  // its own blocks' allocations never evict it
   for (size_t i = 0; i < ss.dpages.size(); ++i) {
     uint8_t* p = store_alloc(h, kPageBytes);
-    if (!p) break;
+    if (!p) {
+      all_loaded = false;
+      break;
+    }
     read(p, kPageBytes, ss.dpages[i]);
-    ss.pages.push_back(p);
+    loaded_pages.push_back(p);
   }
-  ss.saved = std::min(ss.saved, (int)ss.pages.size() * kPagePos);
-  if (ss.dend != Pool::kNone && ss.end_pos <= ss.saved)
-    if ((ss.end = store_alloc(h, end_bytes(sp)))) read(ss.end, end_bytes(sp), ss.dend);
-  if (!ss.end) ss.end_pos = -1;
-  for (auto i = ss.dsnaps.rbegin(); i != ss.dsnaps.rend(); ++i) {
-    if (i->first > ss.saved) continue;  // preserve invariant: every stored snap <= ss.saved
-    uint8_t* b = store_alloc(h, snap_bytes(sp));
-    if (!b) break;
-    read(b, snap_bytes(sp), i->second);
-    ss.snaps.emplace(i->first, b);
+  const int loaded_saved = std::min(saved0, (int)loaded_pages.size() * kPagePos);
+  if (all_loaded && ss.dend != Pool::kNone && end_pos0 <= loaded_saved) {
+    loaded_end = store_alloc(h, end_bytes(sp));
+    if (!loaded_end) {
+      all_loaded = false;
+    } else {
+      read(loaded_end, end_bytes(sp), ss.dend);
+      loaded_end_pos = end_pos0;
+    }
+  }
+  if (all_loaded) {
+    for (auto i = ss.dsnaps.rbegin(); i != ss.dsnaps.rend(); ++i) {
+      if (i->first > loaded_saved) continue;  // preserve invariant: every stored snap <= loaded_saved
+      uint8_t* b = store_alloc(h, snap_bytes(sp));
+      if (!b) {
+        all_loaded = false;
+        break;
+      }
+      read(b, snap_bytes(sp), i->second);
+      loaded_snaps.emplace(i->first, b);
+    }
   }
   s.pinned.pop_back();
+  if (!all_loaded) {
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    for (uint8_t* p : loaded_pages) store_release(p, kPageBytes);
+    if (loaded_end) store_release(loaded_end, end_bytes(sp));
+    for (auto& [pos, b] : loaded_snaps) store_release(b, snap_bytes(sp));
+    std::printf("state: rank %d: session %d kept in the disk tier: not enough room in the store to unspill it "
+                "(%zu of %zu blocks loaded)\n", rank, h, loaded_pages.size(), ss.dpages.size());
+    return;
+  }
+  ss.pages = std::move(loaded_pages);
+  ss.saved = loaded_saved;
+  ss.end = loaded_end;
+  ss.end_pos = loaded_end ? loaded_end_pos : -1;
+  ss.snaps = std::move(loaded_snaps);
   CUDA_CHECK(cudaStreamSynchronize(st));
   const double t2 = wall_s();
   size_t bad = 0;
   uint64_t fp = 0;  // the checksums' xor, logged: a check that compared nothing would show as 0
   for (const size_t o : back) bad += *s.disk->sum(o, false) != *s.disk->sum(o, true), fp ^= *s.disk->sum(o, true);
+  // Fail closed: corrupted blocks must never be handed to the GPU (kept or runtime-spilled alike).
   if (bad)
-    std::printf("state: session %d: ERROR: %zu of %zu blocks read back from the disk differ from what was spilled "
-                "(rank %d)\n", h, bad, back.size(), rank);
-  // a kept session is not continued from a state that is not the one it left: the next start is clean
-  if (bad && ss.kept) die("state: session %d, kept by an earlier run, came back different from the disk (rank %d)", h, rank);
+    die("state: session %d: %zu of %zu spilled blocks corrupted on rank %d (kept=%d)", h, bad, back.size(), rank,
+        (int)ss.kept);
   ss.kept = false;
   disk_release(s, ss, sp);
   ss.disk = false;
@@ -542,7 +577,12 @@ namespace {
 Store::Sess& use_blocks(Model::Impl& m, int h) {
   Store& s = m.store_of();
   const auto it = s.sess.find(h);
-  if (it != s.sess.end() && it->second.disk) m.state_unspill(h);
+  if (it != s.sess.end() && it->second.disk) {
+    m.state_unspill(h);
+    const auto it2 = s.sess.find(h);
+    if (it2 != s.sess.end() && it2->second.disk)
+      die("state: session %d needs its blocks but the store has no room to unspill it (its disk blocks are kept)", h);
+  }
   return s.use(h);
 }
 
