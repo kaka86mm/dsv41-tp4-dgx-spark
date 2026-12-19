@@ -1767,11 +1767,12 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_v2(Params a) {
     b[1] = ldg_stream128(wptr + (p0 + 1) * 512);
     b[2] = ldg_stream128(wptr + (p0 + 2) * 512);
   };
+  const uint64_t pol_ef = moe_pol_ef();
   auto load_sc = [&](int q, const uint8_t* srptr, uint32_t fl, uint32_t& x, uint32_t& y) {
     if (q < nr) {
       const int u = q / R, tile = tile0 + q % R;
       const size_t e = U.id[u];
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, srptr, fl, lane, x, y);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, srptr, fl, lane, x, y, pol_ef);
     } else {
       x = __ldg(reinterpret_cast<const uint16_t*>(srptr) + min(lane, kP2 - 1));
       y = 0u;
@@ -1911,11 +1912,12 @@ __global__ void __launch_bounds__(32 * W) k_moe_down_v2_54(Params a) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) b[k] = ldg_stream128(wptr + (5 + k) * 512);
   };
+  const uint64_t pol_ef = moe_pol_ef();
   auto load_sc = [&](int q, const uint8_t* srptr, uint32_t fl, uint32_t& x, uint32_t& y) {
     if (q < nr) {
       const int u = q / R, tile = tile0 + q % R;
       const size_t e = U.id[u];
-      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, srptr, fl, lane, x, y);
+      code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, srptr, fl, lane, x, y, pol_ef);
     } else {
       x = __ldg(reinterpret_cast<const uint16_t*>(srptr) + min(lane, kP2 - 1));
       y = 0u;
@@ -3489,7 +3491,7 @@ __global__ void __launch_bounds__(256, 1) k_moe_fused_r16(Params a) {
 #pragma unroll
           for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(wp + p * 512);
           code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[q],
-                         lane, x, y);
+                         lane, x, y, moe_pol_ef());
         }
       };
       auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int qo, __nv_bfloat16 (&o)[RB][16]) {
