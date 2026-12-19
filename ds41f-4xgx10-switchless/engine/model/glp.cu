@@ -156,6 +156,7 @@ __global__ void __launch_bounds__(kGlpThreads) k_glp_project_1copy(ops::bf16* __
   __shared__ float s_red[kGlpThreads / 32];
   __shared__ float s_scale;
   const int r = blockIdx.x;
+  glp_pdl_wait();
   if (r >= R) {
     glp_pdl_launch();
     return;
@@ -166,8 +167,6 @@ __global__ void __launch_bounds__(kGlpThreads) k_glp_project_1copy(ops::bf16* __
     glp_pdl_launch();
     return;
   }
-  glp_pdl_launch();
-  glp_pdl_wait();
   const int tid = threadIdx.x;
   const int d0 = tid * 8;
   ops::bf16* row = sub + (size_t)r * kDim;
@@ -196,6 +195,7 @@ __global__ void __launch_bounds__(kGlpThreads) k_glp_project_1copy(ops::bf16* __
 #pragma unroll
   for (int i = 0; i < 8; ++i) yv[i] = __fsub_rn(xv[i], __fmul_rn(scale, dv[i]));
   *reinterpret_cast<uint4*>(row + d0) = glp_pack8(yv);
+  glp_pdl_launch();
 }
 
 // Four copies: x [R][4][5120]; the projection is on the mean of the copies, subtracted from every copy;
@@ -208,6 +208,7 @@ __global__ void __launch_bounds__(kGlpThreads) k_glp_project_4copy(ops::bf16* __
   __shared__ float s_red[kGlpThreads / 32];
   __shared__ float s_scale;
   const int r = blockIdx.x;
+  glp_pdl_wait();
   if (r >= R) {
     glp_pdl_launch();
     return;
@@ -218,8 +219,6 @@ __global__ void __launch_bounds__(kGlpThreads) k_glp_project_4copy(ops::bf16* __
     glp_pdl_launch();
     return;
   }
-  glp_pdl_launch();
-  glp_pdl_wait();
   const int tid = threadIdx.x;
   const int d0 = tid * 8;
   ops::bf16* row = x + (size_t)r * kHcDim;
@@ -272,6 +271,7 @@ __global__ void __launch_bounds__(kGlpThreads) k_glp_project_4copy(ops::bf16* __
   for (int c = 0; c < 4; ++c)
     *reinterpret_cast<uint4*>(row + (size_t)c * kDim + d0) = glp_pack8(nv[c]);
   if (do_y) *reinterpret_cast<uint4*>(yraw + (size_t)r * kDim + d0) = glp_pack8(yv);
+  glp_pdl_launch();
 }
 
 void glp_project_1copy(ops::bf16* sub, int R, const float* dir, float alpha, const ops::StepIn* in_d,

@@ -2354,7 +2354,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
   if (R < 1 || R > kMaxSessRows || pos0 < 0 || pos_last >= slot_ctx_[cur_slot])  // the switch has kMaxSessRows bodies
     die("model: bad spec step R=%d pos0=%d (at most %d rows: one session's)", R, pos0, kMaxSessRows);
   for (int r = 0; r < R; ++r)
-    if (tokens[r] < 0) die("model: launch_spec takes the step's tokens");
+    if (tokens[r] < 0 || tokens[r] >= kVocab) die("model: launch_spec bad token %d at r=%d", tokens[r], r);
   const uint64_t n = n_steps;
   solo_first_step_ = n;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
@@ -2552,6 +2552,8 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   int R = 0, pos_last = 0;
   for (int k = 0; k < b.n; ++k) {  // one row per entry on, in entry order
     if (!b.on[k]) continue;
+    if (b.token[k] < 0 || b.token[k] >= kVocab)
+      die("model: launch_spec_batch bad token %d at k=%d (slot %d pos %d)", b.token[k], k, b.slot[k], b.pos0[k]);
     in.tokens[R] = b.token[k], in.pos[R] = b.pos0[k], in.slot[R] = unit_of[b.slot[k]], in.sess[R] = k;
     pos_last = std::max(pos_last, b.pos0[k]);
     ++R;

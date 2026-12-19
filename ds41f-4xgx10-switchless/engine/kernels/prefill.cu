@@ -2419,7 +2419,8 @@ __global__ void __launch_bounds__(256, 2) k_moe_up_v2(MoePArgs a) {
   }
   __syncthreads();
   // Vectorized 4-lane-per-32-block epilogue (hardware e4m3x4_hw + 8-byte stores), bit-exact with quant_e4m3.
-  for (int u = tid >> 2; u < mt * 32; u += 64) {
+  // Must span all total_m16 * 16 rows (not per-wm half-count mt!), uniformly across all 8 warps.
+  for (int u = tid >> 2; u < total_m16 * 32; u += 64) {
     const int r = u >> 1, jb = u & 1, c = 32 * jb + 8 * (lane & 3);
     const int sr = r < rows ? r : 0;
     float v[8];
@@ -2629,7 +2630,8 @@ __global__ void __launch_bounds__(256, 2) k_moe_up_v3(MoePArgs a) {
   }
   __syncthreads();
   // Vectorized 4-lane-per-32-block epilogue (hardware e4m3x4_hw + 8-byte stores), bit-exact with quant_e4m3.
-  for (int u = tid >> 2; u < mt * 32; u += 64) {
+  // Must span all total_m16 * 16 rows (not per-wm half-count mt!), uniformly across all 8 warps.
+  for (int u = tid >> 2; u < total_m16 * 32; u += 64) {
     const int r = u >> 1, jb = u & 1, c = 32 * jb + 8 * (lane & 3);
     const int sr = r < rows ? r : 0;
     float v[8];

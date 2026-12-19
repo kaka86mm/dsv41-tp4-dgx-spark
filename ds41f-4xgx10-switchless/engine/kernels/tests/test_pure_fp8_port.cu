@@ -326,6 +326,8 @@ static int test_moe_up(cudaStream_t st) {
     p4.fp4_act = false;
 
     dsk::prefill_pure_fp8_override(0, 0, 0, 0, 0);
+    CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hq, 0xA5, hq_bytes, st));
+    CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hs, 0x5A, hs_bytes, st));
     dsk::moe_prefill_sliced(xq_u, xs_u, M, idx, wts, E, mw, ws, nullptr, st, p4, S, ag_q);
     CK(cudaStreamSynchronize(st));
     const float t_base = time_ms([&] {
@@ -335,21 +337,26 @@ static int test_moe_up(cudaStream_t st) {
     CK(cudaMemcpy(ref_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(ref_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
 
-    dsk::prefill_pure_fp8_override(0, 0, 0, 2, 0);
-    dsk::moe_prefill_sliced(xq_u, xs_u, M, idx, wts, E, mw, ws, nullptr, st, p4, S, ag_q);
-    CK(cudaStreamSynchronize(st));
-    const float t_opt = time_ms([&] {
+    for (int uv : {1, 2}) {
+      dsk::prefill_pure_fp8_override(0, 0, 0, uv, 0);
+      // Poison hq/hs before opt run so any unwritten rows/scales fail immediately!
+      CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hq, 0xA5, hq_bytes, st));
+      CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hs, 0x5A, hs_bytes, st));
       dsk::moe_prefill_sliced(xq_u, xs_u, M, idx, wts, E, mw, ws, nullptr, st, p4, S, ag_q);
-    }, 3);
-    std::vector<uint8_t> got_hq(hq_bytes), got_hs(hs_bytes);
-    CK(cudaMemcpy(got_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(got_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
-    const size_t dq = diff_u8(ref_hq.data(), got_hq.data(), hq_bytes);
-    const size_t ds = diff_u8(ref_hs.data(), got_hs.data(), hs_bytes);
-    const bool ok = dq == 0 && ds == 0;
-    printf("    M=%d E=%d ag_slices=%d: hq diffs=%zu hs diffs=%zu  base %.3f ms  opt %.3f ms  speedup %.2fx %s\n",
-           M, E, S, dq, ds, t_base, t_opt, t_base / t_opt, ok ? "PASS" : "FAIL");
-    fails += !ok;
+      CK(cudaStreamSynchronize(st));
+      const float t_opt = time_ms([&] {
+        dsk::moe_prefill_sliced(xq_u, xs_u, M, idx, wts, E, mw, ws, nullptr, st, p4, S, ag_q);
+      }, 3);
+      std::vector<uint8_t> got_hq(hq_bytes), got_hs(hs_bytes);
+      CK(cudaMemcpy(got_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(got_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
+      const size_t dq = diff_u8(ref_hq.data(), got_hq.data(), hq_bytes);
+      const size_t ds = diff_u8(ref_hs.data(), got_hs.data(), hs_bytes);
+      const bool ok = dq == 0 && ds == 0;
+      printf("    M=%d E=%d ag_slices=%d UP_V2=%d: hq diffs=%zu hs diffs=%zu  base %.3f ms  opt %.3f ms  speedup %.2fx %s\n",
+             M, E, S, uv, dq, ds, t_base, t_opt, t_base / t_opt, ok ? "PASS" : "FAIL");
+      fails += !ok;
+    }
   }
   CK(cudaFree(ws)); CK(cudaFree(xq_lin)); CK(cudaFree(xs_lin)); CK(cudaFree(xq_sl)); CK(cudaFree(xs_sl));
   CK(cudaFree(idx)); CK(cudaFree(wts)); CK(cudaFree(wbuf)); CK(cudaFree(sbuf));

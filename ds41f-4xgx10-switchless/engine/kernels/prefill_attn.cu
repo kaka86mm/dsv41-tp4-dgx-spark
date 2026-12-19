@@ -812,6 +812,8 @@ __device__ __forceinline__ void st64_ev1(void* p, uint2 v, uint64_t pol) {
                ::"l"(p), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
 }
 __device__ __forceinline__ float fast_rcpf(float x) {
+  // Guard +Inf so NR does not compute (+Inf * 0.0f) = NaN; IEEE-754 1 / +Inf = 0.0f.
+  if (!(x < INFINITY)) return 0.0f;
   // Single Newton-Raphson step on rcp.approx -> IEEE-exact ~24-bit without CALL.REL.NOINC!
   float r;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
@@ -1015,7 +1017,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
         if constexpr (kOutFmt > 0) {
-          const float idd = hh ? fast_rcpf(d1) : fast_rcpf(d0);
+          const float dd = hh ? d1 : d0;
+          const float idd = (dd < INFINITY) ? __fdiv_rn(1.0f, dd) : 0.0f;
           float fx[16];
           float mx = 0.f;
 #pragma unroll
