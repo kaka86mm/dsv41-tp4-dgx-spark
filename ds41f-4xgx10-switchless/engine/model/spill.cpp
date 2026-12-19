@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <fcntl.h>
@@ -48,25 +49,41 @@ SpillFile::SpillFile(const std::string& base, size_t bytes, size_t staging, bool
   if (stat(dir.c_str(), &ds) == 0 && ds.st_uid == getuid() && (ds.st_mode & 077)) chmod(dir.c_str(), 0700);
   path_ = base + ".spill";
   size_ = bytes / kPoolGrain * kPoolGrain;
+  const char* buf_env = std::getenv("DSGB10_SPILL_BUFFERED");
+  const bool force_buffered = buf_env && std::atoi(buf_env) != 0;
   if (reuse) {  // the sessions a planned stop kept: the file as it is (kept_check looked at it just now)
-    fd_ = open(path_.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
-    if (fd_ < 0 && errno == EINVAL) direct_ = false, fd_ = open(path_.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (!force_buffered) {
+      fd_ = open(path_.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+      if (fd_ < 0 && errno == EINVAL) direct_ = false, fd_ = open(path_.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    } else {
+      direct_ = false;
+      fd_ = open(path_.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    }
     struct stat fs;
     if (fd_ < 0 || fstat(fd_, &fs) != 0 || !S_ISREG(fs.st_mode) || fs.st_uid != getuid() || (fs.st_mode & 0777) != 0600 ||
         (size_t)fs.st_size != size_) {
       unlink((base + ".index").c_str());  // the next start is a clean one
       die("spill: cannot reuse %s, which changed since it was checked", path_.c_str());
     }
+    if (!direct_) posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+    posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
   } else {
     unlink(path_.c_str());  // nothing persists from an earlier run
-    fd_ = open(path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_DIRECT, 0600);
-    if (fd_ < 0 && errno == EINVAL) {  // a filesystem without O_DIRECT: the page cache, dropped after use
+    if (!force_buffered) {
+      fd_ = open(path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_DIRECT, 0600);
+      if (fd_ < 0 && errno == EINVAL) {  // a filesystem without O_DIRECT: the page cache, dropped after use
+        direct_ = false;
+        fd_ = open(path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      }
+    } else {
       direct_ = false;
       fd_ = open(path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     }
     if (fd_ < 0) die("spill: open %s: %s", path_.c_str(), std::strerror(errno));
     const int e = posix_fallocate(fd_, 0, (off_t)size_);  // the space is reserved: no write finds the disk full
     if (e) die("spill: reserving %.1f GiB for %s: %s", size_ / 1073741824.0, path_.c_str(), std::strerror(e));
+    if (!direct_) posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+    posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
   }
   staging = std::max<size_t>(staging / kPoolGrain * kPoolGrain, 2 * kReadBuf);
   CUDA_CHECK(cudaHostAlloc(&stage_, staging, cudaHostAllocDefault));
@@ -97,7 +114,10 @@ SpillFile::~SpillFile() {
   }
   cudaFreeHost(stage_);
   cudaFreeHost(sums_);
-  if (fd_ >= 0) close(fd_);
+  if (fd_ >= 0) {
+    if (keep_) drop_cache();
+    close(fd_);
+  }
   if (!keep_) unlink(path_.c_str());
 }
 
@@ -157,10 +177,17 @@ void SpillFile::wait(uint64_t seq) {
   cv_.wait(l, [&] { return done_ >= seq; });
 }
 
+void SpillFile::drop_cache() {
+  if (fd_ < 0) return;
+  if (!direct_) (void)fdatasync(fd_);
+  posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+}
+
 void SpillFile::sync() {
   if (!pending_.empty()) die("spill: a sync with writes not yet flushed");
   wait(seq_);
   if (fdatasync(fd_) != 0) die("spill: fdatasync %s: %s", path_.c_str(), std::strerror(errno));
+  posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
 }
 
 void SpillFile::read(void* dst, size_t bytes, size_t off, cudaStream_t st) {
@@ -172,7 +199,7 @@ void SpillFile::read(void* dst, size_t bytes, size_t off, cudaStream_t st) {
   io_all(false, fd_, rbuf_[b], n, off, path_);
   CUDA_CHECK(cudaMemcpyAsync(dst, rbuf_[b], n, cudaMemcpyHostToDevice, st));
   CUDA_CHECK(cudaEventRecord(rev_[b], st));
-  if (!direct_) posix_fadvise(fd_, (off_t)off, (off_t)n, POSIX_FADV_DONTNEED);
+  posix_fadvise(fd_, (off_t)off, (off_t)n, POSIX_FADV_DONTNEED);
 }
 
 void SpillFile::writer() {
@@ -192,10 +219,8 @@ void SpillFile::writer() {
       t_landed = now_s();
     }
     io_all(true, fd_, stage_ + j.at, j.n, j.off, path_);
-    if (!direct_) {
-      fdatasync(fd_);
-      posix_fadvise(fd_, (off_t)j.off, (off_t)j.n, POSIX_FADV_DONTNEED);
-    }
+    if (!direct_) fdatasync(fd_);
+    posix_fadvise(fd_, (off_t)j.off, (off_t)j.n, POSIX_FADV_DONTNEED);
     if (j.last) {
       float sum_ms = 0, copy_ms = 0;
       if (j.pre) CUDA_CHECK(cudaEventElapsedTime(&sum_ms, j.pre, j.start));

@@ -19,7 +19,7 @@ constexpr int kThreads = 1024;
 constexpr int kVec = kVocabPart / 4;  // float4 per row
 static_assert(kVocabPart % 4 == 0, "vocab part");
 
-struct RowCand {   // one rank's view of one row
+struct RowCand {   // one rank's view of one row (scalar header first: 48 B = 3 uint4 chunks)
   float m;         // max logit
   int32_t mi;      // its lowest id
   float z;         // sum of exp((l - m) / T') over the rank's logits (T' = T, or 1 when greedy)
@@ -28,13 +28,14 @@ struct RowCand {   // one rank's view of one row
   float gl;        // its logit
   float t;         // every logit left out of the candidates is <= t (-inf: none)
   int32_t n;       // candidates
-  float v[kCand];  // their logits, descending (ties: ascending id)
-  int32_t id[kCand];
   float dl;        // c1fast: the logit of row b + 1's draft when this rank holds its id (-inf: not here)
   int32_t pad_[3];
+  float v[kCand];  // their logits, descending (ties: ascending id)
+  int32_t id[kCand];
 };
-static_assert(sizeof(RowCand) % 16 == 0, "RowCand");
-constexpr int kHdr = 16;  // rank 0's control word, padded
+static_assert(sizeof(RowCand) % 16 == 0 && offsetof(RowCand, v) == 48, "RowCand");
+constexpr int kHdrChunks = 3;  // scalar fields only (m, mi, z, gv, gi, gl, t, n, dl)
+constexpr int kHdr = 32;  // rank 0's 256-bit control words (slots 0..254 + pause bit 255), padded
 // a rank's contribution: the control word and a RowCand per block (RB = sample's max_rows: kLowRows or kMaxRows)
 template <int RB>
 constexpr uint32_t kBytes = kHdr + RB * sizeof(RowCand);
@@ -108,6 +109,7 @@ __device__ int32_t g_rep_pos[kMaxUnits][kRepRing];
 __device__ int32_t g_rep_start[kMaxUnits];
 __device__ int32_t g_rep_end[kMaxUnits];
 __device__ uint8_t g_rep_init[kMaxUnits];
+__device__ SpecVerdict g_samp_verdicts[kMaxSess];  // single-writer final block (zero per-thread stack)
 
 template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
@@ -124,21 +126,25 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   __shared__ float s_gl;
   __shared__ float cv[kCand];
   __shared__ int ci[kCand];
-  constexpr int G = sample_grid<RB>(), PER = RB / G;
-  __shared__ __align__(16) RowCand all[PER][kRanks];
+  constexpr bool kWide = (RB == 0);
+  __shared__ RowCand all[kRanks];  // Wave 3B: single-row SMEM (2.24 KB vs 44.8+ KB; decoupled from kMaxRows)
   __shared__ float uv[kRanks * kCand];
   __shared__ int ui[kRanks * kCand];
-  __shared__ uint64_t s_ctl, s_ctl_hi;
+  __shared__ uint64_t s_ctl, s_ctl_hi, s_ctl2, s_ctl3;
 
   wait_prev();
   const int t = threadIdx.x;
   const int R = in->rows;
+  const int R_eff = min(max(R, 1), kMaxRows);
   const uint64_t s = comm::next_seq(ch);
   uint8_t* sb = comm::send_buf(ch, s);
   if (blockIdx.x == 0 && t == 0) {
     const uint64_t c0 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl) : 0ull;
     const uint64_t c1 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl + 1) : 0ull;
+    const uint64_t c2 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl + 2) : 0ull;
+    const uint64_t c3 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl + 3) : 0ull;
     *reinterpret_cast<uint4*>(sb) = make_uint4((uint32_t)c0, (uint32_t)(c0 >> 32), (uint32_t)c1, (uint32_t)(c1 >> 32));
+    *reinterpret_cast<uint4*>(sb + 16) = make_uint4((uint32_t)c2, (uint32_t)(c2 >> 32), (uint32_t)c3, (uint32_t)(c3 >> 32));
   }
 #define ROW_PARAMS                                                                                          \
   const StepSamp sp = in->samp[min(max(b < R ? in->sess[b] : 0, 0), kMaxSess - 1)]; /* row b's session's */ \
@@ -153,8 +159,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   const bool cand = trunc || n_top > 0;                                                                     \
   const int pos = in->pos[b];                                                                               \
   (void)n_top, (void)cand, (void)pos, (void)trunc, (void)gum, (void)top_k, (void)force_exact;
-  for (int j = 0; j < PER; ++j) {
-  const int b = blockIdx.x + j * G;
+  for (int b = blockIdx.x; b < (kWide ? R_eff : RB); b += gridDim.x) {
   ROW_PARAMS
   RowCand* mine = reinterpret_cast<RowCand*>(sb + kHdr) + b;
   if (b < R) {
@@ -271,45 +276,65 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     mine->t = -INFINITY, mine->n = 0;
     mine->dl = -INFINITY;
   }
-  if (PER > 1) __syncthreads();  // wide64: the block's shared memory serves the next row
+  if constexpr (kWide) __syncthreads();  // wide: shared memory serves the next row
   }
-  comm::post_grid(ch, s, kBytes<RB>);
+  const uint32_t post_bytes = kWide ? (uint32_t)(kHdr + (size_t)R_eff * sizeof(RowCand)) : kBytes<RB>;
+  comm::post_grid(ch, s, post_bytes);
   comm::wait_all(ch, s);
-  for (int j = 0; j < PER; ++j) {
-    const int b = blockIdx.x + j * G;
-    if (b < R)
-      for (int k = t; k < kRanks * kChunks; k += kThreads) {
-        const int r = k / kChunks, c = k % kChunks;
-        reinterpret_cast<uint4*>(&all[j][r])[c] =
-            comm::ld_cv16(comm::src(ch, s, r) + kHdr + (size_t)b * sizeof(RowCand) + 16 * c);
-      }
-  }
   if (t == 0) {
     const uint4 hv = comm::ld_cv16(comm::src(ch, s, 0));
+    const uint4 hv2 = comm::ld_cv16(comm::src(ch, s, 0) + 16);
     s_ctl = (uint64_t)hv.x | ((uint64_t)hv.y << 32);
     s_ctl_hi = (uint64_t)hv.z | ((uint64_t)hv.w << 32);
+    s_ctl2 = (uint64_t)hv2.x | ((uint64_t)hv2.y << 32);
+    s_ctl3 = (uint64_t)hv2.z | ((uint64_t)hv2.w << 32);
   }
-  comm::finish_grid(ch, s);  // starts with a barrier: the copies above are done
+  if constexpr (!kWide) {
+    const int b = blockIdx.x;
+    if (b < R) {
+      const StepSamp sp0 = in->samp[min(max(in->sess[b], 0), kMaxSess - 1)];
+      const bool greedy0 = !(sp0.temperature > 0.f);
+      const int top_k0 = sp0.top_k > 0 ? (sp0.top_k & (kSampExact - 1)) : 0;
+      const bool cand0 = (!greedy0 && (top_k0 > 0 || sp0.top_p < 1.f)) || min(max(sp0.n_top, 0), kTopLogprobs) > 0;
+      const int nch = cand0 ? kChunks : kHdrChunks;
+      for (int k = t; k < kRanks * nch; k += kThreads) {
+        const int r = k / nch, c = k % nch;
+        reinterpret_cast<uint4*>(&all[r])[c] =
+            comm::ld_cv16(comm::src(ch, s, r) + kHdr + (size_t)b * sizeof(RowCand) + 16 * c);
+      }
+    }
+    comm::finish_grid(ch, s);  // starts with a barrier: the copies above are done
+  }
 
   SampleOut& o = outs[in->step % kOutSlots];
-  for (int j = 0; j < PER; ++j) {
-  const int b = blockIdx.x + j * G;
+  for (int b = blockIdx.x; b < (kWide ? R_eff : RB); b += gridDim.x) {
   ROW_PARAMS
-  const RowCand* all_ = all[j];
+  if constexpr (kWide) {
+    const int nch = cand ? kChunks : kHdrChunks;
+    for (int k = t; k < kRanks * nch; k += kThreads) {
+      const int r = k / nch, c = k % nch;
+      reinterpret_cast<uint4*>(&all[r])[c] =
+          comm::ld_cv16(comm::src(ch, s, r) + kHdr + (size_t)b * sizeof(RowCand) + 16 * c);
+    }
+    __syncthreads();
+  }
+  const RowCand* all_ = all;
   if (b < R) {
     // the union of the candidates, sorted (thread k: candidate k)
     int nu = 0;
     float tx = -INFINITY;
     if (cand) {
-      int off[kRanks + 1];
-      off[0] = 0;
-      for (int r = 0; r < kRanks; ++r) off[r + 1] = off[r] + all_[r].n, tx = fmaxf(tx, all_[r].t);
-      nu = off[kRanks];
+      static_assert(kRanks == 4, "kRanks");
+      const int o1 = all_[0].n;
+      const int o2 = o1 + all_[1].n;
+      const int o3 = o2 + all_[2].n;
+      nu = o3 + all_[3].n;
+      tx = fmaxf(fmaxf(all_[0].t, all_[1].t), fmaxf(all_[2].t, all_[3].t));
       if (t < nu) {
-        int r = 0;
-        while (t >= off[r + 1]) ++r;
-        const float v = all_[r].v[t - off[r]];
-        const int id = all_[r].id[t - off[r]];
+        const int r = (t >= o1) + (t >= o2) + (t >= o3);
+        const int o_r = r == 0 ? 0 : (r == 1 ? o1 : (r == 2 ? o2 : o3));
+        const float v = all_[r].v[t - o_r];
+        const int id = all_[r].id[t - o_r];
         int rk = 0;
         for (int q = 0; q < kRanks; ++q)
           for (int j = 0; j < all_[q].n; ++j) rk += better(all_[q].v[j], all_[q].id[j], v, id);
@@ -319,11 +344,13 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       __syncthreads();
     }
     if (t == 0) {
-      float M = -INFINITY;
-      int Mi = INT_MAX;
-      for (int r = 0; r < kRanks; ++r)
+      float M = -INFINITY, Z = 0.f, Gv = -INFINITY, Gl = 0.f, Dl = -INFINITY;
+      int Mi = INT_MAX, Gi = INT_MAX;
+      for (int r = 0; r < kRanks; ++r) {
         if (better(all_[r].m, all_[r].mi, M, Mi)) M = all_[r].m, Mi = all_[r].mi;
-      float Z = 0.f;
+        if (better(all_[r].gv, all_[r].gi, Gv, Gi)) Gv = all_[r].gv, Gi = all_[r].gi, Gl = all_[r].gl;
+        Dl = fmaxf(Dl, all_[r].dl);
+      }
       for (int r = 0; r < kRanks; ++r)
         if (all_[r].z > 0.f) Z += all_[r].z * expf((all_[r].m - M) * invT);
       const float logZ = M * invT + logf(Z);
@@ -331,11 +358,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       float val = M, lp = M * invT - logZ;
       uint32_t fl = 0;
       if (!greedy && (!trunc || nu == 0)) {  // Gumbel-max over the whole vocabulary
-        float g = -INFINITY, gl = 0.f;
-        int gi = INT_MAX;
-        for (int r = 0; r < kRanks; ++r)
-          if (better(all_[r].gv, all_[r].gi, g, gi)) g = all_[r].gv, gi = all_[r].gi, gl = all_[r].gl;
-        tok = gi, val = g, lp = gl * invT - logZ;
+        tok = Gi, val = Gv, lp = Gl * invT - logZ;
         if (trunc) fl |= kSampApprox;
       } else if (trunc) {  // temperature -> top-k -> top-p over the union, one uniform from (seed, position)
         int exact = 0;
@@ -393,8 +416,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       const bool relax_row = !force_exact && eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
       const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
       if (relax_row && has_next_draft && (!greedy || tok == Mi)) {
-        float D = -INFINITY;
-        for (int r = 0; r < kRanks; ++r) D = fmaxf(D, all_[r].dl);
+        const float D = Dl;
         const bool pass_floor = (greedy || !(relax_tgap > 0.f)) ? (D * invT - logZ >= eff_lpmin) : (M - D <= relax_tgap);
         if (D > -INFINITY && M - D <= eff_relax && pass_floor) {
           const int d = in->tokens[b + 1];
@@ -490,9 +512,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       }
     }
   }
-  if (PER > 1) __syncthreads();
+  if constexpr (kWide) __syncthreads();
   }
 #undef ROW_PARAMS
+  if constexpr (kWide) comm::finish_grid(ch, s);  // all blocks finished reading comm::src(ch, s, *)
   // the last block to finish publishes the step
   __threadfence_system();
   __syncthreads();
@@ -501,6 +524,8 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     __threadfence_system();
     o.ctl = s_ctl;
     o.ctl_hi = s_ctl_hi;
+    o.ctl2 = s_ctl2;
+    o.ctl3 = s_ctl3;
     int nt = 0;  // the most of any session's
     for (int i = 0; i < min(in->nsess, kMaxSess); ++i) nt = max(nt, min(max(in->samp[i].n_top, 0), kTopLogprobs));
     o.n_top = nt;
@@ -544,7 +569,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       // A batch spec step (docs/batching.md, B3): the verdict per entry over its own rows, each by exactly the
       // one-session rule below (spec_batch.h; no row reads another entry's). Entry k's rows are consecutive,
       // sess[r] = k; the step is published after the entries' draft passes (spec.cu, k_spec_publish_batch).
-      SpecVerdict v[kMaxSess];
+      SpecVerdict* v = g_samp_verdicts;
       spec_batch_verdicts(*in, vfb, spec == kSpecVerify, v);
       for (int k = 0; k < kMaxSess; ++k) {
         o.sess_row0[k] = v[k].row0, o.sess_step_rows[k] = v[k].step_rows, o.sess_rows[k] = v[k].rows;
@@ -683,6 +708,8 @@ __global__ void k_stamp_nohead(const StepIn* in, SampleOut* outs) {
   o.rows = in->rows;
   o.ctl = 0;
   o.ctl_hi = 0;
+  o.ctl2 = 0;
+  o.ctl3 = 0;
   o.n_top = 0;
   __threadfence_system();
   st_release_sys_u32(&o.seq, in->step + 1);
@@ -755,7 +782,10 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
     if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX_BATCH=1 gap=%g lp>=%g maxT=%g tgap=%g norep=%d: batch drafts accepted near the max (lossy, per-slot norep)\n", v, lpmin_b, relax_maxt, relax_tgap, norep);
     return v;
   }();
-  if (kBytes<kMaxRows> > ch.cap) die("sample: %u bytes exceed the channel's %u", kBytes<kMaxRows>, ch.cap);
+  if (max_rows < 1 || max_rows > kMaxRows)
+    die("sample: max_rows %d (1..%d)", max_rows, kMaxRows);
+  const uint32_t max_bytes = (uint32_t)(kHdr + (size_t)max_rows * sizeof(RowCand));
+  if (max_bytes > ch.cap) die("sample: %u bytes exceed the channel's %u", max_bytes, ch.cap);
   if (max_rows == kLowRows)
     attn::launch(k_sample<kLowRows>, dim3(kLowRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs, fb,
                  counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b, dstate, dsml_exact,
@@ -764,12 +794,20 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
     attn::launch(k_sample<kDecodeRows>, dim3(kDecodeRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs,
                  fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b, dstate, dsml_exact,
                  think_guard, think_gap, think_lpmin);
-  else if (max_rows == kMaxRows)
-    attn::launch(k_sample<kMaxRows>, dim3(sample_grid<kMaxRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
+  else if (max_rows > kDecodeRows) {
+    static const int wide_sms = [] {
+      int dev = 0, sms = 32;
+      if (cudaGetDevice(&dev) == cudaSuccess) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+      return sms > 48 ? 48 : (sms < 16 ? 16 : sms);
+    }();
+    const int G = std::min(max_rows, wide_sms);
+    // Bug #14B: k_sample<0> can occupy all 48 SMs (1024 threads/CTA) and calls wait_prev() at entry;
+    // launching with pdl=false prevents 48-SM PDL starvation behind multi-wave head kernels (masked2d/gemm_bf16x_head).
+    attn::launch(k_sample<0>, dim3(G), dim3(kThreads), 0, s, false, ch, logits, vocab0, in, ctl,
                  outs, fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b, dstate, dsml_exact,
                  think_guard, think_gap, think_lpmin);
-  else
-    die("sample: max_rows %d (%d, %d or %d)", max_rows, kLowRows, kDecodeRows, kMaxRows);
+  } else
+    die("sample: max_rows %d (%d, %d or >%d)", max_rows, kLowRows, kDecodeRows, kDecodeRows);
 }
 
 }  // namespace model::ops

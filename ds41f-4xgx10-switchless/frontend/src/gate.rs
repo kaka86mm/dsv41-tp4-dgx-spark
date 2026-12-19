@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+use tokio::sync::Notify;
 
 /// What a request answered 503 is told to wait (Retry-After, seconds).
 pub const RETRY_AFTER_S: u64 = 60;
@@ -36,6 +37,7 @@ struct State {
 pub struct Gate {
     st: Mutex<State>,
     hold: Duration,
+    notify: Notify,
 }
 
 /// A request in flight: dropping it counts the request done.
@@ -82,6 +84,7 @@ impl Gate {
         Arc::new(Gate {
             st: Mutex::new(State { held: None, closing: false, in_flight: 0, waiting: 0, last: Instant::now(), passed: 0, refused: 0 }),
             hold,
+            notify: Notify::new(),
         })
     }
 
@@ -91,13 +94,26 @@ impl Gate {
 
     /// Wait until the request may go to the engine: the ring is not lent and the engine is connected.
     pub async fn enter(self: &Arc<Gate>, engine: &EngineClient) -> Result<Pass, Refused> {
-        self.enter_when(|| engine.info().is_some()).await
+        self.enter_when(|| engine.is_connected()).await
     }
 
     async fn enter_when(self: &Arc<Gate>, connected: impl Fn() -> bool) -> Result<Pass, Refused> {
+        // Fast path: gate open & engine connected — avoid extra Arc clone/drop and Notify setup.
+        {
+            let mut s = self.st.lock().unwrap();
+            if s.closing {
+                return Err(Refused::Closing);
+            }
+            if s.held.is_none() && connected() {
+                s.in_flight += 1;
+                s.last = Instant::now();
+                return Ok(Pass { gate: self.clone() });
+            }
+        }
         let t0 = Instant::now();
         let mut w = Waiting { gate: self.clone(), counted: false };
         loop {
+            let notified = self.notify.notified();
             {
                 let mut s = self.st.lock().unwrap();
                 if s.closing {
@@ -125,7 +141,10 @@ impl Gate {
                     s.last = Instant::now();
                 }
             }
-            tokio::time::sleep(POLL).await;
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(POLL) => {}
+            }
         }
     }
 
@@ -147,12 +166,14 @@ impl Gate {
         let mut s = self.st.lock().unwrap();
         if let Some(t) = s.held.take() {
             eprintln!("gate: released after {} s; {} requests waiting", t.elapsed().as_secs(), s.waiting);
+            self.notify.notify_waiters();
         }
     }
 
     /// Shutting down: waiting and new requests are answered at once.
     pub fn close(&self) {
         self.st.lock().unwrap().closing = true;
+        self.notify.notify_waiters();
     }
 
     pub fn status(&self, connected: bool) -> String {
@@ -219,7 +240,7 @@ pub async fn admin(gate: Arc<Gate>, engine: EngineClient, path: PathBuf) -> std:
             let mut rd = BufReader::new(rd.take(256));
             let got = tokio::time::timeout(Duration::from_secs(5), rd.read_line(&mut line)).await;
             let reply = match got {
-                Ok(Ok(_)) => gate.command(line.trim(), engine.info().is_some()),
+                Ok(Ok(_)) => gate.command(line.trim(), engine.is_connected()),
                 _ => "error: no command".into(),
             };
             let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;

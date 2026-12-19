@@ -157,6 +157,25 @@ void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, fl
 // Wave 8A: single-read tiled BF16X LM-head GEMM for wide steps (M <= 576, 64 vocab cols/CTA, shared sA).
 void gemm_bf16x_head(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
                      int N, int K, float* yf, __nv_bfloat16* pre, cudaStream_t st);
+// Wave 1F: Wide CERT=2 exact LM-head pruning (R = 17..640) using 244-TFLOPS FP8xFP8 coarse GEMM +
+// rigorous Cauchy-Schwarz bounds + 2D (16-row-group, 8-vocab-tile) bitmask + masked exact BF16X head.
+struct CertWideRow {
+  float xn;       // ||x||_2 * 1.001 * bscale * invT * 1.0005
+  float xd;       // ||x - x8||_2 * 1.001 * bscale * invT * 1.0005
+  float invT;     // 1.f (greedy) or 1.f / T (Gumbel-max)
+  float eps;      // rounding slack (1e-3 or max(2e-3, 2e-3 * invT))
+  uint64_t base;  // Gumbel seed hash base
+  uint32_t flags; // bit 0: use_gum, bit 1: fallback_all (trunc / n_top>0 / forced / non-finite)
+  uint32_t pad;
+};
+void rmsnorm_5120_cert_fp8(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, float eps, float bscale,
+                           __nv_bfloat16* yb, uint8_t* q, uint8_t* qs, float* xn, float* xd, cudaStream_t st);
+void gemm_fp8_cert_coarse(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W8, const uint8_t* S8,
+                          int N, int K, int vocab0, const float* Bw, const float* Bw8,
+                          const CertWideRow* row_meta, uint64_t* cand64, float* htile, float* clog_out,
+                          cudaStream_t st);
+void gemm_bf16x_head_masked2d(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K,
+                              const uint64_t* mask2d, float* yf, cudaStream_t st);
 // (pre: a buffer [M][K]; the rows are then normalised once into it by a small kernel instead of in every
 // CTA of the head kernel: the same bits)
 // wo_a: FP8 W [N][K] with [N/32][K/32] scales, widened to bf16 (exact; block scales <= 2^7);

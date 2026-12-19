@@ -45,7 +45,7 @@ enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2 };
 // - kGateMarginal: draft j while survival[j - 1] >= thresh * (step_ms[j] - step_ms[j - 1]), thresh then
 //   being the tokens per ms of the steps so far.
 enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
-constexpr int kMaxSess = 126; // sessions in a step, at most (docs/batching.md, B2; Wave 11E: up to 126 slots)
+constexpr int kMaxSess = 224; // sessions in a step, at most (docs/batching.md, B2; Wave 1F: up to 224 slots)
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for kMaxRows past them (as dsk's
 // row_budget): a step of at most 8 rows runs the kernels and launches it ran.
@@ -65,8 +65,8 @@ constexpr int32_t kSampExact = 1 << 29;  // Wave 11: disable RELAX_P (e.g. struc
 // equals the window's token there; the entry's drafts are then the (at most max) tokens after it instead of the draft
 // module's (spec_batch.h). Every draft is verified as any draft is, so a wrong window costs rows, never a token.
 // mode bit 0: only when the draft module's own gated drafts agree with the window.
-constexpr int kCopyWin = 4;    // windows a step
-constexpr int kCopyTok = 256;  // their tokens, in all
+constexpr int kCopyWin = 32;    // windows a step (Wave 1F: multi-user Dual-SAM)
+constexpr int kCopyTok = 1024;  // their tokens, in all
 struct CopyWin {
   int32_t ent, pos0, off, n, max, mode;
 };
@@ -117,8 +117,13 @@ struct StepIn {
   // (DSGB10_WIDE_SMIN; a row past 16 costs ~2.4 ms against ~3.7 ms a row at 16, so a draft must pay for it)
   float wsmin;
   // wide64: the gate's step-cost model (ms) by the rows R a step runs: R <= kDecodeRows: wcost[0] + wcost[1] R; a
-  // wide bucket of Rb rows: wcost[2] + wcost[3] Rb (DSGB10_WIDE_COST; fit to serve's GPU ms by rows, 2026-11-05: 26, 2.1, 56, 1.6)
+  // wide bucket of Rb rows: concave piecewise linear + S*nd drafter offset:
+  //   Rb <= wcost_ex[0]: wcost[2] + wcost[3] * Rb + wcost_ex[2]
+  //   Rb >  wcost_ex[0]: (wcost[2] + wcost[3] * Bk) + wcost_ex[1] * (Rb - Bk) + wcost_ex[2]
+  // DSGB10_WIDE_COST=c0,c1,c2,c3[,Bk,c4[,cs]] (4-arg form keeps Bk=0, c4=c3, cs=0 for backwards compatibility).
   float wcost[4];
+  float wcost_ex[3];        // [0]=Bk (knee rows, 0=single slope), [1]=c4 (post-knee ms/row), [2]=drafter_ms (cs*S*nd)
+  int32_t wide_use_thresh;  // 1: honor DSGB10_WIDE_THRESH in wide steps even when --spec-gate ratio is set
   // copy drafts (above): read only when sbatch = 1 and copy_on = 1. copy_cap: the step's rows in all, at most, once a
   // window is used (the entries' own rows always fit; a step already in a wide bucket may fill that bucket)
   int32_t copy_on, copy_cap;
@@ -146,8 +151,10 @@ enum : uint32_t { kSampApprox = 1 };
 struct SampleOut {
   uint32_t seq;       // StepIn::step + 1, written last
   uint32_t pad_seq_;  // 8-byte alignment for 64-bit ctl
-  uint64_t ctl;       // rank 0's control word lo (bits 0..63: slots 0..63)
-  uint64_t ctl_hi;    // rank 0's control word hi (bits 0..62: slots 64..126, bit 63: kCtlPauseHi)
+  uint64_t ctl;       // rank 0's control word 0 (bits 0..63: slots 0..63)
+  uint64_t ctl_hi;    // rank 0's control word 1 (bits 0..63: slots 64..127)
+  uint64_t ctl2;      // rank 0's control word 2 (bits 0..63: slots 128..191)
+  uint64_t ctl3;      // rank 0's control word 3 (bits 0..62: slots 192..254, bit 63: kCtlPauseHi)
   int32_t rows;  // rows of row[]: the step's rows; a verify step's: the tokens it emits (accepted drafts,
                  // then the token after them), row[j] and top_*[j] from row j's distribution
   int32_t n_top;  // the most top logprobs of any session; row r has its own session's n_top

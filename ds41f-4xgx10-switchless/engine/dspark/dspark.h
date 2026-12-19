@@ -35,15 +35,15 @@ int draft_rows_batch();  // 5..kDraft
 inline int batch_ents() { return 16 / draft_rows_batch(); }             // entries of a narrow pass (the kernels' 16 rows)
 inline int batch_rows() { return batch_ents() * draft_rows_batch(); }  // its rows
 inline constexpr int kMaxAcc = 8;   // positions per accept() call
-inline constexpr int kMaxHidden = 640;  // rows of a main_hidden buffer, at most: a batch spec step's (Wave 11E: 126 slots)
+inline constexpr int kMaxHidden = 896;  // rows of a main_hidden buffer, at most: a batch spec step's (Wave 3B: up to 896 rows)
 // A batch spec step's draft pass over several entries (Draft::draft_batch, docs/batching.md B3 phase 2a): a pass
 // takes at most kBatchEnts entries, kDraft rows each, within the kernels' 16 rows (dsk::kMaxRows,
 // attn::kMaxDecodeRows); kMaxEnts entries keep an anchor and results (the runner's ops::kMaxSess).
-inline constexpr int kMaxEnts = 126; // blk7: kBatchEnts / kBatchRows are batch_ents() / batch_rows() above
+inline constexpr int kMaxEnts = 224; // blk7: kBatchEnts / kBatchRows are batch_ents() / batch_rows() above
 // wide64 (one-pass drafter): a pass of more than kBatchEnts entries (up to kWideEnts, kWideRows rows) runs its dense
 // projections as prefill GEMMs and its MoE as moe_prefill, the weights read once for every entry (~1 ulp from the
 // 15-row kernels: the drafts may differ, never the verified tokens). kCandStride: a pass's candidates per draft step.
-inline constexpr int kWideEnts = 126, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
+inline constexpr int kWideEnts = 224, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
 inline constexpr int kRanks = 4;
 inline constexpr int kDim = 5120, kHc = 4, kQLora = 1280;
 inline constexpr int kVocab = 129280, kVocabRank = kVocab / kRanks, kMarkov = 256;
@@ -353,6 +353,7 @@ class Draft {
   int vrows_ = kVocabRank;
   float *cf_w_ = nullptr, *cf_rec_ = nullptr, *cf_grec_ = nullptr, *cf_raw_ = nullptr;  // stack4: the confidence MLP (enable_cf)
   int cf_dbg_ = 0;
+  bool cf_batch_on_ = false;  // Wave 1E Branch B (DSGB10_CF_MLP_BATCH): fuse CF-MLP into batch markov_wide_kernel
   int nd_cur_ = 0;  // blk7: the rows of the draft() being captured (mix())
   const NoiseSamp* cpl_ = nullptr;  // couple: null = off
   CoupleTd cpl_td_{};

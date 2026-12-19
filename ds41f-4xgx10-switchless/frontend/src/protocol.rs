@@ -151,8 +151,8 @@ pub enum Frame {
 struct W(Vec<u8>);
 
 impl W {
-    fn new(ty: u16) -> W {
-        let mut v = Vec::with_capacity(64);
+    fn with_capacity(ty: u16, payload_bytes: usize) -> W {
+        let mut v = Vec::with_capacity(8 + payload_bytes);
         v.extend_from_slice(&0u32.to_le_bytes());
         v.extend_from_slice(&ty.to_le_bytes());
         v.extend_from_slice(&0u16.to_le_bytes());
@@ -188,15 +188,17 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Hello { version } => {
-                let mut w = W::new(T_HELLO);
+                let mut w = W::with_capacity(T_HELLO, 8);
                 w.u32(*version).u32(0);
                 w.finish()
             }
             Frame::Submit(s) => {
-                let mut w = W::new(T_SUBMIT);
-                // the whole frame at once: growing by doubling would hold up to twice an image part
+                // Size the whole frame in a single exact allocation (no initial 64B alloc + realloc).
                 let npred = if s.flags & FLAG_PREDICTION != 0 { s.prediction.len() as u32 } else { 0 };
-                w.0.reserve_exact(SUBMIT_FIXED + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize) + s.images.as_ref().map_or(0, Vec::len));
+                let payload_len = SUBMIT_FIXED
+                    + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize)
+                    + s.images.as_ref().map_or(0, Vec::len);
+                let mut w = W::with_capacity(T_SUBMIT, payload_len);
                 w.u64(s.req_id).u64(s.session_id).u64(s.base_session_id).u64(s.seed);
                 w.f32(s.temperature).f32(s.top_p).u32(s.top_k).u32(s.max_new_tokens);
                 w.u32(s.flags).u32(s.n_top_logprobs).u32(s.prefix_hint);
@@ -211,24 +213,28 @@ impl Frame {
                 w.finish()
             }
             Frame::Cancel { req_id } => {
-                let mut w = W::new(T_CANCEL);
+                let mut w = W::with_capacity(T_CANCEL, 8);
                 w.u64(*req_id);
                 w.finish()
             }
             Frame::Release { session_id } => {
-                let mut w = W::new(T_RELEASE);
+                let mut w = W::with_capacity(T_RELEASE, 8);
                 w.u64(*session_id);
                 w.finish()
             }
             Frame::HelloEngine(h) => {
-                let mut w = W::new(T_HELLO_ENGINE);
+                let mut w = W::with_capacity(T_HELLO_ENGINE, 24 + h.name.len());
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
                 w.finish()
             }
             Frame::Tokens(t) => {
-                let mut w = W::new(T_TOKENS);
+                let payload_len = 16
+                    + 4 * t.ids.len()
+                    + t.logprobs.as_ref().map_or(0, |v| 4 * v.len())
+                    + t.top.as_ref().map_or(0, |v| 8 * v.len());
+                let mut w = W::with_capacity(T_TOKENS, payload_len);
                 let flags = if t.logprobs.is_some() { TOK_LOGPROBS } else { 0 } | if t.top.is_some() { TOK_TOP } else { 0 };
                 w.u64(t.req_id).u32(t.ids.len() as u32).u32(flags).u32s(&t.ids);
                 if let Some(lp) = &t.logprobs {
@@ -244,7 +250,7 @@ impl Frame {
                 w.finish()
             }
             Frame::Done(d) => {
-                let mut w = W::new(T_DONE);
+                let mut w = W::with_capacity(T_DONE, 56 + d.error.len());
                 w.u64(d.req_id).u32(d.reason as u32).u32(d.prompt_tokens).u32(d.cached_tokens).u32(d.completion_tokens);
                 w.u64(d.queue_us).u64(d.prefill_us).u64(d.decode_us).u32(d.error.len() as u32).u32(0);
                 w.0.extend_from_slice(d.error.as_bytes());
@@ -255,7 +261,7 @@ impl Frame {
 
     /// Decode one frame's payload. `n_top` is the request's n_top_logprobs, needed to size the
     /// top-logprob array of a TOKENS frame (pass 0 if it is not known; such arrays are then rejected).
-    pub fn decode(ty: u16, p: &[u8], n_top: impl Fn(u64) -> u32) -> Result<Frame, String> {
+    pub fn decode(ty: u16, p: &[u8], mut n_top: impl FnMut(u64) -> u32) -> Result<Frame, String> {
         let mut r = R { p, i: 0 };
         let f = match ty {
             T_HELLO => {
@@ -400,8 +406,8 @@ impl<'a> R<'a> {
     }
 }
 
-/// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
-pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+/// Read one frame into a caller-owned reusable buffer: returns `Ok(Some(type))` or `Ok(None)` on clean EOF.
+pub async fn read_frame_into<Rd: AsyncRead + Unpin>(rd: &mut Rd, buf: &mut Vec<u8>) -> std::io::Result<Option<u16>> {
     let mut h = [0u8; 8];
     match rd.read_exact(&mut h).await {
         Ok(_) => {}
@@ -413,9 +419,22 @@ pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<O
     if size > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
     }
-    let mut p = vec![0u8; size];
-    rd.read_exact(&mut p).await?;
-    Ok(Some((ty, p)))
+    // Prevent a rare oversized frame from pinning megabytes forever on the reader buffer.
+    if buf.capacity() > (4 << 20) && size < (64 << 10) {
+        *buf = Vec::with_capacity(64 << 10);
+    }
+    buf.resize(size, 0);
+    rd.read_exact(buf).await?;
+    Ok(Some(ty))
+}
+
+/// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
+pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+    let mut p = Vec::new();
+    match read_frame_into(rd, &mut p).await? {
+        Some(ty) => Ok(Some((ty, p))),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]

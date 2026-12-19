@@ -48,21 +48,47 @@ fn write_value(out: &mut String, v: &Value) {
     }
 }
 
-fn write_str(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+/// Append the JSON-escaped body of `s` (without surrounding quotes), matching Python's
+/// `json.dumps(s, ensure_ascii=False)[1:-1]`. Escaping is homomorphic over UTF-8 concatenation
+/// so streamed string chunks reassemble identically to whole-string `dumps`.
+pub fn write_str_inner(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0C => "\\f",
+            0x00..=0x1F => {
+                if i > start {
+                    out.push_str(&s[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let buf = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xF) as usize]];
+                out.push_str(std::str::from_utf8(&buf).unwrap());
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&s[start..i]);
         }
+        out.push_str(esc);
+        start = i + 1;
     }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+pub fn write_str(out: &mut String, s: &str) {
+    out.push('"');
+    write_str_inner(out, s);
     out.push('"');
 }
 

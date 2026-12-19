@@ -24,6 +24,7 @@ inline int q_rows(int M) { return ((M + 3) / 4 + 7) & ~7; }
 constexpr int kReplay = 128;
 // The dense index scans' rows per batch (dsk::index_topk_p: a batch's keys are selected while in L2).
 constexpr int kIdxBatch = 128;
+constexpr int kIdxMaxBatch = 256;  // adaptive batch cap when max_scan < kstride (reuses allocated keys/bkeys)
 constexpr size_t kCedX = 0, kCedY = kCedX + (size_t)kHcDim * 2, kCedYq = kCedY + (size_t)kDim * 2,
                  kCedYs = kCedYq + kDim, kCedPre = kCedYs + kDim / 32, kCedPost = kCedPre + kHc * 4,
                  kCedComb = kCedPost + kHc * 4, kCedRow = kCedComb + kHc * kHc * 4;
@@ -62,7 +63,7 @@ struct Prefill {
   bool dp_attn32 = false;    // DSGB10_PF_ATTN32=1|3: 32-head fused DP sparse attention kernel
   bool woa_fp8 = false;      // DSGB10_PF_WOA_FP8=1: fused MXFP8 attn out + 244-TFLOPS FP8 wo_a
   bool dp_sh = false;        // DSGB10_PF_SH=1: replicated shared expert overlapped under FFN all-gather
-  int moe_at = 0;            // DSGB10_PF_MOE_AT=G (4,5,8,10): L2-resident atomic strip combine + RS
+  int moe_at = 0;            // DSGB10_PF_MOE_AT=G (4,5,8,10,20,40): L2-resident atomic strip combine + RS
   bool moe_at_bf16 = false;  // DSGB10_PF_MOE_AT_BF16=1: bf16 L2-resident strip (half L2 footprint!)
   bool moe_bf16rs = false;   // DSGB10_PF_MOE_BF16RS=1: bf16 wire in moe_strip_rs / moe_combine_rs
   bool moe_fp4 = false;      // DSGB10_PF_MOE_FP4=1: 488-TFLOPS MXFP4xMXFP4 MoE prefill + half-size MXFP4 agF
@@ -75,6 +76,7 @@ struct Prefill {
   double prof_ms[kPrCount]{};
   cudaEvent_t ev_pr[kPrCount + 1]{};
   int rq = 0, r0 = 0, n = 0;  // the chunk in progress: rows per rank, this rank's first row and count
+  int ag_slices = 1;          // Wave 4A: slice-major bndA->agF slices in flight for current layer (1, 2, or 4)
   int a_cur = 0;              // vision: the chunk's (or the replay's) first position
   // this rank's rows (row 0 = the chunk's row r0)
   bf16 *x, *mid, *y, *yraw, *sub;
@@ -95,6 +97,7 @@ struct Prefill {
   int *pb_last_d = nullptr, *pb_owner_d = nullptr, *pb_pre_d = nullptr, *pb_win_lo_d = nullptr, *pb_meta_h = nullptr;
   // keys: a batch of the dense scans' rows (kIdxBatch x kstride), or the Reindex scans' rows (Q x the pool)
   uint16_t *keys, *bkeys, *topkey, *poolkey;
+  uint32_t* idx_gh = nullptr;  // [kIdxMaxBatch][2048] fused prefill indexer histograms (self-zeroed on select)
   uint8_t* iqf;  // the dense scans' queries (attn::IndexQ): codes, scales, head weights of this rank's rows
   uint32_t* iqsc;
   float* iqw;
@@ -103,7 +106,7 @@ struct Prefill {
   uint8_t *shq_dp = nullptr, *shs_dp = nullptr;  // dp_sh intermediate [Q][2304], scales
   bf16* sh_sub = nullptr;                        // dp_sh output [Q][5120]
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
-  cudaEvent_t ev_grp[24]{}, ev_rs_done[2]{}, ev_cs;
+  cudaEvent_t ev_grp[40]{}, ev_rs_done[2]{}, ev_cs;
   int32_t* tok_h;  // pinned staging of the chunk's tokens
   // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's
   // all-gather); per slot the position (-1: none) and the rank whose row it was; the end of the last

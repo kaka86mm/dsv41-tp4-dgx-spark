@@ -172,17 +172,53 @@ __global__ void k_engram_combine(const bf16* x, const uint8_t* gath, int R, bf16
   }
 }
 
+__device__ __forceinline__ int ops_wide_bucket_rows(int i) {
+  if (i < 4) return 20 + 4 * i;
+  if (i < 8) return 40 + 8 * (i - 4);
+  if (i < 16) return 80 + 16 * (i - 8);
+  return 224 + 32 * (i - 16);
+}
+__device__ __forceinline__ int ops_body_rows(int R) {
+  if (R <= kDecodeRows) return kDecodeRows;
+  int i = 0;
+  while (i < 37 && ops_wide_bucket_rows(i) < R) ++i;
+  const int B = ops_wide_bucket_rows(i);
+  return B < kMaxRows ? B : kMaxRows;
+}
+
 __global__ void k_step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* d) {
-  constexpr int n = sizeof(StepIn) / 4;
   static_assert(sizeof(StepIn) % 4 == 0 && offsetof(StepIn, tokens) == 0, "StepIn");
-  const uint32_t slot = *counter % kInSlots;
-  for (int i = threadIdx.x; i < n; i += blockDim.x) {
-    uint32_t v = reinterpret_cast<const volatile uint32_t*>(ring + slot)[i];
-    if (i < kMaxRows && (int32_t)v < 0) v = (uint32_t)fb[-1 - (int32_t)v];
-    reinterpret_cast<uint32_t*>(d)[i] = v;
-  }
+  __shared__ uint32_t s_slot;
+  if (threadIdx.x == 0) s_slot = *counter % kInSlots;
   __syncthreads();
-  if (threadIdx.x == 0) *counter += 1;
+  const StepIn* src = ring + s_slot;
+  const int R_raw = *reinterpret_cast<const volatile int32_t*>(&src->rows);
+  const int R = R_raw < 1 ? 1 : (R_raw > kMaxRows ? kMaxRows : R_raw);
+  const int B = ops_body_rows(R);
+  const int ns_raw = *reinterpret_cast<const volatile int32_t*>(&src->nsess);
+  const int ns = ns_raw < 1 ? 1 : (ns_raw > kMaxSess ? kMaxSess : ns_raw);
+  // Compact active-B copy of row arrays (tokens, pos, slot, sess)
+  for (int r = threadIdx.x; r < B; r += blockDim.x) {
+    int32_t tok = reinterpret_cast<const volatile int32_t*>(src->tokens)[r];
+    if (r < R && tok < 0) tok = fb[-1 - tok];
+    d->tokens[r] = tok;
+    d->pos[r] = reinterpret_cast<const volatile int32_t*>(src->pos)[r];
+    d->slot[r] = reinterpret_cast<const volatile int32_t*>(src->slot)[r];
+    d->sess[r] = reinterpret_cast<const volatile int32_t*>(src->sess)[r];
+  }
+  // Fixed header [e_wait, samp) + active sessions samp[0..ns)
+  constexpr int w_beg = (int)(offsetof(StepIn, e_wait) / 4);
+  constexpr int w_samp = (int)(offsetof(StepIn, samp) / 4);
+  const int w_end = w_samp + ns * (int)(sizeof(StepSamp) / 4);
+  const volatile uint32_t* sp = reinterpret_cast<const volatile uint32_t*>(src);
+  uint32_t* dp = reinterpret_cast<uint32_t*>(d);
+  for (int i = w_beg + threadIdx.x; i < w_end; i += blockDim.x) dp[i] = sp[i];
+  // Bug #14 barrier: all 4 warps must finish reading ring[s_slot] before thread 0 increments *counter.
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    d->sbatch = 0;
+    *counter += 1;
+  }
 }
 
 __global__ void k_wait_seq(const uint64_t* flag, const uint64_t* seq) {
