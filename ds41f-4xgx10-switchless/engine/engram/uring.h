@@ -99,7 +99,7 @@ class Uring {
     // The kernel may have consumed only part of the published SQEs (or refused the last enter
     // with EAGAIN/EBUSY), so submit everything still unconsumed in the shared SQ ring.
     const unsigned to_submit = local_tail_ - __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
-    if (to_submit == 0) return 0;
+    if (to_submit == 0 && !wait_nr) return 0;
     for (;;) {
       const long r = syscall(__NR_io_uring_enter, fd_, to_submit, wait_nr, wait_nr ? IORING_ENTER_GETEVENTS : 0,
                              nullptr, 0);
