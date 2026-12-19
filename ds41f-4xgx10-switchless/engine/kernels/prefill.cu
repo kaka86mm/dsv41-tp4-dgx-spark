@@ -1468,7 +1468,7 @@ __device__ __forceinline__ void g16_tile_coords(const G16Args& a, int& mt, int& 
 }
 
 template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN, int MIN_CTA = 1>
-__global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, MIN_CTA) k_gemm16(G16Args a) {
+__global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, MIN_CTA) k_gemm16_pf(G16Args a) {
   constexpr int NWM = BM / WM, NWN = BN / WN, NTH = NWM * NWN * 32;
   constexpr int MI = WM / 16, NI = WN / 8;
   constexpr int NSB = (NI + 3) / 4;  // 1 ue8m0 scale covers 32 N-rows = 4 consecutive ni values
@@ -3628,6 +3628,12 @@ __device__ __forceinline__ void red_add_v2_bf16(__nv_bfloat16* p, uint32_t bf16x
 // - Templated on FP16_Y: false = exact FP32 y_grp, true = native FP16x2 L2 atomic (halves y_grp L2 footprint!)
 constexpr int kDownL2V2Smem = 9 * 64 * 64 + 64 * 20 + 64 * 4;  // 38,400 B
 static_assert(kDownL2V2Smem == 38400 && 2 * kDownL2V2Smem <= 101376, "2 CTAs/SM on GB10");
+
+__device__ __forceinline__ void red_add_v2_f16(__half* p, float v0, float v1) {
+  const __half2 h = __floats2half2_rn(v0, v1);
+  const uint32_t u = *reinterpret_cast<const uint32_t*>(&h);
+  asm volatile("red.global.add.noftz.f16x2 [%0], %1;" ::"l"(p), "r"(u) : "memory");
+}
 
 template <bool CS, int YMODE>
 __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v2(L2DownArgs a) {
