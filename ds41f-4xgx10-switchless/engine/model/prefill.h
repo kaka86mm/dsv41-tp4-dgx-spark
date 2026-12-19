@@ -59,6 +59,7 @@ struct PLayer {
 
 struct Prefill {
   int cap = 0, Q = 0;        // Q = q_rows(cap)
+  bool glp_on = false;       // Model::set_glp(kCmdGlp): GLP spec v3 hooks in prefill (model/glp.h)
   bool dp_attn = false;      // DSGB10_PF_DP=1: row-sharded 64-head attention on encoder layers 0..19
   bool dp_attn32 = false;    // DSGB10_PF_ATTN32=1|3: 32-head fused DP sparse attention kernel
   bool woa_fp8 = false;      // DSGB10_PF_WOA_FP8=1: fused MXFP8 attn out + 244-TFLOPS FP8 wo_a

@@ -59,6 +59,10 @@ static_assert(kSessTok <= kMaxSessRows, "a session's spec rows fit its rows of a
 // drafts may be coupled (DSGB10_GCOUPLE, dspark.h). Never set unless DSGB10_GSAMPLE is: every path is then today's.
 constexpr int32_t kSampGumbel = 1 << 30;
 constexpr int32_t kSampExact = 1 << 29;  // Wave 11: disable RELAX_P (e.g. structured JSON response_format)
+// GLP spec v3 per-request steering (kFlagGlp): the bit in StepSamp::top_k activates the row's GLP hooks;
+// the top-k value is the bits below it (kSampTopKMask strips kSampGlp, kSampExact and kSampGumbel).
+constexpr int32_t kSampGlp = 1 << 28;
+constexpr int32_t kSampTopKMask = kSampGlp - 1;
 // Copy drafts (DSGB10_COPY, docs/copy.md): the host's predicted tokens for entries of a batch verify step, by
 // position. Window w says "entry ent's token at position pos0 + j is copy_tok[off + j]", j < n; [0] is a token the
 // host knows. The device uses a window when the entry's first row (its real token, at a position inside the window)

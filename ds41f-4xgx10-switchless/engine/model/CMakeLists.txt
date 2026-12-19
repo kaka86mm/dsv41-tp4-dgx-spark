@@ -1,4 +1,4 @@
-add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp loop.cu)
+add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp loop.cu glp.cu)
 target_include_directories(dsmodel PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(dsmodel PUBLIC dsattn dsk_kernels dsgb10_comm engram dsw_loader dspark)
 
@@ -61,3 +61,8 @@ option(DSGB10_NVTX "NVTX ranges in the model and the server, for nsys" OFF)
 if(DSGB10_NVTX)
   target_compile_definitions(dsmodel PUBLIC DSGB10_NVTX)
 endif()
+
+# GLP spec v3: fail-closed GGUF reader + hc_fold_pre_engram projection kernels
+add_executable(test_glp tests/test_glp.cu)
+target_include_directories(test_glp PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(test_glp dsmodel)

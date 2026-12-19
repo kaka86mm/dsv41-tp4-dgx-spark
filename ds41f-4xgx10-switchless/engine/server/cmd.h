@@ -225,7 +225,7 @@ inline bool ctl_slot(const model::SampleOut& o, int slot) {
   return (w & (1ull << (slot & 63))) != 0;
 }
 inline bool ctl_pause(const model::SampleOut& o) { return (o.ctl3 & kCtlPauseHi) != 0; }
-enum : uint32_t { kBatchSolo = 1, kCmdLoop = 1u << 16 };  // kCmdBatch / kCmdLoop flags
+enum : uint32_t { kBatchSolo = 1, kCmdLoop = 1u << 16, kCmdGlp = 1u << 17 };  // kCmdBatch / kCmdLoop / kCmdGlp flags
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;      // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now

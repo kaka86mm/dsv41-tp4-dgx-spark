@@ -25,6 +25,7 @@
 // last 128 positions' layer-20 input (ced_keep). The chunk that samples then replays layers 20-39 over
 // [P - 128, P) as a chunk of 128 rows whose window starts at P - 128 (ced_replay), and the head reads it.
 #include "model/prefill.h"
+#include "model/glp.h"
 
 namespace dsk {
 void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
@@ -56,6 +57,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   CUDA_CHECK(cudaMemGetInfo(&free0, &total));
   pf = std::make_unique<Prefill>();
   Prefill& p = *pf;
+  p.glp_on = glp_on_of(this);
   const int M = std::max(opt.prefill_rows, kReplay), Q = q_rows(M), M4 = 4 * Q;  // CED replays 128 rows
   p.cap = M, p.Q = Q;
   {
@@ -659,6 +661,7 @@ static void prof_acc(Prefill& p, int from, int to, cudaStream_t st) {
 void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo) {
   NVTX_RANGE("attn L%02d", L);
   Prefill& p = *pf;
+  GlpState& gs = glp_of(this);
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
@@ -759,6 +762,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
         dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
       }
+      if (p.glp_on && gs.has_layer(L))
+        glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
       if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
       const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
       static const bool ag_split_a = [] {
@@ -923,7 +928,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     dsk::gemm_fp8_p(p.oq, p.os, M, &wob_seg, 1, kOPart, st);
     loop::lora_add_bf16(p.part, loop_st.z_woa, ll->wo_b, loop_st.lora_mid, M, st);
     comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
-    if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    if (n > 0) {
+      if (p.glp_on && gs.has_layer(L))
+        glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
   } else if (use_rep_fp4) {
     // Wave 8B: fused FP8 wo_a (FP4 epilogue) + 1x MXFP4 wo_b (already in VRAM) + BF16 reduce-scatter.
     // Reuses p.part as temporary o8q/o8s scratch (M*8448 <= 4*Q*10240 bytes, 0 extra VRAM).
@@ -935,7 +944,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     dsk::gemm_mxf4_k64_p(p.oq, p.os, M, w.wob_4, w.sob_4, kDim, kOPart, p.part, st);
     comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
     if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
-    if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    if (n > 0) {
+      if (p.glp_on && gs.has_layer(L))
+        glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
   } else if (([&]{ static const bool on = !std::getenv("DSGB10_PF_WOB_RS") || std::atoi(std::getenv("DSGB10_PF_WOB_RS")) != 0; return on; })() && M <= 256) {
     // Wave 3A: for small M <= 256 (CED replay & short turns), run 1x local wo_b(M) (10.5 MB) + rank-order BF16
     // reduce-scatter instead of 4x gathered wo_b(n) (41.9 MB) + sum4_bf16_p. Bit-identical!
@@ -945,7 +958,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     dsk::gemm_fp8_p(p.oq, p.os, M, &wob_seg, 1, kOPart, st);
     comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
     if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
-    if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    if (n > 0) {
+      if (p.glp_on && gs.has_layer(L))
+        glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
   } else {
     // output projections: wo_a on every row (this rank's heads); then wo_b on this rank's rows with every
     // rank's slice of it, whose inputs (every rank's wo_a outputs for these rows) an all-to-all brings on
@@ -967,6 +984,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       for (int k = 0; k < kRanks; ++k)
         if (k != rank) wob(k, p.oqa + (size_t)k * Q * kOPart, p.osa + (size_t)k * Q * (kOPart / 32));
       dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
+      if (p.glp_on && gs.has_layer(L))
+        glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
       if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
     } else if (pr) {
@@ -999,6 +1018,7 @@ static const int* pf_rsb() {
 void Model::Impl::ffn_p(int L, int M) {
   NVTX_RANGE("ffn L%02d", L);
   Prefill& p = *pf;
+  GlpState& gs = glp_of(this);
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
   const bool pr = p.prof && L < 20;
@@ -1183,10 +1203,19 @@ void Model::Impl::ffn_p(int L, int M) {
   if (n > 0) {
     if (fuses && !use_fuse_bf16rs) ops::f32_to_bf16(p.ysum, p.sub, n * kDim, st);
     // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
-    // layer only the head's collapse
-    const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;
-    boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
-               p.a_comb);
+    // layer only the head's collapse. GLP spec v3 Site B (hc_fold_pre_engram): fold the four copies of x on
+    // their mean right after the FFN, before Engram / the next layer's input; the next layer's fresh
+    // boundary (prefill loop) norm-collapses the folded x.
+    const bool glp_fold = p.glp_on && gs.has_layer(L);
+    if (glp_fold && L + 1 >= kLayers) {
+      boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, p.x, -1, 0, p.a_pre, p.a_post, p.a_comb);
+      glp_project_4copy(p.x, p.yraw, p.pm, n, gs.dir(L), gs.alpha, nullptr, st);
+    } else {
+      const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) && !glp_fold ? L + 1 : -1;
+      boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
+                 p.a_comb);
+      if (glp_fold) glp_project_4copy(p.x, nullptr, nullptr, n, gs.dir(L), gs.alpha, nullptr, st);
+    }
   }
   if (pr) {
     prof_rec(p, Prefill::kPrCount, st);
@@ -1203,6 +1232,7 @@ void Model::Impl::last_layer_m1_p(int a, int M, const std::vector<std::pair<int,
   static_assert(!kv_src(L) && !idx_src(L), "last layer has no compressor or indexer");
   NVTX_RANGE("last_layer_m1 L%02d", L);
   Prefill& p = *pf;
+  GlpState& gs = glp_of(this);
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
@@ -1248,6 +1278,8 @@ void Model::Impl::last_layer_m1_p(int a, int M, const std::vector<std::pair<int,
   dsk::gemm_woa_p(p.o, 1, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
   const dsk::Fp8Seg wob_seg{w.wob, w.sob, p.part, kDim};
   dsk::gemm_fp8_p(p.oq, p.os, 1, &wob_seg, 1, kOPart, st);
+  if (p.glp_on && gs.has_layer(L))
+    glp_project_1copy(p.part, 1, gs.dir(L), gs.alpha, nullptr, st);
   comm::allreduce_bf16(ch, p.part, p.sub, kDim, st);
 
   // 4) 1-row bndA + router on owner -> all-gather (5.4 KB) to all 4 ranks
@@ -1301,9 +1333,18 @@ void Model::Impl::last_layer_m1_p(int a, int M, const std::vector<std::pair<int,
     bf.post = p.f_post;
     bf.comb = p.f_comb;
     bf.pre = p.pm;
-    bf.y = nullptr;
-    bf.x_out = U(p.yraw + (size_t)local_i * kDim);
-    dsk::hc_boundary_p(bf, 1, st);
+    const bool glp_fold = p.glp_on && gs.has_layer(L);
+    if (glp_fold) {
+      bf.y = U(p.x + (size_t)local_i * kHcDim);  // FFN stream: projected before the final fold
+      bf.x_out = nullptr;
+      dsk::hc_boundary_p(bf, 1, st);
+      glp_project_4copy(p.x + (size_t)local_i * kHcDim, p.yraw + (size_t)local_i * kDim, p.pm, 1, gs.dir(L),
+                        gs.alpha, nullptr, st);
+    } else {
+      bf.y = nullptr;
+      bf.x_out = U(p.yraw + (size_t)local_i * kDim);
+      dsk::hc_boundary_p(bf, 1, st);
+    }
   }
 }
 
@@ -1367,6 +1408,7 @@ void Model::Impl::ced_keep(int a, int M) {
 void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>& snaps) {
   NVTX_RANGE("replay P=%d", P);
   Prefill& p = *pf;
+  GlpState& gs = glp_of(this);
   const int s = P - kReplay, M = kReplay;
 #ifdef DSGB10_NVTX
   g_dump_a = s;
@@ -1434,6 +1476,8 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
         boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, loop_st.core_start, 0, p.a_pre, p.a_post, p.a_comb);
       }
       for (int L = loop_st.core_start; L < loop_st.core_end; ++L) {
+        if (L > 20 && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
+          boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
         attention_p(L, s, M, pass == 0 ? snaps : no_snaps, s);
         ffn_p(L, M);
       }
@@ -1444,6 +1488,8 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
       boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, loop_st.core_end, 0, p.a_pre, p.a_post, p.a_comb);
     }
     for (int L = loop_st.core_end; L < kLayers; ++L) {
+      if (L > 20 && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
+        boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
       if (spec) spec_prefill_hidden(L, s, M, {});
       attention_p(L, s, M, snaps, s);
       ffn_p(L, M);
@@ -1453,6 +1499,9 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
     loop_pass = 0;
     for (int L = 20; L < kLayers; ++L) {
       NVTX_RANGE("rep L%02d", L);
+      // layer 20's input arrives in the CED record; after a GLP fold at L-1, recompute the input from x
+      if (L > 20 && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
+        boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
       if (spec) spec_prefill_hidden(L, s, M, {});
       if (l39_m1 && L == kLayers - 1 && !active_loop_lora(L) && !(opt.wave_probe >> L & 1)) {
         last_layer_m1_p(s, M, snaps, s);
@@ -1473,6 +1522,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   dsk::l2pf_tune_poll();  // DSGB10_L2PF=@FILE
   prefill_alloc();
   Prefill& p = *pf;
+  GlpState& gs = glp_of(this);
   if (M < 1 || M > p.cap || a < 0 || a + M > slot_ctx_[cur_slot]) die("model: bad prefill [%d, +%d) in slot %d", a, M, cur_slot);
   if ((int)hist.size() < a + M) die("model: prefill [%d, %d) with %zu tokens", a, a + M, hist.size());
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill runs the whole model");
@@ -1520,7 +1570,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     const std::vector<std::pair<int, uint8_t*>> no_snaps;
     loop_pass = 0;
     for (int L = 0; L < loop_st.core_start; ++L) {
-      bool fresh = L == 0;
+      bool fresh = (L == 0) || (p.glp_on && gs.has_layer(L - 1));
       if (engram_layer(L) && store) { engram_apply_p(L, M, set); fresh = true; }
       if (fresh && p.n > 0)
         boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
@@ -1559,7 +1609,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     loop_pass = 0;
     for (int L = 0; L < (ced ? 20 : kLayers); ++L) {
       NVTX_RANGE("%s L%02d", ced ? "enc" : "ex", L);
-      bool fresh = L == 0;
+      bool fresh = (L == 0) || (p.glp_on && gs.has_layer(L - 1));
       if (engram_layer(L) && store) {
         engram_apply_p(L, M, set);
         fresh = true;
@@ -1578,6 +1628,10 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
         ffn_p(L, M);
       }
     }
+    // CED: the encoder stopped at layer 19; if its FFN boundary skipped layer 20's input (GLP fold), compute
+    // it fresh now for ced_project / ced_keep / the replay's layer-20 input.
+    if (ced && p.glp_on && gs.has_layer(19) && p.n > 0)
+      boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, 20, 0, p.a_pre, p.a_post, p.a_comb);
   }
   p.e_pos0[set] = -1;  // used
   if (p.prof && M >= 1024) {

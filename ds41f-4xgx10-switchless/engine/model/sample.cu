@@ -151,7 +151,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   const float T = sp.temperature;                                                                           \
   const bool greedy = !(T > 0.f);                                                                           \
   const float invT = greedy ? 1.f : 1.f / T;                                                                \
-  const int top_k = sp.top_k > 0 ? (sp.top_k & (kSampExact - 1)) : 0; /* couple+exact: flag bits are not top-k */ \
+  const int top_k = sp.top_k > 0 ? (sp.top_k & kSampTopKMask) : 0; /* couple+exact+glp: flag bits are not top-k */ \
   const bool gum = !greedy && sp.top_k > 0 && (sp.top_k & kSampGumbel) != 0;                                \
   const bool force_exact = sp.top_k > 0 && (sp.top_k & kSampExact) != 0;                                    \
   const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);                                              \
@@ -294,7 +294,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     if (b < R) {
       const StepSamp sp0 = in->samp[min(max(in->sess[b], 0), kMaxSess - 1)];
       const bool greedy0 = !(sp0.temperature > 0.f);
-      const int top_k0 = sp0.top_k > 0 ? (sp0.top_k & (kSampExact - 1)) : 0;
+      const int top_k0 = sp0.top_k > 0 ? (sp0.top_k & kSampTopKMask) : 0;
       const bool cand0 = (!greedy0 && (top_k0 > 0 || sp0.top_p < 1.f)) || min(max(sp0.n_top, 0), kTopLogprobs) > 0;
       const int nch = cand0 ? kChunks : kHdrChunks;
       for (int k = t; k < kRanks * nch; k += kThreads) {
