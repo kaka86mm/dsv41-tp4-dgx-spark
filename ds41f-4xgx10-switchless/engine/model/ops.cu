@@ -223,7 +223,7 @@ __global__ void k_step_in(const StepIn* ring, uint32_t* counter, const int32_t* 
 
 __global__ void k_wait_seq(const uint64_t* flag, const uint64_t* seq) {
   const uint64_t want = *seq;
-  while (ld_acquire_sys(flag) != want) __nanosleep(100);
+  while (ld_acquire_sys(flag) < want) __nanosleep(100);
 }
 
 }  // namespace

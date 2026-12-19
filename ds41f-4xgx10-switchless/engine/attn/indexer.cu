@@ -839,7 +839,7 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
 #pragma unroll
     for (int r = 0; r < kRows; ++r)
       if (r < R) max_slen = max(max_slen, slen[r]);
-    if (max_slen <= a.top.kmax) {
+    if (max_slen <= a.top.kmax && (!pool || ((max_slen + 7) >> 3) <= a.pool.kmax)) {
       for (int r = (int)blockIdx.x; r < R; r += (int)gridDim.x) {
         const int nr = slen[r];
         int* opos = a.top.out_pos + (size_t)r * a.top.out_stride;
@@ -932,6 +932,7 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
     const int* rb = s.blocks ? s.blocks + (size_t)r0 * s.nblocks : nullptr;
     const uint32_t e0 = kSlots ? (uint32_t)sslot[r0] * s.slot_entries : 0u;
     int c = s_cfg[6];
+    int it = 0;
     TileKeys cur = load_tile(s, e0, rb, c * kDensePos + warp * 16, n, 0, lane);
     for (; c < nchunks; c += stride) {
       const int i0 = c * kDensePos + warp * 16;
@@ -943,6 +944,19 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
                          s.keys + (size_t)r * s.keys_stride, s.bkeys ? s.bkeys + (size_t)r * s.bkeys_stride : nullptr, lane,
                          hk + (r - q0) * 1024, pool ? hb + (r - q0) * 1024 : nullptr);
       cur = nxt;
+      if (++it == 127) {
+        __syncthreads();
+        for (int r = r0; r < r1; ++r) {
+          hist_flush(hk[(r - q0) * 1024 + tid], gk + r * 2048 + 2 * tid);
+          hk[(r - q0) * 1024 + tid] = 0u;
+          if (pool) {
+            hist_flush(hb[(r - q0) * 1024 + tid], gb + r * 2048 + 2 * tid);
+            hb[(r - q0) * 1024 + tid] = 0u;
+          }
+        }
+        __syncthreads();
+        it = 0;
+      }
     }
     __syncthreads();
     for (int r = r0; r < r1; ++r) {
@@ -1247,7 +1261,8 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_wide_smem_kernel(Inde
     return;
   }
   // Per-row bit-exact short-context fast path (zero scoring/histograms when all keys fit in kmax)
-  if (!a.top.out_key && (!kPool || !a.pool.out_key) && len <= a.top.kmax) {
+  if (!a.top.out_key && (!kPool || !a.pool.out_key) && len <= a.top.kmax &&
+      (!kPool || ((len + 7) >> 3) <= a.pool.kmax)) {
     int* opos = a.top.out_pos + (size_t)r * a.top.out_stride;
     for (int i = tid; i < a.top.kmax; i += kSelThreads) opos[i] = i < len ? i : -1;
     if constexpr (kPool) {
@@ -1414,6 +1429,7 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_overflow_kernel(Index
       const int n = s_cfg[0], nchunks = s_cfg[1], stride = s_cfg[2];
       const uint32_t e0 = kSlots ? (uint32_t)sslot[r0] * s.slot_entries : 0u;
       int c = s_cfg[6];
+      int it = 0;
       TileKeys cur = load_tile(s, e0, nullptr, c * kDensePos + warp * 16, n, 0, lane);
       for (; c < nchunks; c += stride) {
         const int i0 = c * kDensePos + warp * 16;
@@ -1425,6 +1441,19 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_overflow_kernel(Index
                            s.keys + (size_t)lr * s.keys_stride, s.bkeys + (size_t)lr * s.bkeys_stride, lane,
                            hk + (lr - q0) * 1024, pool ? hb + (lr - q0) * 1024 : nullptr);
         cur = nxt;
+        if (++it == 127) {
+          __syncthreads();
+          for (int lr = r0; lr < r1; ++lr) {
+            hist_flush(hk[(lr - q0) * 1024 + tid], gk + lr * 2048 + 2 * tid);
+            hk[(lr - q0) * 1024 + tid] = 0u;
+            if (pool) {
+              hist_flush(hb[(lr - q0) * 1024 + tid], gb + lr * 2048 + 2 * tid);
+              hb[(lr - q0) * 1024 + tid] = 0u;
+            }
+          }
+          __syncthreads();
+          it = 0;
+        }
       }
       __syncthreads();
       for (int lr = r0; lr < r1; ++lr) {
@@ -1692,8 +1721,16 @@ void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, con
                         : (has_pool ? index_dense_wide_smem_kernel<false, true> : index_dense_wide_smem_kernel<false, false>);
       launch(k_smem, dim3(rows), dim3(kSelThreads), smem, s, false, a);
     }
-    launch(ik.slot ? index_dense_overflow_kernel<true> : index_dense_overflow_kernel<false>,
-           dim3(sms), dim3(kSelThreads), kDenseSmem, s, false, a);
+    const bool slots = ik.slot != nullptr;
+    const auto ov_kernel = slots ? index_dense_overflow_kernel<true> : index_dense_overflow_kernel<false>;
+    static int occ_noslot = 0, occ_slot = 0;
+    int& occ = slots ? occ_slot : occ_noslot;
+    if (!occ) {
+      CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, ov_kernel, kSelThreads, kDenseSmem));
+      if (occ < 1) occ = 1;
+    }
+    const int G = std::max(1, std::min(sms, occ * std::max(1, sms - 4)));
+    launch(ov_kernel, dim3(G), dim3(kSelThreads), kDenseSmem, s, false, a);
     return;
   }
   launch(dense_kernel(ik.slot, rows), dim3(sms), dim3(kSelThreads), kDenseSmem, s, pdl, a);

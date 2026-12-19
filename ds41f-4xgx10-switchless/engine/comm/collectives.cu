@@ -424,6 +424,8 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
       for (uint32_t i = t0; i < units; i += stride) {
         const size_t x = j * chunk + (size_t)i * 16;
         const int g = seg_of(x);
+        // In-place all-gather: this rank's own segment already sits at its final destination.
+        if (k == ch.rank && a.out[g] + (size_t)k * a.bytes[g] == a.in[g]) continue;
         *(uint4*)(a.out[g] + k * a.bytes[g] + (x - a.off[g])) = ld_cv16(p + (size_t)i * 16);
       }
     }
@@ -643,6 +645,7 @@ void reduce_scatter_bulk_f32(const DevChannel& ch, const float* in, float* out, 
 
 void reduce_scatter_rows_bf16(const DevChannel& ch, const __nv_bfloat16* in, size_t ld_in, __nv_bfloat16* out,
                               size_t ld_out, int rows, int cols, cudaStream_t st, int blocks) {
+  if (rows < 1 || cols < 1) die("comm: reduce_scatter_rows_bf16 rows=%d cols=%d", rows, cols);
   rs_bulk<true>(ch, in, ld_in * 2, out, ld_out * 2, rows, (size_t)cols * 2, st, blocks);
 }
 
@@ -654,7 +657,8 @@ void reduce_scatter_rows_f32(const DevChannel& ch, const float* in, size_t ld_in
 void reduce_scatter_rows_f32_bf16(const DevChannel& ch, const float* in, size_t ld_in, __nv_bfloat16* out,
                                   size_t ld_out, int rows, int cols, cudaStream_t st, int blocks) {
   const size_t rb = (size_t)cols * 2;
-  if (rb % 16 || !rb || rows < 1) die("comm: reduce_scatter_rows_f32_bf16 rows=%d cols=%d", rows, cols);
+  if (cols < 1 || rows < 1 || rb % 16 || !rb)
+    die("comm: reduce_scatter_rows_f32_bf16 rows=%d cols=%d", rows, cols);
   const uint32_t piece = (ch.cap / 4) & ~63u;
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   if ((size_t)rows * rb > 0xffffffffull * 16) die("comm: reduce_scatter_rows_f32_bf16 too large");

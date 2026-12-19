@@ -401,7 +401,7 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
       if (pld_hist[j & kMask] != pat[0]) continue;
       if (pld_hist[(j - 1) & kMask] != pat[1]) continue;
       int ng = 2;
-      while (ng < max_m && pld_hist[(j - ng) & kMask] == pat[ng]) ++ng;
+      while (ng < max_m && j - ng >= lo && pld_hist[(j - ng) & kMask] == pat[ng]) ++ng;
       if (ng >= req_ng) {
         const unsigned long long sc = ((unsigned long long)ng << 32) | (unsigned int)j;
         ins2(my_b1, my_b2, sc);
@@ -692,7 +692,7 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
     }
   } else if (in->gate == ops::kGateRatio) {
     // a step emits 1 + its accepted drafts, and d_1 .. d_n are all accepted with probability survival[n - 1]
-    const int base_max = min(maxk, ops::kDrafts);
+    const int base_max = min(maxk, pld ? base_k : ops::kDrafts);
     float e = 1.f, best = 1.f / in->step_ms[0];
     for (int n = 1; n <= base_max; ++n) {
       e += surv[n - 1];
@@ -704,10 +704,10 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
       while (k < maxk && surv[k] >= th2) ++k;
     }
   } else if (in->gate == ops::kGateMarginal) {
-    const int base_max = min(maxk, ops::kDrafts);
+    const int base_max = min(maxk, pld ? base_k : ops::kDrafts);
     while (k < base_max && surv[k] >= eff_thresh * (in->step_ms[k + 1] - in->step_ms[k])) ++k;
     if (pld && k == base_k && maxk > base_k) {
-      const float th2 = ext_thresh >= 0.f ? ext_thresh : in->thresh * (in->step_ms[min(base_k, ops::kDrafts)] - in->step_ms[max(0, min(base_k, ops::kDrafts) - 1)]);
+      const float th2 = ext_thresh >= 0.f ? ext_thresh : eff_thresh * (in->step_ms[min(base_k, ops::kDrafts)] - in->step_ms[max(0, min(base_k, ops::kDrafts) - 1)]);
       while (k < maxk && surv[k] >= th2) ++k;
     }
   } else {
@@ -1385,13 +1385,21 @@ class RingComm final : public dspark::Comm {
     a.used_words = off / 4;
     a.total = (off + 15) / 16 * 16;
     a.n = n;
+    bool align16_all = true;
+    for (int i = 0; i < n; ++i) {
+      const dspark::GatherSeg& g = segs[i];
+      if (((g.width | a.off[i] | g.src_ld | g.dst_ld) & 15u) != 0 ||
+          (((uintptr_t)g.src) & 15u) != 0 || (((uintptr_t)g.dst) & 15u) != 0)
+        align16_all = false;
+    }
     if (a.total > kBlock) die("spec: all_gather of %u bytes", a.total);
     static const bool fuse_ag = [] {
       const char* e = getenv("DSGB10_SPEC_FUSE_AG");
       return e && atoi(e) != 0;  // default off
     }();
-    if (fuse_ag && a.total <= ch_.cap) {
-      const int blocks = std::max(1, std::min(16, (4 * words + 255) / 256));
+    if (fuse_ag && a.total > 0 && a.total <= ch_.cap) {
+      const int units = align16_all ? (int)((words + 3) / 4) : words;
+      const int blocks = std::max(1, std::min(16, (int)((4 * units + 511) / 512)));
       k_spec_allgather<<<blocks, 256, 0, s>>>(ch_, a);
       CUDA_CHECK(cudaGetLastError());
       return;
@@ -2348,6 +2356,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
   for (int r = 0; r < R; ++r)
     if (tokens[r] < 0) die("model: launch_spec takes the step's tokens");
   const uint64_t n = n_steps;
+  solo_first_step_ = n;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = next_in(n, R, pos0, tokens, sp);
   spec_fill(in, ops::kSpecGiven, c);
@@ -2359,13 +2368,14 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
     hist.resize(pos0);
     for (int r = 0; r < R; ++r) hist.push_back(tokens[r]);
+    ++hist_gen;
     engram_prepare(pos0, R, seq);
   }
   if (spec_pld_mode() > 0 && spec->pld_hist) {
     if (n && !store) wait_done(n - 1);  // ensure prior step finished reading pinned staging
     const int n_avail = (int)std::min<size_t>(hist.size(), (size_t)pos0);
     const int lo = std::max(0, n_avail - 4096);
-    if (n_avail > lo) {
+    if (n_avail == pos0 && n_avail > lo) {
       for (int p = lo; p < n_avail; ++p) spec->pld_stage_h[p & 8191] = hist[p];
       spec->pld_stage_h[8192] = lo;
       const int i0 = lo & 8191, i1 = (n_avail - 1) & 8191;
@@ -2423,6 +2433,7 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
     uint64_t ready_m = ~0ull;
     for (uint64_t off = 1; off <= 2 && off <= n; ++off) {
       const uint64_t m = n - off;
+      if (m < solo_first_step_) continue;
       const ops::SampleOut& po = out_h[m % ops::kOutSlots];
       if (__atomic_load_n(&po.seq, __ATOMIC_ACQUIRE) == (uint32_t)(m + 1)) {
         ready_m = m;
@@ -2535,6 +2546,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   spec_batch_check(b, true);
   const uint64_t n = n_steps;
+  batch_first_step_ = n;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = in_h[n % ops::kInSlots];
   int R = 0, pos_last = 0;
@@ -2612,6 +2624,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
     uint64_t ready_m = ~0ull;
     for (uint64_t off = 1; off <= 2 && off <= n; ++off) {
       const uint64_t m = n - off;
+      if (m < batch_first_step_) continue;
       const ops::SampleOut& po = out_h[m % ops::kOutSlots];
       if (__atomic_load_n(&po.seq, __ATOMIC_ACQUIRE) == (uint32_t)(m + 1)) {
         ready_m = m;
@@ -2631,14 +2644,16 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
         if (p0 < 0 || nr < 1 || p0 >= s_lim || po.next_stok[k][0] < 0 || po.next_stok[k][0] >= kVocab) continue;
         const int max_look = std::min<int>(ops::kSessTok,
                                            std::min(1 + std::min(ops::kDrafts, std::min(ndb_max, b.cap[k])), s_lim - p0));
+        const int j0 = nr;  // gated rows [0, nr) are already demand-submitted; only prefetch the ungated tail
+        if (j0 >= max_look) continue;
         int32_t pf_tok[ops::kSessTok];
         int look_n = 0;
-        for (int j = 0; j < max_look; ++j) {
+        for (int j = j0; j < max_look; ++j) {
           const int32_t t = po.next_stok[k][j];
-          if (t < 0 || t >= kVocab || (j >= nr && t == 0)) break;
+          if (t < 0 || t >= kVocab || t == 0) break;
           pf_tok[look_n++] = t;
         }
-        if (look_n >= 2) engram_prefetch_tokens(b.slot[k], p0, pf_tok, look_n);
+        if (look_n >= 1) engram_prefetch_tokens(b.slot[k], p0 + j0, pf_tok, look_n);
       }
     }
   }

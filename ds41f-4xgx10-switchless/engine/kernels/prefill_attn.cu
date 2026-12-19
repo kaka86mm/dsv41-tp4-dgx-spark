@@ -782,6 +782,65 @@ __device__ __forceinline__ void pv_block32(const uint8_t* cod, const uint8_t* sc
   }
 }
 
+__device__ __forceinline__ uint32_t quant8_e2m1(const float x[8], float inv) {
+  uint32_t b0, b1, b2, b3;
+  asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %2; cvt.u32.u8 %0, q;}"
+      : "=r"(b0) : "f"(x[1] * inv), "f"(x[0] * inv));
+  asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %2; cvt.u32.u8 %0, q;}"
+      : "=r"(b1) : "f"(x[3] * inv), "f"(x[2] * inv));
+  asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %2; cvt.u32.u8 %0, q;}"
+      : "=r"(b2) : "f"(x[5] * inv), "f"(x[4] * inv));
+  asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %2; cvt.u32.u8 %0, q;}"
+      : "=r"(b3) : "f"(x[7] * inv), "f"(x[6] * inv));
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+constexpr float kLog2E = 1.4426950408889634074f;
+constexpr float kLazyLog2 = kLazy * kLog2E;
+
+__device__ __forceinline__ uint64_t attn_pol_ev1() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ void st128_ev1(void* p, uint4 v, uint64_t pol) {
+  asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+               ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void st64_ev1(void* p, uint2 v, uint64_t pol) {
+  asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
+               ::"l"(p), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
+}
+__device__ __forceinline__ float fast_rcpf(float x) {
+  // Single Newton-Raphson step on rcp.approx -> IEEE-exact ~24-bit without CALL.REL.NOINC!
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r * (2.0f - x * r);
+}
+__device__ __forceinline__ float fast_exp2f(float x) {
+  float r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+__device__ __forceinline__ uint32_t quant_e4m3x2(float a, float b, float inv) {
+  uint32_t r;
+  asm("{.reg .b16 q; cvt.rn.satfinite.e4m3x2.f32 q, %1, %2; cvt.u32.u16 %0, q;}"
+      : "=r"(r) : "f"(b * inv), "f"(a * inv));
+  return r;
+}
+__device__ __forceinline__ uint32_t quant4_e4m3(float a, float b, float c, float d, float inv) {
+  return quant_e4m3x2(a, b, inv) | (quant_e4m3x2(c, d, inv) << 16);
+}
+__device__ __forceinline__ void finish_pair_f(float& x0, float& x1, int d, const float2* tb) {
+  x0 = attn::bfround(x0);
+  x1 = attn::bfround(x1);
+  if (d >= kHead - kRope) {
+    const float2 cs = tb[(d - (kHead - kRope)) >> 1];
+    attn::rope_pair(x0, x1, cs.x, cs.y, true);
+  }
+}
+
+template <int kOutFmt>
 __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, kg = w >> 1, dg = w & 1, g = lane >> 2, t = lane & 3;
@@ -955,17 +1014,58 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
       const float d1 = __fadd_rn(rl1, expf(__fsub_rn(__ldg(a.sink + hg * kHeads + g + 8), rm1)));
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
-        const float dd = hh ? d1 : d0;
-        uint32_t wv[8];
+        if constexpr (kOutFmt > 0) {
+          const float idd = hh ? fast_rcpf(d1) : fast_rcpf(d0);
+          float fx[16];
+          float mx = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          wv[i] = finish_pair(__fdiv_rn(oo[2 * i][2 * hh], dd), __fdiv_rn(oo[2 * i + 1][2 * hh], dd), dbase + 2 * i, tb);
-          wv[4 + i] = finish_pair(__fdiv_rn(oo[2 * i][2 * hh + 1], dd), __fdiv_rn(oo[2 * i + 1][2 * hh + 1], dd),
-                                  dbase + 8 + 2 * i, tb);
+          for (int i = 0; i < 4; ++i) {
+            float x0 = __fmul_rn(oo[2 * i][2 * hh], idd), x1 = __fmul_rn(oo[2 * i + 1][2 * hh], idd);
+            finish_pair_f(x0, x1, dbase + 2 * i, tb);
+            fx[2 * i] = x0; fx[2 * i + 1] = x1;
+            mx = fmaxf(mx, fmaxf(fabsf(x0), fabsf(x1)));
+            float y0 = __fmul_rn(oo[2 * i][2 * hh + 1], idd), y1 = __fmul_rn(oo[2 * i + 1][2 * hh + 1], idd);
+            finish_pair_f(y0, y1, dbase + 8 + 2 * i, tb);
+            fx[8 + 2 * i] = y0; fx[8 + 2 * i + 1] = y1;
+            mx = fmaxf(mx, fmaxf(fabsf(y0), fabsf(y1)));
+          }
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+          const size_t hrow = ((size_t)r * 4 + hg) * kHeads + g + 8 * hh;
+          const uint64_t pol_o = attn_pol_ev1();
+          if constexpr (kOutFmt == 2) {
+            const uint32_t sb = act_scale_byte_fp4(mx);
+            const float inv = __uint_as_float((254u - sb) << 23);
+            const uint32_t q0 = quant8_e2m1(fx, inv);
+            const uint32_t q1 = quant8_e2m1(fx + 8, inv);
+            uint8_t* oq4 = reinterpret_cast<uint8_t*>(a.out);
+            uint8_t* os4 = oq4 + (size_t)a.rows * (4 * kHeads * (kHead / 2));
+            st64_ev1(oq4 + hrow * (kHead / 2) + (dbase >> 1), make_uint2(q0, q1), pol_o);
+            if ((t & 1) == 0) os4[hrow * (kHead / 32) + (dbase >> 5)] = (uint8_t)sb;
+          } else {
+            const uint32_t sb = act_scale_byte(mx);
+            const float inv = __uint_as_float((254u - sb) << 23);
+            uint32_t q0 = quant4_e4m3(fx[0], fx[1], fx[2], fx[3], inv);
+            uint32_t q1 = quant4_e4m3(fx[4], fx[5], fx[6], fx[7], inv);
+            uint32_t q2 = quant4_e4m3(fx[8], fx[9], fx[10], fx[11], inv);
+            uint32_t q3 = quant4_e4m3(fx[12], fx[13], fx[14], fx[15], inv);
+            uint8_t* oq = reinterpret_cast<uint8_t*>(a.out);
+            uint8_t* os = oq + (size_t)a.rows * (4 * kHeads * kHead);
+            st128_ev1(oq + hrow * kHead + dbase, make_uint4(q0, q1, q2, q3), pol_o);
+            if ((t & 1) == 0) os[hrow * (kHead / 32) + (dbase >> 5)] = (uint8_t)sb;
+          }
+        } else {
+          const float dd = hh ? d1 : d0;
+          uint32_t wv[8];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            wv[i] = finish_pair(__fdiv_rn(oo[2 * i][2 * hh], dd), __fdiv_rn(oo[2 * i + 1][2 * hh], dd), dbase + 2 * i, tb);
+            wv[4 + i] = finish_pair(__fdiv_rn(oo[2 * i][2 * hh + 1], dd), __fdiv_rn(oo[2 * i + 1][2 * hh + 1], dd),
+                                    dbase + 8 + 2 * i, tb);
+          }
+          uint4* dst = reinterpret_cast<uint4*>(a.out + (((size_t)r * 4 + hg) * kHeads + g + 8 * hh) * kHead + dbase);
+          dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
+          dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
         }
-        uint4* dst = reinterpret_cast<uint4*>(a.out + (((size_t)r * 4 + hg) * kHeads + g + 8 * hh) * kHead + dbase);
-        dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
-        dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
       }
     };
     write_hg(0, o0, l0[0], l1[0], m0[0], m1[0]);
@@ -987,56 +1087,6 @@ __device__ __forceinline__ void mma_nvf4(float (&d)[4], uint32_t a0, uint32_t a1
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
-}
-
-__device__ __forceinline__ uint32_t quant8_e2m1(const float x[8], float inv) {
-  uint32_t b0, b1, b2, b3;
-  asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %2; cvt.u32.u8 %0, q;}"
-      : "=r"(b0) : "f"(x[1] * inv), "f"(x[0] * inv));
-  asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %2; cvt.u32.u8 %0, q;}"
-      : "=r"(b1) : "f"(x[3] * inv), "f"(x[2] * inv));
-  asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %2; cvt.u32.u8 %0, q;}"
-      : "=r"(b2) : "f"(x[5] * inv), "f"(x[4] * inv));
-  asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %2; cvt.u32.u8 %0, q;}"
-      : "=r"(b3) : "f"(x[7] * inv), "f"(x[6] * inv));
-  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-}
-
-constexpr float kLog2E = 1.4426950408889634074f;
-constexpr float kLazyLog2 = kLazy * kLog2E;
-
-__device__ __forceinline__ uint64_t attn_pol_ev1() {
-  uint64_t p;
-  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
-  return p;
-}
-__device__ __forceinline__ void st128_ev1(void* p, uint4 v, uint64_t pol) {
-  asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-               ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
-}
-__device__ __forceinline__ void st64_ev1(void* p, uint2 v, uint64_t pol) {
-  asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
-               ::"l"(p), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
-}
-__device__ __forceinline__ float fast_rcpf(float x) {
-  // Single Newton-Raphson step on rcp.approx -> IEEE-exact ~24-bit without CALL.REL.NOINC!
-  float r;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
-  return r * (2.0f - x * r);
-}
-__device__ __forceinline__ float fast_exp2f(float x) {
-  float r;
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
-  return r;
-}
-__device__ __forceinline__ uint32_t quant_e4m3x2(float a, float b, float inv) {
-  uint32_t r;
-  asm("{.reg .b16 q; cvt.rn.satfinite.e4m3x2.f32 q, %1, %2; cvt.u32.u16 %0, q;}"
-      : "=r"(r) : "f"(b * inv), "f"(a * inv));
-  return r;
-}
-__device__ __forceinline__ uint32_t quant4_e4m3(float a, float b, float c, float d, float inv) {
-  return quant_e4m3x2(a, b, inv) | (quant_e4m3x2(c, d, inv) << 16);
 }
 
 // Wave 4A: Fused single-pass FP8 + NVFP4 collaborative Q quant (reads k32OffQ & runs RoPE ONCE!).
@@ -1209,15 +1259,6 @@ __device__ __forceinline__ void qk_block32_nvf4(const uint8_t* cod, const uint8_
       mma_nvf4(acc0[j], q4_0[s][0], q4_0[s][1], q4_0[s][2], q4_0[s][3], b0, b1, q4sc0[s], sfb);
       mma_nvf4(acc1[j], q4_1[s][0], q4_1[s][1], q4_1[s][2], q4_1[s][3], b0, b1, q4sc1[s], sfb);
     }
-  }
-}
-
-__device__ __forceinline__ void finish_pair_f(float& x0, float& x1, int d, const float2* tb) {
-  x0 = attn::bfround(x0);
-  x1 = attn::bfround(x1);
-  if (d >= kHead - kRope) {
-    const float2 cs = tb[(d - (kHead - kRope)) >> 1];
-    attn::rope_pair(x0, x1, cs.x, cs.y, true);
   }
 }
 
@@ -1617,7 +1658,9 @@ void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const f
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
     CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
     CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
     CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
     CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
@@ -1645,14 +1688,21 @@ void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const f
   a.out = out;
   a.seg_base = seg_base;
   const int rg = std::min(rows, std::max(1, nsm / 2));
-  if (out_fmt == 2)
-    attn_p32_nvf4_kernel<2><<<rg * 2, kThreads, k32Smem, s>>>(a);
-  else if (out_fmt == 1)
-    attn_p32_nvf4_kernel<1><<<rg * 2, kThreads, k32Smem, s>>>(a);
-  else if (mode >= 3)
-    attn_p32_nvf4_kernel<0><<<rg * 2, kThreads, k32Smem, s>>>(a);
-  else
-    attn_p32_kernel<<<rg * 2, kThreads, k32Smem, s>>>(a);
+  if (mode >= 3) {
+    if (out_fmt == 2)
+      attn_p32_nvf4_kernel<2><<<rg * 2, kThreads, k32Smem, s>>>(a);
+    else if (out_fmt == 1)
+      attn_p32_nvf4_kernel<1><<<rg * 2, kThreads, k32Smem, s>>>(a);
+    else
+      attn_p32_nvf4_kernel<0><<<rg * 2, kThreads, k32Smem, s>>>(a);
+  } else {
+    if (out_fmt == 2)
+      attn_p32_kernel<2><<<rg * 2, kThreads, k32Smem, s>>>(a);
+    else if (out_fmt == 1)
+      attn_p32_kernel<1><<<rg * 2, kThreads, k32Smem, s>>>(a);
+    else
+      attn_p32_kernel<0><<<rg * 2, kThreads, k32Smem, s>>>(a);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

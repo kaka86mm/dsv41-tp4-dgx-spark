@@ -624,6 +624,8 @@ void Model::Impl::state_save(int h, int from, int to) {
 
 void Model::Impl::state_load(int h, int to) {
   if (!store_of().sess.count(h)) die("state: session %d loads with nothing stored", h);
+  ++hist_gen;
+  if (pf) pf->e_pos0[0] = pf->e_pos0[1] = -1;
   Store::Sess& ss = use_blocks(*this, h);
   if (to > ss.saved) die("state: session %d loads %d positions of %d", h, to, ss.saved);
   for (int k = 0; k < kKvSlots; ++k) {
@@ -704,6 +706,7 @@ void Model::Impl::state_snap_spec(int h, int pos) {
 
 void Model::Impl::state_restore(int h, int pos) {
   if (!store_of().sess.count(h)) die("state: session %d restores with nothing stored", h);
+  ++hist_gen;
   Store::Sess& ss = use_blocks(*this, h);
   if (!ss.snaps.count(pos)) die("state: session %d has no snapshot at %d", h, pos);
   uint8_t* b = ss.snaps.at(pos);
@@ -737,6 +740,7 @@ void Model::Impl::state_snap_end(int h, int pos) {
 
 void Model::Impl::state_restore_end(int h) {
   if (!store_of().sess.count(h)) die("state: session %d restores its end with nothing stored", h);
+  ++hist_gen;
   Store::Sess& ss = use_blocks(*this, h);
   if (!ss.end) die("state: session %d has no end snapshot", h);
   const uint8_t* b = ss.end;
@@ -755,6 +759,7 @@ void Model::Impl::state_restore_end(int h) {
 // What session h holds from position `from` on no longer belongs to its history: snapshots above it,
 // the end snapshot if it is above, and saved positions from it on.
 void Model::Impl::state_drop(int h, int from) {
+  ++hist_gen;
   Store& s = store_of();
   const auto it = s.sess.find(h);
   if (it == s.sess.end()) return;
@@ -798,6 +803,7 @@ void Model::Impl::state_free(int h) {
   Store& s = store_of();
   const auto it = s.sess.find(h);
   if (it == s.sess.end()) return;
+  ++hist_gen;
   Store::Sess& ss = it->second;
   for (uint8_t* p : ss.pages) store_release(p, kPageBytes);
   for (auto& sn : ss.snaps) store_release(sn.second, snap_bytes(spec != nullptr));

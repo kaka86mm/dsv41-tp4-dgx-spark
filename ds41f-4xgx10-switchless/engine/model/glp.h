@@ -166,7 +166,7 @@ inline bool read_val(Reader& r, Val& v, int depth) {
           e.s = r.str();
           if (!r.ok) return false;
           v.arr_s.push_back(std::move(e.s));
-        } else if ((et >= 0 && et <= 7) || et == 10 || et == 11) {
+        } else if (et <= 7 || et == 10 || et == 11 || et == 12) {
           e.type = et;
           switch (et) {
             case 0: e.i = (int8_t)r.u8(); break;
@@ -179,6 +179,7 @@ inline bool read_val(Reader& r, Val& v, int depth) {
             case 7: e.i = r.u8() != 0; break;
             case 10: e.i = (int64_t)r.u64(); break;
             case 11: e.i = (int64_t)r.u64(); break;
+            case 12: e.f = r.f64(); e.i = (int64_t)e.f; break;
           }
           if (!r.ok) return false;
           v.arr_i.push_back(e.i);
@@ -367,11 +368,10 @@ inline bool glp_parse_gguf(const std::string& path, int hidden_dim, int n_layers
       return fail("glp: direction tensor is not 1-D width " + std::to_string(hidden_dim) + ": " + t.name);
     if (t.off > avail || nbytes > avail - (size_t)t.off)
       return fail("glp: direction tensor outside the file: " + t.name);
-    const float* fp = reinterpret_cast<const float*>(base + t.off);
     double ss = 0.0;
     for (int d = 0; d < hidden_dim; ++d) {
       float v;
-      std::memcpy(&v, fp + d, 4);
+      std::memcpy(&v, base + t.off + (size_t)d * 4, 4);
       if (!std::isfinite(v)) return fail("glp: non-finite direction element in " + t.name);
       ss += (double)v * (double)v;
     }
@@ -414,8 +414,9 @@ inline bool glp_parse_gguf(const std::string& path, int hidden_dim, int n_layers
   // copy direction values after all checks (fail-closed: nothing partial is returned)
   for (int L : res.layers) {
     const glp_detail::Tensor& t = *dir_t[L];
-    const float* fp = reinterpret_cast<const float*>(base + t.off);
-    res.dirs.emplace_back(fp, fp + hidden_dim);
+    std::vector<float> d((size_t)hidden_dim);
+    std::memcpy(d.data(), base + t.off, nbytes);
+    res.dirs.push_back(std::move(d));
   }
   *out = std::move(res);
   return true;

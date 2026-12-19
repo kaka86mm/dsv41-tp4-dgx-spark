@@ -2290,12 +2290,12 @@ __global__ void __launch_bounds__(256, 2) k_moe_up_v2(MoePArgs a) {
     const int r0 = tid >> 2, c4 = tid & 3;
     const uint32_t sa_dst = sA0 + slot * 8192 + r0 * 64 + 32 * ((c4 >> 1) ^ ((r0 >> 1) & 1)) + 16 * (c4 & 1);
     const uint32_t k_off = (uint32_t)(p * 64 + 16 * c4);
-    cp_async16<H>(sa_dst, a.xq + sxq[r0] + k_off, r0 < rows, pol_x);
-    cp_async16<H>(sa_dst + 4096, a.xq + sxq[r0 + 64] + k_off, (r0 + 64) < rows, pol_x);
+    cp_async16<false>(sa_dst, a.xq + sxq[r0] + k_off, r0 < rows, 0ULL);
+    cp_async16<false>(sa_dst + 4096, a.xq + sxq[r0 + 64] + k_off, (r0 + 64) < rows, 0ULL);
     const uint8_t* wsrc = (wm ? a.w.w3 : a.w.w1) + w_off;
-    cp_async16<H>(sW0 + slot * 4096 + (wm * 4 + wn) * 512 + lane * 16, wsrc + (size_t)p * 512, true, pol_w);
+    cp_async16<false>(sW0 + slot * 4096 + (wm * 4 + wn) * 512 + lane * 16, wsrc + (size_t)p * 512, true, 0ULL);
     if ((p & 1) == 0 && tid < 128) {
-      cp_async4_p<H>(sS0 + (((p >> 1) & 1) * 512) + tid * 4, a.xs + sxs[tid] + p * 2, tid < rows, pol_x);
+      cp_async4_p<false>(sS0 + (((p >> 1) & 1) * 512) + tid * 4, a.xs + sxs[tid] + p * 2, tid < rows, 0ULL);
     }
     cp_async_commit();
     if (a.upf && p + a.upf < kP1P && (lane & 7) == 0)
@@ -2418,12 +2418,18 @@ __global__ void __launch_bounds__(256, 2) k_moe_up_v2(MoePArgs a) {
     }
   }
   __syncthreads();
-  for (int u = warp; u < rows * 2; u += 8) {
-    const int r = u >> 1, jb = u & 1;
-    const float v = bf2f(sH[r * LDH + 32 * jb + lane]);
-    const uint32_t ex = act_scale_byte(warp_max(fabsf(v)));
-    a.hq[(size_t)(base + r) * kInterP + q * 64 + 32 * jb + lane] = (uint8_t)quant_e4m3(v, ex);
-    if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + q * 2 + jb] = (uint8_t)ex;
+  // Vectorized 4-lane-per-32-block epilogue (hardware e4m3x4_hw + 8-byte stores), bit-exact with quant_e4m3.
+  for (int u = tid >> 2; u < mt * 32; u += 64) {
+    const int r = u >> 1, jb = u & 1, c = 32 * jb + 8 * (lane & 3);
+    const int sr = r < rows ? r : 0;
+    float v[8];
+    bf16x8(*reinterpret_cast<const uint4*>(&sH[sr * LDH + c]), v);
+    uint32_t ex;
+    const uint2 qv = quant8(v, ex);
+    if (r < rows) {
+      stg64<H>(a.hq + (size_t)(base + r) * kInterP + q * 64 + c, qv, pol_x);
+      if ((lane & 3) == 0) a.hs[(size_t)(base + r) * kKB2P + q * 2 + jb] = (uint8_t)ex;
+    }
   }
 }
 
@@ -2622,12 +2628,18 @@ __global__ void __launch_bounds__(256, 2) k_moe_up_v3(MoePArgs a) {
     }
   }
   __syncthreads();
-  for (int u = warp; u < rows * 2; u += 8) {
-    const int r = u >> 1, jb = u & 1;
-    const float v = bf2f(sH[r * LDH + 32 * jb + lane]);
-    const uint32_t ex = act_scale_byte(warp_max(fabsf(v)));
-    a.hq[(size_t)(base + r) * kInterP + q * 64 + 32 * jb + lane] = (uint8_t)quant_e4m3(v, ex);
-    if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + q * 2 + jb] = (uint8_t)ex;
+  // Vectorized 4-lane-per-32-block epilogue (hardware e4m3x4_hw + 8-byte stores), bit-exact with quant_e4m3.
+  for (int u = tid >> 2; u < mt * 32; u += 64) {
+    const int r = u >> 1, jb = u & 1, c = 32 * jb + 8 * (lane & 3);
+    const int sr = r < rows ? r : 0;
+    float v[8];
+    bf16x8(*reinterpret_cast<const uint4*>(&sH[sr * LDH + c]), v);
+    uint32_t ex;
+    const uint2 qv = quant8(v, ex);
+    if (r < rows) {
+      stg64<H>(a.hq + (size_t)(base + r) * kInterP + q * 64 + c, qv, pol_x);
+      if ((lane & 3) == 0) a.hs[(size_t)(base + r) * kKB2P + q * 2 + jb] = (uint8_t)ex;
+    }
   }
 }
 
@@ -3661,15 +3673,14 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v2(L2DownArgs a) {
   const int mt = (rows + 15) / 16;
 
   const uint64_t pol_w = l2_policy(te.w <= kTileRows ? 1 : 0);
-  const uint64_t pol_h = l2_policy(1);  // evict_first on single-use hq so L2 stays clean for persisting y_l2
   const uint32_t sA0 = smem_addr(sA);
 #pragma unroll
   for (int j = 0; j < 9; ++j) {
     const int i = tid + j * 256;
     const int r = i / 36, c16 = i % 36;
     const int p = c16 >> 2, c = c16 & 3;
-    cp_async16<true>(sA0 + p * 4096 + r * 64 + 32 * ((c >> 1) ^ ((r >> 1) & 1)) + 16 * (c & 1),
-                     a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows, pol_h);
+    cp_async16<false>(sA0 + p * 4096 + r * 64 + 32 * ((c >> 1) ^ ((r >> 1) & 1)) + 16 * (c & 1),
+                      a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows, 0ULL);
   }
   cp_async_commit();
   for (int i = tid; i < kTileRows * kKB2P; i += 256) {
@@ -3706,9 +3717,11 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v2(L2DownArgs a) {
     }
   };
 
-  load_flags(0, fl);
-  load_step(w_cur, s_cur, 0, 0, fl);
-  load_step(w_nxt, s_nxt, 0, 1, fl);
+  if (nb2 > 0) {
+    load_flags(0, fl);
+    load_step(w_cur, s_cur, 0, 0, fl);
+    load_step(w_nxt, s_nxt, 0, 1, fl);
+  }
   cp_async_wait<0>();
   __syncthreads();
 
@@ -4188,14 +4201,13 @@ k_moe_down_g_at_fp4_bf16(MoePArgs a, __nv_bfloat16* __restrict__ y_strip, int st
   const int cb1 = a.cb0 + blockIdx.x * a.gcb, nb = min(a.gcb, a.cb0 + a.ncb - cb1);
   const int e = te.x, base = te.y, rows = te.z;
   const int mt = (rows + 15) >> 4;
-  const uint64_t pol_h = H_EV1 ? l2_policy(1) : 0ULL;
   if (tid < rows) sTok[tid] = a.perm_tok[base + tid];
   const uint32_t sA0 = smem_addr(sA);
   for (int i = tid; i < kTileRows * kKB2P; i += 128) {
     const int r = i / kKB2P, blk = i % kKB2P;
     const int swz_blk = blk ^ ((r >> 2) & 1);
-    cp_async16<H_EV1>(sA0 + r * LDA + 16 * swz_blk,
-                      a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP4 + 16 * blk, r < rows, pol_h);
+    cp_async16<false>(sA0 + r * LDA + 16 * swz_blk,
+                      a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP4 + 16 * blk, r < rows, 0ULL);
     sS[i] = r < rows ? a.hs[(size_t)(base + r) * kKB2P + blk] : 127;
   }
   cp_async_commit();
