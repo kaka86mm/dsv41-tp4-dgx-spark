@@ -1885,7 +1885,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   const int* slot = nunits > 1 ? in_d->slot : nullptr;
   static const int dynL = getenv("DSGB10_DRAFT_DYN") ? atoi(getenv("DSGB10_DRAFT_DYN")) : 0;
   const int draft_rows = dspark::draft_rows();
-  const int srows = kBodies <= ops::kLowRows ? ops::kLowRows : ops::kDecodeRows;
+  const int srows = kBodies <= ops::kLowRows ? ops::kLowRows : kDecodeRows;
   if (pld_on) {
     cudaGraphConditionalHandle hacc2;
     CUDA_CHECK(cudaGraphConditionalHandleCreate(&hacc2, g, 0, 0));
