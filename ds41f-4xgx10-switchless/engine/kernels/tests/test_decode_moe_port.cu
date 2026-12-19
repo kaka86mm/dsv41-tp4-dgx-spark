@@ -84,7 +84,7 @@ int main() {
 
   // ---- routed FP4 experts: raw source -> tile_fp4 -> tiled weights/scales ----
   uint8_t *src_w, *src_s;
-  CK(cudaMalloc(&src_w, sh_bytes));
+  CK(cudaMalloc(&src_w, std::max(w_bytes, sh_bytes)));
   CK(cudaMalloc(&src_s, s_bytes));
   uint8_t *w1, *s1, *w3, *s3, *w2, *s2;
   CK(cudaMalloc(&w1, w_bytes)); CK(cudaMalloc(&s1, s_bytes));
