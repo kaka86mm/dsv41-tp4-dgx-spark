@@ -25,7 +25,11 @@ void mkdirs(const std::string& dir) {
   for (size_t i = 1; i <= dir.size(); ++i)
     if (i == dir.size() || dir[i] == '/') {
       const std::string d = dir.substr(0, i);
-      if (mkdir(d.c_str(), 0700) != 0 && errno != EEXIST) die("spill: mkdir %s: %s", d.c_str(), std::strerror(errno));
+      if (mkdir(d.c_str(), 0700) == 0 || errno == EEXIST) continue;
+      const int e = errno;
+      struct stat st;
+      if ((e == EACCES || e == EROFS) && stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) continue;
+      die("spill: mkdir %s: %s", d.c_str(), std::strerror(e));
     }
 }
 
@@ -133,7 +137,10 @@ uint64_t SpillFile::write(const void* src, size_t bytes, size_t off, cudaStream_
     if (at != Pool::kNone) break;
     flush(st);  // what waits in staging goes to the writer, which then makes room
     std::unique_lock<std::mutex> l(mu_);
-    cv_.wait(l, [&] { return q_.empty() || stage_pool_.largest() >= n; });
+    const size_t need = std::max(n, (size_t)64 << 20);
+    // Wake for a meaningful watermark, not after every single block: a 1-block wakeup per flush past the
+    // staging buffer stalls on the writer thread's fdatasync.
+    cv_.wait(l, [&] { return q_.empty() || stage_pool_.largest() >= need; });
     if (q_.empty() && stage_pool_.largest() < n) die("spill: %zu bytes do not fit the staging buffer", n);
   }
   if (pending_.empty()) {  // a flush's first copy: timed from here
@@ -199,7 +206,7 @@ void SpillFile::read(void* dst, size_t bytes, size_t off, cudaStream_t st) {
   io_all(false, fd_, rbuf_[b], n, off, path_);
   CUDA_CHECK(cudaMemcpyAsync(dst, rbuf_[b], n, cudaMemcpyHostToDevice, st));
   CUDA_CHECK(cudaEventRecord(rev_[b], st));
-  posix_fadvise(fd_, (off_t)off, (off_t)n, POSIX_FADV_DONTNEED);
+  if (!direct_) posix_fadvise(fd_, (off_t)off, (off_t)n, POSIX_FADV_DONTNEED);
 }
 
 void SpillFile::writer() {
@@ -219,8 +226,10 @@ void SpillFile::writer() {
       t_landed = now_s();
     }
     io_all(true, fd_, stage_ + j.at, j.n, j.off, path_);
-    if (!direct_) fdatasync(fd_);
-    posix_fadvise(fd_, (off_t)j.off, (off_t)j.n, POSIX_FADV_DONTNEED);
+    if (!direct_) {
+      if (j.last) fdatasync(fd_);  // once per flush batch, not per 3.5 MiB block
+      posix_fadvise(fd_, (off_t)j.off, (off_t)j.n, POSIX_FADV_DONTNEED);
+    }
     if (j.last) {
       float sum_ms = 0, copy_ms = 0;
       if (j.pre) CUDA_CHECK(cudaEventElapsedTime(&sum_ms, j.pre, j.start));

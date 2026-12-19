@@ -338,7 +338,14 @@ Args parse(int argc, char** argv) {
       a.glp_file = val();
       a.glp_set = true;
     }
-    else if (s == "--glp-alpha") a.glp_alpha = (float)std::atof(val().c_str());
+    else if (s == "--glp-alpha") {
+      const std::string v = val();
+      char* end = nullptr;
+      const float f = std::strtof(v.c_str(), &end);
+      if (end == v.c_str() || *end != '\0' || !std::isfinite(f) || f < 0.f)
+        die("--glp-alpha must be a finite number >= 0 (got '%s')", v.c_str());
+      a.glp_alpha = f;
+    }
     else if (s == "--hashmap") a.hashmap = val();
     else if (s == "--shard1") a.shard[0] = val();
     else if (s == "--shard14") a.shard[1] = val();
@@ -499,6 +506,7 @@ Args parse(int argc, char** argv) {
   };
   path(a.weights, me.weights, "WEIGHTS", "--weights");
   if (!a.draft_weights.empty()) a.draft_weights = comm::fleet_path(a.draft_weights, a.rank);
+  if (!a.glp_file.empty()) a.glp_file = comm::fleet_path(a.glp_file, a.rank);
   if (!a.no_engram) {
     path(a.hashmap, me.hashmap, "HASHMAP", "--hashmap");
     std::string dir = me.engram;
@@ -567,10 +575,37 @@ uint64_t run_id(const Args& a) {
   };
   file(a.weights);
   if (!a.draft_weights.empty()) file(a.draft_weights);
+  if (!a.glp_file.empty()) file(a.glp_file);
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
-  return keepfile::fnv(o, sizeof o, h);
+  h = keepfile::fnv(o, sizeof o, h);
+  uint32_t alpha_bits = 0;
+  std::memcpy(&alpha_bits, &a.glp_alpha, sizeof alpha_bits);
+  return keepfile::fnv(&alpha_bits, sizeof alpha_bits, h);
+}
+
+// Deterministic 64-bit FNV-1a of the DSGB10_* control-flow variables that must be identical on every
+// rank: all four ranks compare it right after the ring connects (before any weights load).
+uint64_t env_parity_hash() {
+  static const char* const kNames[] = {
+      "DSGB10_DEC_FP4",       "DSGB10_DEC_FP4_SKIP", "DSGB10_DEC_GATE",      "DSGB10_WIDE_FP4",
+      "DSGB10_WIDE",          "DSGB10_WIDE_EXACT",   "DSGB10_WIDE_DENSE_RG", "DSGB10_WIDE_DENSE_RG_HI",
+      "DSGB10_EXACT_SOLO",    "DSGB10_NORM_EXACT",   "DSGB10_COPY",          "DSGB10_COPY_SAM",
+      "DSGB10_OEA",           "DSGB10_PLD",          "DSGB10_DRAFT1",        "DSGB10_DRAFT_MAX",
+      "DSGB10_DRAFT_MAXB",    "DSGB10_DRAFT_FP4",    "DSGB10_PF_DENSE_FP4",  "DSGB10_PF_MOE_FP4",
+      "DSGB10_PF_ATTN32",     "DSGB10_PF_UP_V2",     "DSGB10_PF_DOWN_V2",    "DSGB10_MOE_UP_OPT",
+      "DSGB10_FUSED_MOE",     "DSGB10_GSAMPLE",      "DSGB10_CERT",          "DSGB10_WIDE_CERT",
+  };
+  uint64_t h = 1469598103934665603ull;
+  for (const char* name : kNames) {
+    h = keepfile::fnv(name, std::strlen(name), h);
+    const char* v = std::getenv(name);
+    const uint8_t has = v ? 1 : 0;
+    h = keepfile::fnv(&has, 1, h);
+    if (v) h = keepfile::fnv(v, std::strlen(v), h);
+  }
+  return h;
 }
 
 // /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes
@@ -617,6 +652,7 @@ int main(int argc, char** argv) {
   signal(SIGSEGV, crash_handler);
   signal(SIGBUS, crash_handler);
   signal(SIGABRT, crash_handler);
+  std::signal(SIGPIPE, SIG_IGN);  // every rank: a broken peer socket must not kill a follower silently
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const Args a = parse(argc, argv);
   const double t0 = now_s();
@@ -641,8 +677,8 @@ int main(int argc, char** argv) {
   mo.big_slots = a.big_slots;
   mo.bgraph_bodies = a.bgraph_bodies, mo.bgraph_noif = a.bgraph_noif, mo.bgraph_check = a.bgraph_check;
   mo.l2pf = !a.no_l2pf;
-  mo.glp_file = a.glp_file;
-  mo.glp_alpha = a.glp_alpha;
+  // GLP is loaded after the ring connects, so all four ranks can fail closed together on a bad file or a
+  // different fingerprint/environment instead of one rank dying and the others hanging in a collective.
   model::Model m(a.rank, mo);
   m.use_slot(a.slot);
   // 2. the ring (waits for the other three ranks)
@@ -651,6 +687,39 @@ int main(int argc, char** argv) {
   ro.rank = a.rank;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
+  // GLP load and 4-rank parity, right after the ring connects: a bad/missing --glp-file on any rank, or
+  // a differing GLP fingerprint or critical DSGB10_* environment, stops every rank in milliseconds.
+  std::string glp_err;
+  const bool glp_ok = m.load_glp(a.glp_file, a.glp_alpha, &glp_err);
+  if (!glp_ok)
+    std::fprintf(stderr, "rank %d: glp: %s\n", a.rank, glp_err.empty() ? "cannot load --glp-file" : glp_err.c_str());
+  const uint64_t env_hash = env_parity_hash();
+  const uint64_t flags_bits = (a.glp_set ? 1ull : 0ull) | (a.spec ? 2ull : 0ull) | (a.no_engram ? 4ull : 0ull);
+  const uint64_t mine[4] = {glp_ok ? 1ull : 0ull, m.glp_fingerprint(), env_hash, flags_bits};
+  uint64_t parity[4][4];
+  ring.allgather_host(mine, parity, sizeof mine);
+  bool glp_all_ok = true, glp_fp_same = true, env_same = true;
+  for (int r = 0; r < 4; ++r) {
+    glp_all_ok = glp_all_ok && parity[r][0] != 0;
+    glp_fp_same = glp_fp_same && parity[r][1] == parity[0][1];
+    env_same = env_same && parity[r][2] == parity[0][2];
+  }
+  if (!glp_all_ok || !glp_fp_same || !env_same) {
+    std::fprintf(stderr,
+                 "rank %d: GLP/env parity mismatch across ranks (%s%s%s): glp_ok=[%llu %llu %llu %llu] "
+                 "glp_fingerprint=[%016llx %016llx %016llx %016llx] env_hash=[%016llx %016llx %016llx %016llx] "
+                 "flags=[%llu %llu %llu %llu]%s%s\n",
+                 a.rank, !glp_all_ok ? "glp_ok " : "", !glp_fp_same ? "glp_fingerprint " : "",
+                 !env_same ? "env_hash" : "", (unsigned long long)parity[0][0], (unsigned long long)parity[1][0],
+                 (unsigned long long)parity[2][0], (unsigned long long)parity[3][0], (unsigned long long)parity[0][1],
+                 (unsigned long long)parity[1][1], (unsigned long long)parity[2][1], (unsigned long long)parity[3][1],
+                 (unsigned long long)parity[0][2], (unsigned long long)parity[1][2], (unsigned long long)parity[2][2],
+                 (unsigned long long)parity[3][2], (unsigned long long)parity[0][3], (unsigned long long)parity[1][3],
+                 (unsigned long long)parity[2][3], (unsigned long long)parity[3][3],
+                 !glp_ok ? "; local GLP error: " : "", !glp_ok ? glp_err.c_str() : "");
+    std::fflush(stderr);
+    die("rank %d: GLP/env parity mismatch across the 4 ranks", a.rank);
+  }
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;
@@ -737,20 +806,30 @@ int main(int argc, char** argv) {
     // stop checks out (state_kept_check) with the same generation, and its file fits every offer, every
     // rank opens that file as it is; anything else starts clean and removes the kept files, as does
     // --keep-gib 0 (nothing kept, nothing taken back).
-    const bool disk = a.disk_gib > 0 && !in_git_tree(disk_dir);
-    if (a.disk_gib > 0 && !disk) std::printf("rank %d: no disk tier: %s is in a git tree\n", a.rank, disk_dir.c_str());
-    if (disk) {
-      const uint64_t fr = spill_free(disk_dir, disk_base), margin = 32ull << 30;
+    const bool git_tree = in_git_tree(disk_dir);
+    const bool disk = a.disk_gib > 0 && !git_tree;
+    if (a.disk_gib > 0 && !disk)
+      std::printf("rank %d: warning: no disk tier: %s is in a git tree\n", a.rank, disk_dir.c_str());
+    // The disk-tier collective is gated on the uniform CLI condition (a.disk_gib > 0), not on the local
+    // `disk` result: every rank must enter the same allgather_host, or a git-tree rank deadlocks the rest.
+    if (a.disk_gib > 0) {
+      uint64_t fr = 0, id = 0, gen = 0;
       size_t kbytes = 0;
       std::string why;
-      const double tk0 = now_s();
-      const uint64_t id = run_id(a);
-      const double tk1 = now_s();
-      const uint64_t gen = a.keep_gib > 0 ? m.state_kept_check(disk_base, id, a.keep_days * 86400, &kbytes, &why) : 0;
-      const double tk2 = now_s();
-      if (!why.empty()) std::printf("rank %d: kept sessions: none reused (%s)\n", a.rank, why.c_str());
-      const uint64_t mine[3] = {std::min<uint64_t>((uint64_t)(a.disk_gib * gib), fr > margin ? fr - margin : 0), gen,
-                                kbytes};
+      double tk0 = now_s(), tk1 = tk0, tk2 = tk0;
+      const uint64_t margin = 32ull << 30;
+      if (disk) {
+        fr = spill_free(disk_dir, disk_base);
+        tk0 = now_s();
+        id = run_id(a);
+        tk1 = now_s();
+        gen = a.keep_gib > 0 ? m.state_kept_check(disk_base, id, a.keep_days * 86400, &kbytes, &why) : 0;
+        tk2 = now_s();
+        if (!why.empty()) std::printf("rank %d: kept sessions: none reused (%s)\n", a.rank, why.c_str());
+      }
+      const uint64_t mine[3] = {disk ? std::min<uint64_t>((uint64_t)(a.disk_gib * gib), fr > margin ? fr - margin : 0)
+                                       : 0,
+                                gen, kbytes};
       uint64_t all[4][3];
       ring.allgather_host(mine, all, sizeof mine);
       uint64_t bytes = mine[0];
@@ -759,10 +838,11 @@ int main(int argc, char** argv) {
       reuse = reuse && kbytes <= bytes;
       if (reuse) bytes = kbytes;
       if (bytes >= (1ull << 30)) m.state_disk(disk_base, bytes, 512ull << 20, reuse, id);
-      std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space less 32 GiB, ranks 0-3: "
-                  "%.0f %.0f %.0f %.0f GiB)\n", m.state_disk_capacity() / gib,
-                  m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", a.disk_gib, all[0][0] / gib,
-                  all[1][0] / gib, all[2][0] / gib, all[3][0] / gib);
+      if (disk || a.rank == 0)
+        std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space less 32 GiB, ranks 0-3: "
+                    "%.0f %.0f %.0f %.0f GiB)\n", m.state_disk_capacity() / gib,
+                    m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", a.disk_gib, all[0][0] / gib,
+                    all[1][0] / gib, all[2][0] / gib, all[3][0] / gib);
       if (a.rank == 0)
         std::printf("kept sessions: %s (generations of ranks 0-3: %016llx %016llx %016llx %016llx; the run id %016llx "
                     "in %.1f ms, this rank's index checked in %.1f ms)\n",

@@ -54,6 +54,7 @@ void GlpState::clear() {
   n_armed = 0;
   alpha = 1.f;
   dim_ = 0;
+  fingerprint = 0;
   for (int L = 0; L < kLayers; ++L) has[L] = false;
 }
 GlpState::~GlpState() {
@@ -96,6 +97,22 @@ bool GlpState::load(const std::string& path, int hidden_dim, int n_layers, float
   n_armed = hd.n_armed;
   for (int L = 0; L < kLayers; ++L) has[L] = false;
   for (int L : hd.layers) has[L] = true;
+  // Deterministic fingerprint of everything the loaded projection depends on: alpha, n_armed, layer ids
+  // and every loaded direction value. All ranks compare it after loading (main.cpp).
+  uint64_t fp = 1469598103934665603ull;
+  auto mix = [&](const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) fp = (fp ^ b[i]) * 1099511628211ull;
+  };
+  mix(&hd.alpha, sizeof hd.alpha);
+  mix(&hd.n_armed, sizeof hd.n_armed);
+  mix(&hd.hidden_dim, sizeof hd.hidden_dim);
+  mix(&hd.n_layers, sizeof hd.n_layers);
+  for (size_t i = 0; i < hd.layers.size(); ++i) {
+    mix(&hd.layers[i], sizeof hd.layers[i]);
+    mix(hd.dirs[i].data(), hd.dirs[i].size() * sizeof(float));
+  }
+  fingerprint = fp;
   loaded = true;
   return true;
 }

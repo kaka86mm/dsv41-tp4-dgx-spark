@@ -65,6 +65,7 @@ Watchdog::Watchdog(int timeout_s, comm::Ring& ring) {
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
       const double t = started;
       if (t > 0 && now_s() - t > timeout_s) {
+        alarm(5);  // guarantee _exit(3) within 5 s even if diagnostics themselves block
         const model::Model* mp = mod.load(std::memory_order_relaxed);
         std::fprintf(stderr, "watchdog: step running for %d s, aborting [stage=%s a=%d b=%d]\n%s\n%s\n",
                      timeout_s, stage.load(std::memory_order_relaxed), arg1.load(std::memory_order_relaxed),
@@ -144,13 +145,17 @@ model::Ctl to_ctl(const Cmd& c) {
 
 struct LoopScope {
   model::Model& m;
-  LoopScope(model::Model& m_, uint32_t fl) : m(m_) { m.set_loop_depth((fl & kCmdLoop) ? 2 : 1); }
-  ~LoopScope() { m.set_loop_depth(1); }
+  int prev;
+  LoopScope(model::Model& m_, uint32_t fl) : m(m_), prev(m_.loop_depth()) {
+    m.set_loop_depth((fl & kCmdLoop) ? 2 : 1);
+  }
+  ~LoopScope() { m.set_loop_depth(prev); }
 };
 struct GlpScope {
   model::Model& m;
-  GlpScope(model::Model& m_, uint32_t fl) : m(m_) { m.set_glp((fl & kCmdGlp) != 0); }
-  ~GlpScope() { m.set_glp(false); }
+  bool prev;
+  GlpScope(model::Model& m_, uint32_t fl) : m(m_), prev(m_.glp_on()) { m.set_glp((fl & kCmdGlp) != 0); }
+  ~GlpScope() { m.set_glp(prev); }
 };
 
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
@@ -275,7 +280,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   bool sw_wait = false;
   if (c.ahead && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + kD), ++launched;
   for (int i = 0;; ++i) {
-    wd.started = now_s();
+    wd.arm("spec_wait", i, c.pos0, &m);
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
     g_t_wait.push_back(now_s());
@@ -328,11 +333,11 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (i > 0) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
       ++e.rows_hist[std::min(o.step_rows - 1, kD)];
+      rate.add(c, o.rows, o.step_rows);
     }
     if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
       e.gpu_ms[prev_rows] += m.gpu_ms(first + i - 1), ++e.gpu_n[prev_rows];
     prev_rows = o.step_rows;
-    rate.add(c, o.rows, o.step_rows);
     e.spec_tok = rate.tok, e.spec_ms = rate.ms;
     // the tokens it emits, until a stop
     bool stop = false;
@@ -367,7 +372,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     if (stop && i + 1 < launched) {  // the queued step still runs
-      wd.started = now_s();
+      wd.arm("spec_wait_queued", i, c.pos0, &m);
       const model::SampleOut& q = m.wait(first + i + 1);
       wd.started = 0;
       e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + kD));
@@ -438,7 +443,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       x.sp = cc.sp;
       x.spec_tok = cc.spec_tok, x.spec_ms = cc.spec_ms;
       Cmd cb = cc;
-      cb.n = 1, cb.flags = 0;
+      cb.n = 1, cb.flags = cc.flags & (kCmdGlp | kCmdLoop);
       int i = 0;
       SpecBatchStats st;
       e = spec_batch_loop(m, cb, std::vector<BatchEntry>{x}, wd, [&](int, const model::SampleOut& o, int row) {
@@ -532,7 +537,7 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
   if (c.ahead && may_run(1)) launch(c.pos0 + 1, &from_device), ++launched;
   int32_t fed = c.tokens[0];
   for (int i = 0;; ++i) {
-    wd.started = now_s();
+    wd.arm("decode_wait", i, c.pos0, &m);
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
     g_t_wait.push_back(now_s());
@@ -554,7 +559,7 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     if (!stop && i + 1 >= launched) stop = true, e.why = kEndContext;
     if (stop) {
       if (i + 1 < launched) {  // the queued step: its KV counts, its sample does not
-        wd.started = now_s();
+        wd.arm("decode_wait_queued", i, c.pos0, &m);
         m.wait(first + i + 1);
         wd.started = 0;
         e.fed = i + 2, e.last = t;
@@ -637,7 +642,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
   while (!q.empty()) {
     const Step s = q.front();
     q.pop_front();
-    wd.started = now_s();
+    wd.arm("batch_wait", n, s.R, &m);
     const model::SampleOut& o = m.wait(s.id);
     wd.started = 0;
     g_t_wait.push_back(now_s());
@@ -698,9 +703,14 @@ void bcast_tf(comm::Ring& ring, const Cmd& c, std::vector<BatchEntry>& e, std::v
     all.resize(total);
   if (all.size() != total) die("batch_tf: %zu tokens for %zu", all.size(), total);
   if (total) bcast_payload(ring, all.data(), total * 4, rank);
-  if (rank != 0)
-    for (int k = 0, off = 0; k < c.n; off += e[k].max_new, ++k)
-      tokens[k].assign(all.begin() + off, all.begin() + off + std::max(0, e[k].max_new));
+  if (rank != 0) {
+    size_t off = 0;
+    for (int k = 0; k < c.n; ++k) {
+      const size_t n = (size_t)std::max(0, e[k].max_new);
+      tokens[k].assign(all.begin() + off, all.begin() + off + n);
+      off += n;
+    }
+  }
 }
 
 std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
@@ -907,7 +917,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   auto launch = [&](bool given, bool ahead) {
     model::SpecBatch b;
     Step s;
-    int S = 0, bound = 0, lim = INT32_MAX;
+    int S = 0, bound = 0;
     for (int k = 0; k < n; ++k)
       if (on_now(k)) ++S;
     // night T2/T4 (DSGB10_BUDGET=1): every entry may draft up to the rows left after one per entry, and the
@@ -916,10 +926,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // wide64: with DSGB10_WIDE (the model's spec_batch_rows() > 16), steps of at least DSGB10_WIDE_S entries (6) may
     // reach those rows; fewer entries keep the 16-row steps
     static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
-    const int rows_cap = S >= wide_s ? m.spec_batch_rows() : model::kDecodeRows;
+    const int rows_cap = (S >= wide_s || S > model::kDecodeRows) ? m.spec_batch_rows() : model::kDecodeRows;
     const int kDb = dspark::draft_rows_batch();  // blk7: the batch passes' rows
-    const int cap = !S ? 0 : budget ? std::min({kDb, c.spec_drafts, rows_cap - S})
-                                    : std::min({kDb, c.spec_drafts, (rows_cap - S) / S});
+    const int cap = !S ? 0 : std::max(0, budget ? std::min({kDb, c.spec_drafts, rows_cap - S})
+                                                : std::min({kDb, c.spec_drafts, (rows_cap - S) / S}));
     b.budget = budget ? rows_cap : 0;
     b.n = n;
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
@@ -950,8 +960,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       if (!rb_ok && S >= wide_s && wide_thresh >= 0.f) th = std::min(th, wide_thresh);
       b.thresh[k] = th;
       end[k].gate(b.thresh[k]);
-      bound = std::max(bound, ahead ? nx[k].pos0 + run_rows[k] + kD : nx[k].pos0 + nx[k].rows - 1);
-      lim = std::min(lim, e[k].limit);
+      const int ent_bound = ahead ? nx[k].pos0 + run_rows[k] + kD : nx[k].pos0 + nx[k].rows - 1;
+      bound = std::max(bound, std::min(ent_bound, e[k].limit - 1));
       if (ending[k]) pend[k] = 1;
     }
     // copy drafts: a window for each entry whose reply repeats a source (at most kCopyWin a step, in turns). Its
@@ -965,11 +975,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       }
       nc = std::min(nc, (int)model::ops::kCopyWin);
       const int rows_all = std::min(S == 1 ? kn.rows : kn.shared, m.spec_batch_rows());
-      b.copy_cap = rows_all;
+      const int eff_rows = (S > 1 && rows_all <= S) ? std::min(m.spec_batch_rows(), S + 32) : rows_all;
+      b.copy_cap = eff_rows;
       int off = 0, nw = 0;
       for (int j = 0; j < nc; ++j) {
         const int k = cand[j];
-        const int eff_rows = (S > 1 && rows_all <= S) ? std::min(m.spec_batch_rows(), S + 32) : rows_all;
         const int width = std::min(src[k]->width, std::max(1, (eff_rows - S) / nc));
         const int a = ahead ? run_rows[k] : 0;
         const int room = std::min(model::ops::kCopyTok / nc, model::ops::kCopyTok - off);
@@ -999,7 +1009,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       }
     }
     ++n_launch;
-    b.pos_bound = std::min(bound, lim - 1);
+    b.pos_bound = std::max(0, bound);
     s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
     s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
     q.push_back(s);
@@ -1065,7 +1075,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));
         ++d.copy_steps, d.copy_rows += sr - 1, d.copy_acc += er - 1;
       } else {
-        rate[k].add(c, er, sr);
+        if (i > 0) rate[k].add(c, er, sr);
         if (src[k]) ++src[k]->idle;
       }
       d.spec_tok = rate[k].tok, d.spec_ms = rate[k].ms;
@@ -1190,10 +1200,12 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       CUDA_CHECK(cudaProfilerStart());
       prof = true;
     }
+    wd.arm("apply_ops", c.op, c.n_ops, &m);
     apply_ops(m, c);         // first, whatever the command
+    wd.started = 0;
     (void)m.state_evicted();  // rank 0's server keeps track of the sessions
     if (c.op == kCmdStep) {
-      wd.started = now_s();
+      wd.arm("step", c.rows, c.pos0, &m);
       m.step(to_ctl(c), sampled, nullptr);
       wd.started = 0;
     } else if (c.op == kCmdDecode) {
@@ -1217,9 +1229,9 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       std::vector<int32_t> t(c.n);
       bcast_payload(ring, t.data(), t.size() * 4, rank);
       if (c.delta) {  // copy drafts (DSGB10_COPY_DELTA): this rank's history below pos0 is rank 0's, or the matchers part
-        const std::vector<int32_t>& hh = m.history(c.slot);
+        const std::vector<int32_t>& hh = m.history(m.slot());
         if ((int)hh.size() < c.pos0 || copy_hist_hash(hh.data(), c.pos0) != c.hist_hash)
-          die("copy delta: rank %d's history of slot %d (%zu tokens) is not rank 0's below %d", rank, c.slot, hh.size(),
+          die("copy delta: rank %d's history of slot %d (%zu tokens) is not rank 0's below %d", rank, m.slot(), hh.size(),
               c.pos0);
       }
       m.set_tokens(c.pos0, c.n, t.data());
@@ -1240,13 +1252,13 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
         m.set_images(c.n, lh.data(), lh.data() + c.n, img.data());
       }
     } else if (c.op == kCmdPrefill) {
-      wd.arm("follow_prefill", c.n, c.pos0, &m);
+      wd.arm("follow_prefill", c.rows, c.pos0, &m);
       const uint64_t n = run_prefill(m, c);
       if (n != ~0ull) m.wait(n);
       m.drain();
       wd.started = 0;
     } else if (c.op == kCmdRows) {
-      wd.arm("follow_rows", c.n, c.pos0, &m);
+      wd.arm("follow_rows", c.rows, c.pos0, &m);
       m.wait(run_rows(m, c));
       wd.started = 0;
     } else if (c.op == kCmdMemCheck) {

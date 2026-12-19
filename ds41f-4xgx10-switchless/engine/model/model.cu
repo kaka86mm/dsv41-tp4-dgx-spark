@@ -3230,14 +3230,17 @@ std::string Model::hang_diag() const {
   uint64_t de1 = I.e_done ? __atomic_load_n(&I.e_done[1], __ATOMIC_RELAXED) : 0;
   const uint32_t tw = I.hang_tag_h ? __atomic_load_n(&I.hang_tag_h[0], __ATOMIC_ACQUIRE) : 0u;
   const uint32_t b0 = tw & 0xFFu, b1 = (tw >> 8) & 0xFFu, b2 = (tw >> 16) & 0xFFu, b3 = (tw >> 24) & 0xFFu;
-  const cudaError_t qst = cudaStreamQuery(I.st), qsa = cudaStreamQuery(I.sa), qle = cudaPeekAtLastError();
+  // No CUDA API calls here: the watchdog thread runs while the step may hold the driver's lock.
+  const uint64_t n_steps = __atomic_load_n(&I.n_steps, __ATOMIC_RELAXED);
+  const uint64_t n_done = __atomic_load_n(&I.n_done, __ATOMIC_RELAXED);
+  const uint64_t e_seq = __atomic_load_n(&I.e_seq, __ATOMIC_RELAXED);
   std::snprintf(buf, sizeof(buf),
-                "model: rank=%d n_steps=%llu n_done=%llu step(R=%d ctx=%d fl=0x%x gr=%d st=%u:%u sa=%u:%u q=%d/%d/%d) pf(rq=%d n=%d el=%d e=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu) dec_e=(%llu/%llu,%llu/%llu) | %s",
-                I.rank, (unsigned long long)I.n_steps, (unsigned long long)I.n_done,
-                I.last_R, I.last_ctx, I.last_flags, I.last_graph, b0, b1, b2, b3, (int)qst, (int)qsa, (int)qle, pm, pn, pq,
+                "model: rank=%d n_steps=%llu n_done=%llu step(R=%d ctx=%d fl=0x%x gr=%d tag=%u:%u:%u:%u) pf(rq=%d n=%d el=%d e=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu) dec_e=(%llu/%llu,%llu/%llu) | %s",
+                I.rank, (unsigned long long)n_steps, (unsigned long long)n_done,
+                I.last_R, I.last_ctx, I.last_flags, I.last_graph, b0, b1, b2, b3, pm, pn, pq,
                 (unsigned long long)pe0, (unsigned long long)pw0, (unsigned long long)pe1, (unsigned long long)pw1,
                 (unsigned long long)pe2, (unsigned long long)pw2, (unsigned long long)pe3, (unsigned long long)pw3,
-                (unsigned long long)de0, (unsigned long long)I.e_seq, (unsigned long long)de1, (unsigned long long)I.e_seq,
+                (unsigned long long)de0, (unsigned long long)e_seq, (unsigned long long)de1, (unsigned long long)e_seq,
                 I.store ? I.store->debug_str().c_str() : "no-store");
   return std::string(buf);
 }
@@ -3315,11 +3318,26 @@ bool Model::cert_stats(uint32_t out[8]) const {
 }
 void Model::set_loop_depth(int d) { d_->loop_depth = (d >= 2 && d_->loop_st.loaded) ? d : 1; d_->loop_pass = 0; }
 bool Model::loop_loaded() const { return d_->loop_st.loaded; }
+int Model::loop_depth() const { return d_->loop_depth; }
 void Model::set_glp(bool on) {
   glp_on_of(d_.get()) = on;
   if (d_->pf) d_->pf->glp_on = on;
 }
 bool Model::glp_loaded() const { return glp_of(d_.get()).loaded; }
+bool Model::glp_on() const { return glp_on_of(d_.get()); }
+bool Model::load_glp(const std::string& path, float alpha, std::string* err) {
+  GlpState& gs = glp_of(d_.get());
+  if (path.empty()) {
+    gs.clear();
+    return true;
+  }
+  if (!gs.load(path, kDim, kLayers, alpha, err)) return false;
+  if (d_->rank == 0)
+    std::printf("glp: %s: %d layers armed, alpha %.3f (fingerprint %016llx)\n", path.c_str(), gs.n_armed, gs.alpha,
+                (unsigned long long)gs.fingerprint);
+  return true;
+}
+uint64_t Model::glp_fingerprint() const { return glp_of(d_.get()).fingerprint; }
 int Model::rank() const { return d_->rank; }
 cudaStream_t Model::stream() const { return d_->st; }
 
