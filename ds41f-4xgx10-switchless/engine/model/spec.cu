@@ -1535,7 +1535,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       const char* e = getenv("DSGB10_DRAFT_SC");
       return e && atoi(e) != 0;  // default off
     }();
-    if (draft_sc) {
+    if (draft_sc && !(getenv("DSGB10_DRAFT_FP4") && atoi(getenv("DSGB10_DRAFT_FP4")) != 0)) {
       const size_t n13 = dsk::scale_code_words(dspark::kExperts, kInterPart, kDim / 32);
       const size_t n2 = dsk::scale_code_words(dspark::kExperts, kDim, kInterPart / 32);
       uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
