@@ -335,6 +335,7 @@ __global__ void __launch_bounds__(32 * WPC) k_oea_pass2_384(const float* __restr
   if (tid < 12) cmask[tid] = __ldcg(&g_oea_cmask[tid]);
   __syncthreads();
   // Last CTA to finish reading g_oea_cmask zeroes it for the next launch (race-free, graph-replay safe).
+  __threadfence();
   if (tid == 0 && atomicAdd(&g_oea_done, 1u) == gridDim.x - 1u) {
 #pragma unroll
     for (int i = 0; i < 12; ++i) g_oea_cmask[i] = 0u;

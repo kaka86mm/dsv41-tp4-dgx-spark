@@ -1011,6 +1011,7 @@ k_ub_chord(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_sc,
     if (li + 1 < n_live) stage_c((int)sm.live_tiles[li + 1], st ^ 1);
     pa::cp_commit();
 
+    bool hw_waited = false;
     for (int rr = 0; rr < nr; ++rr) {
       if (sm.ov[rr]) continue;
       const int r = r0 + rr, rtmax = sm.tmax[rr];
@@ -1094,7 +1095,7 @@ k_ub_chord(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_sc,
         sm.red_a[m_grp][bi0] = abs_0;  sm.red_a[m_grp][bi1] = abs_1;
         sm.red_b[m_grp][bi0] = base_0; sm.red_b[m_grp][bi1] = base_1;
       }
-      if (rr == 0) pa::cp_wait<1>();
+      if (!hw_waited) { pa::cp_wait<1>(); hw_waited = true; }
       __syncthreads();
 
       const int half_id = warp >> 2, b_half = half_id * 16, grp = warp & 3, d_base = grp * 32;
@@ -2097,7 +2098,7 @@ k_score_p_ov(const uint8_t* __restrict__ q_fp4, const uint32_t* __restrict__ q_s
 __global__ void __launch_bounds__(512)
 k_topk_from_hist_ov(const uint16_t* __restrict__ ov_keys, int keys_stride,
                     const uint16_t* __restrict__ ov_bmax, int bkeys_stride,
-                    const uint32_t* __restrict__ ov_gh, const int* __restrict__ pos,
+                    uint32_t* __restrict__ ov_gh, const int* __restrict__ pos,
                     int rows, int ratio, int max_n, int kmax,
                     const uint16_t* __restrict__ ov_rows, const uint32_t* __restrict__ ov_cnt,
                     int ov0, int ov_batch,
@@ -2113,7 +2114,7 @@ k_topk_from_hist_ov(const uint16_t* __restrict__ ov_keys, int keys_stride,
 
   const uint16_t* rk = ov_keys + (size_t)lr * keys_stride;
   const uint16_t* rb = ov_bmax + (size_t)lr * bkeys_stride;
-  const uint32_t* rg = ov_gh + (size_t)lr * 2048;
+  uint32_t* rg = ov_gh + (size_t)lr * 2048;
 
   __shared__ uint32_t hist[2048], h2[32], tmp[64], info[5], gt_cnt, tie_cnt;
   __shared__ int sel_pos[512], max_tie_pos;
@@ -2124,6 +2125,10 @@ k_topk_from_hist_ov(const uint16_t* __restrict__ ov_keys, int keys_stride,
 
   const uint32_t b0 = rg[2047 - 4 * tid], b1 = rg[2046 - 4 * tid];
   const uint32_t b2 = rg[2045 - 4 * tid], b3 = rg[2044 - 4 * tid];
+  rg[2047 - 4 * tid] = 0u;
+  rg[2046 - 4 * tid] = 0u;
+  rg[2045 - 4 * tid] = 0u;
+  rg[2044 - 4 * tid] = 0u;
   const uint32_t s4 = b0 + b1 + b2 + b3;
   uint32_t x = s4;
 #pragma unroll

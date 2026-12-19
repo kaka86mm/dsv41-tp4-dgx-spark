@@ -440,6 +440,7 @@ static void feat_write(const Prefill& p, const comm::DevChannel& ch, int a, int 
 void Model::Impl::prefill_engram(int a, int M, int set) {
   Prefill& p = *pf;
   p.e_pos0[set] = a, p.e_n[set] = M;
+  p.e_unit[set] = cur_unit, p.e_gen[set] = hist_gen;
   if (!store) return;
   // a lookup no chunk used (a cancelled request's) may still be writing the set's buffers
   for (int i = 2 * set; i < 2 * set + 2; ++i)
@@ -511,8 +512,13 @@ static const int* pf_rsb();
 static comm::DevChannel pf_ag_ch(const comm::DevChannel& ch) {
   static const uint32_t lim = [] {
     const char* e = std::getenv("DSGB10_PF_AG_CHUNK");
-    const long v = e ? std::atol(e) : (1L << 20);
-    return v > 0 ? (uint32_t)(v & ~63L) : 0u;
+    if (e) {
+      const long v = std::atol(e);
+      return v > 0 ? (uint32_t)(v & ~63L) : 0u;
+    }
+    const char* rd = std::getenv("DSGB10_RING_DIRECT");
+    const int direct = rd ? std::atoi(rd) : 0;
+    return direct >= 3 ? (uint32_t)(1L << 20) : 0u;
   }();
   comm::DevChannel c = ch;
   if (lim >= 4096 && lim < c.cap) c.cap = lim;
@@ -1459,6 +1465,8 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
     const std::vector<std::pair<int, uint8_t*>> no_snaps;
     loop_pass = 0;
     for (int L = 20; L < loop_st.core_start; ++L) {
+      if (L > 20 && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
+        boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
       attention_p(L, s, M, snaps, s);
       ffn_p(L, M);
     }
@@ -1476,7 +1484,7 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
         boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, loop_st.core_start, 0, p.a_pre, p.a_post, p.a_comb);
       }
       for (int L = loop_st.core_start; L < loop_st.core_end; ++L) {
-        if (L > 20 && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
+        if (!(pass > 0 && L == loop_st.core_start) && L > 20 && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
           boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
         attention_p(L, s, M, pass == 0 ? snaps : no_snaps, s);
         ffn_p(L, M);
@@ -1488,7 +1496,7 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
       boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, loop_st.core_end, 0, p.a_pre, p.a_post, p.a_comb);
     }
     for (int L = loop_st.core_end; L < kLayers; ++L) {
-      if (L > 20 && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
+      if (!(loop_st.cd_omega != 0.f && L == loop_st.core_end) && L > 20 && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
         boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
       if (spec) spec_prefill_hidden(L, s, M, {});
       attention_p(L, s, M, snaps, s);
@@ -1532,7 +1540,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   // this chunk's Engram lookups, unless prefill_lookup() started them
   int set = -1;
   for (int k = 0; k < 2; ++k)
-    if (p.e_pos0[k] == a && p.e_n[k] == M) set = k;
+    if (p.e_pos0[k] == a && p.e_n[k] == M && p.e_unit[k] == cur_unit && p.e_gen[k] == hist_gen) set = k;
   if (set < 0) {  // after the drain either set is free on the device
     set = 1 - p.e_last;
     prefill_engram(a, M, set);
@@ -1591,6 +1599,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
         boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, loop_st.core_start, 0, p.a_pre, p.a_post, p.a_comb);
       }
       for (int L = loop_st.core_start; L < loop_st.core_end; ++L) {
+        if (!(pass > 0 && L == loop_st.core_start) && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
+          boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
         attention_p(L, a, M, pass == 0 ? snaps : no_snaps);
         ffn_p(L, M);
       }
@@ -1601,6 +1611,8 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, loop_st.core_end, 0, p.a_pre, p.a_post, p.a_comb);
     }
     for (int L = loop_st.core_end; L < kLayers; ++L) {
+      if (!(loop_st.cd_omega != 0.f && L == loop_st.core_end) && p.glp_on && gs.has_layer(L - 1) && p.n > 0)
+        boundary_p(p.n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
       if (spec) spec_prefill_hidden(L, a, M, snap_pos);
       attention_p(L, a, M, snaps);
       ffn_p(L, M);
@@ -1706,7 +1718,8 @@ __global__ void k_pick_owner_rows(const __nv_bfloat16* gath, const int* owner, i
 void Model::Impl::prefill_engram_batch(int N, const int* slots, const int* off, const int* lens, const int32_t* tokens,
                                        int M, int set, const int* pos0) {
   Prefill& p = *pf;
-  p.e_pos0[set] = -1, p.e_n[set] = 0;
+  p.e_pos0[0] = p.e_pos0[1] = -1;
+  p.e_n[set] = 0;
   if (!store) return;
   for (int i = 2 * set; i < 2 * set + 2; ++i)
     while (__atomic_load_n(&p.e_done[i], __ATOMIC_ACQUIRE) < p.e_wait[i]) {
@@ -1755,6 +1768,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
                                     const int* pos0, bool any_warm, const int* win_lo_d) {
   NVTX_RANGE("attn_pb L%02d", L);
   Prefill& p = *pf;
+  GlpState& gs = glp_of(this);
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
@@ -1878,6 +1892,8 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
       }
       const bool fp4_ffn = p.moe_fp4 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M) && L < 20;
       p.ag_slices = 1;
+      if (p.glp_on && gs.has_layer(L))
+        glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb, fp4_ffn);
     } else {
       p.ag_slices = 1;
@@ -1957,7 +1973,11 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
     dsk::gemm_woa_fp8_p(o8q, o8s, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, p.oq, p.os, st, true);
     dsk::gemm_mxf4_k64_p(p.oq, p.os, M, w.wob_4, w.sob_4, kDim, kOPart, p.part, st);
     comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, pf_rsb()[2]);
-    if (n > 0) boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    if (n > 0) {
+      if (p.glp_on && gs.has_layer(L))
+        glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
   } else {
     dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
     cs_after(p, st, 0);
@@ -1975,6 +1995,8 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
       for (int k = 0; k < kRanks; ++k)
         if (k != rank) wob(k, p.oqa + (size_t)k * Q * kOPart, p.osa + (size_t)k * Q * (kOPart / 32));
       dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
+      if (p.glp_on && gs.has_layer(L))
+        glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
     }
   }
@@ -1987,6 +2009,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
   dsk::l2pf_tune_poll();
   prefill_alloc();
   Prefill& p = *pf;
+  GlpState& gs = glp_of(this);
   if (N < 1 || N > ops::kMaxSess) die("model: prefill_batch N=%d", N);
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill_batch runs the whole model");
   std::vector<int> off(N + 1, 0), lin_off(N + 1, 0), pre(N, 0);
@@ -2005,8 +2028,8 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
   const int M = off[N];
   const int M_rep = ced ? N * kReplay : M;
   const int lin_cap = p.cap + ops::kMaxSess * (attn::kWindow - 1);
-  if (M < 4 || M > p.cap || M_rep > p.cap || lin_off[N] > lin_cap)
-    die("model: prefill_batch M=%d M_rep=%d lin=%d (cap %d/%d)", M, M_rep, lin_off[N], p.cap, lin_cap);
+  if (M < 4 || M > p.cap || M_rep > p.cap || N > q_rows(p.cap) || lin_off[N] > lin_cap)
+    die("model: prefill_batch M=%d M_rep=%d N=%d lin=%d (cap %d/%d)", M, M_rep, N, lin_off[N], p.cap, lin_cap);
   drain();
   dsk::prefill_tune_poll();
   const int set = 1 - p.e_last;
@@ -2115,7 +2138,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
   if (n > 0) ops::embed(embed, p.tok + r0, n, p.x, p.pm, st);
   const int enc_end = ced ? 20 : kLayers;
   for (int L = 0; L < enc_end; ++L) {
-    bool fresh = L == 0;
+    bool fresh = (L == 0) || (p.glp_on && gs.has_layer(L - 1));
     if (engram_layer(L) && store) {
       engram_apply_p(L, M, set);
       fresh = true;
@@ -2137,6 +2160,8 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     // Packed CED: layer 20 compressor over all M rows, repack last kReplay=128 rows/session, replay L=20..39.
     constexpr int L20 = 20;
     const LayerW& w20 = lw[L20];
+    if (p.glp_on && gs.has_layer(19) && n > 0)
+      boundary_p(n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, 20, 0, p.a_pre, p.a_post, p.a_comb);
     if (n > 0) {
       dsk::gemm_bf16_p(p.y, n, p.pl[L20].ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
       ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);
@@ -2201,6 +2226,8 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     CUDA_CHECK(cudaMemcpyAsync(p.slot_d, rep_slot_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(p.pb_win_lo_d, rep_wlo_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
     for (int L = 20; L < kLayers; ++L) {
+      if (L > 20 && p.glp_on && gs.has_layer(L - 1) && n_rep > 0)
+        boundary_p(n_rep, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
       if (do_spec && L >= kSpecLayer0 && n_rep > 0) {
         for (int i = 0; i < n_rep; i += dspark::kMaxHidden) {
           const int m = std::min(dspark::kMaxHidden, n_rep - i);
@@ -2275,6 +2302,8 @@ void Model::set_tokens(int pos0, int n, const int32_t* tokens) {
   if (pos0 < 0 || n < 0) die("model: set_tokens(%d, %d)", pos0, n);
   h.resize(pos0 + n);
   std::copy(tokens, tokens + n, h.begin() + pos0);
+  ++d_->hist_gen;
+  if (d_->pf) d_->pf->e_pos0[0] = d_->pf->e_pos0[1] = -1;
 }
 
 size_t Model::prefill_init(comm::Ring& ring) {

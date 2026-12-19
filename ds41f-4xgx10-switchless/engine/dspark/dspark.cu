@@ -5,6 +5,7 @@
 
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "attn/attn_common.cuh"
 #include "attn/launch.h"
@@ -1432,6 +1433,29 @@ struct Draft::Buf {
   unsigned* bcounter;
   CfStat* bcf_cta;
   float *bcf_rec, *bcf_grec;
+  // Owned FP4 weight allocations (mk4), freed by ~Draft.
+  std::vector<void*> fp4_allocs;
+  // Host-side shadows of the device block-row globals g_nd1/g_ndb (-1: unknown/invalidated after capture).
+  int cur_nd1 = -1, cur_ndb = -1;
+  bool in_capture(cudaStream_t s) const {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaError_t ce = cudaStreamIsCapturing(s, &cap);
+    if (ce != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    return cap == cudaStreamCaptureStatusActive;
+  }
+  void set_nd1(int nd, cudaStream_t s) {
+    const bool cap = in_capture(s);
+    if (cap || nd != cur_nd1) nd_set1_kernel<<<1, 1, 0, s>>>(nd);
+    cur_nd1 = cap ? -1 : nd;
+  }
+  void set_ndb(int ndb, cudaStream_t s) {
+    const bool cap = in_capture(s);
+    if (cap || ndb != cur_ndb) nd_setb_kernel<<<1, 1, 0, s>>>(ndb);
+    cur_ndb = cap ? -1 : ndb;
+  }
 };
 
 Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int slots)
@@ -1482,6 +1506,8 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
       uint8_t *w4 = nullptr, *s4 = nullptr;
       CUDA_CHECK(cudaMalloc(&w4, (size_t)N * K / 2));
       CUDA_CHECK(cudaMalloc(&s4, (size_t)N * K / 32));
+      b.fp4_allocs.push_back(w4);
+      b.fp4_allocs.push_back(s4);
       dsk::quant_fp8_to_mxf4_l3(W8, S8, w4, s4, N, K, nullptr);
       W4 = w4;
       S4 = s4;
@@ -1515,6 +1541,8 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
       std::fprintf(stderr, "dspark: block rows %d (one session, DSGB10_DRAFT_MAX), %d (batch passes, DSGB10_DRAFT_MAXB; %d entries a narrow pass)\n",
                    got[0], got[1], batch_ents());
   }
+  b.cur_nd1 = draft_rows();
+  b.cur_ndb = draft_rows_batch();
   if (const char* v = getenv("DSPARK_VROWS")) {  // EXPERIMENT, bench only
     vrows_ = atoi(v);
     if (vrows_ < 64 || vrows_ > kVocabRank || vrows_ % 64) die("DSPARK_VROWS=%s", v);
@@ -1522,6 +1550,7 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
 }
 
 Draft::~Draft() {
+  for (void* p : b_->fp4_allocs) cudaFree(p);
   cudaFree(b_->arena);
   cudaFree(b_->probe_arena);
   cudaFree(b_->batch_arena);
@@ -1666,7 +1695,7 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   if (rows && (rows < kDraftModel || rows > draft_rows())) die("dspark::Draft: draft() of %d rows", rows);
   const int nd = rows ? rows : draft_rows();
   nd_cur_ = nd;
-  if (rows) nd_set1_kernel<<<1, 1, 0, s>>>(nd);  // this body's rows, before its kernels read them
+  b.set_nd1(nd, s);  // this body's rows, before its kernels read them
   const size_t stream_bytes = (size_t)nd * kHc * kDim * 2;
   // wq_b and wo_b with two MMA tiles per warp: half the CTAs, each row's sums as with one (~10 us less per block)
   dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
@@ -1711,7 +1740,7 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
       dsk::gemv_fp8(b.qq, b.qs, nd, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.qb), cqb, s);
     tap(taps.q_pre[i], b.qb, (size_t)nd * 8192 * 2, s);
     const bool fuse_o8 = use4 && w.wo_a_4 && !taps.attn_o[i];
-    uint8_t* o8q = reinterpret_cast<uint8_t*>(b.o);
+    uint8_t* o8q = reinterpret_cast<uint8_t*>(fuse_o8 ? b.o : b.qb);
     uint8_t* o8s = o8q + (size_t)nd * 8192;
     attn::sparse_attn(b.qb, b.pos, {b.lo, b.hi}, nd, table_, win(i, slot), attn::Compressed{}, nullptr, 0, w.sink,
                       fuse_o8 ? nullptr : b.o, kSplits, {b.so, b.sml, kSplits}, s, true,
@@ -1937,7 +1966,7 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     die("dspark::Draft: draft_batch of %d entries (1..%d, with tokens and a slot table)", p.n, kWideEnts);
   if (p.n > batch_ents()) return draft_batch_wide(p, s);
   const int ndb = (p.nd > 0 && p.nd <= draft_rows_batch()) ? p.nd : draft_rows_batch();
-  if (p.nd > 0) nd_setb_kernel<<<1, 1, 0, s>>>(ndb);
+  b.set_ndb(ndb, s);
   const int R = ndb * p.n;
   // draft()'s configs: the same k order, split-K slices and folds per output
   dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8};
@@ -2080,7 +2109,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   Buf& b = *b_;
   const int ndb = (p.nd > 0 && p.nd <= draft_rows_batch()) ? p.nd : draft_rows_batch();
   const int brows = batch_rows();
-  if (p.nd > 0) nd_setb_kernel<<<1, 1, 0, s>>>(ndb);
+  b.set_ndb(ndb, s);
   const int R = ndb * p.n;
   dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
@@ -2096,9 +2125,8 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
          (const int*)b.bstart, w_.embed, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
   for (int i = 0; i < kBlocks; ++i) {
     const BlockW& w = w_.b[i];
-    const bool rg = rg_on && !w.wq_b_4 && !w.wo_a_4 && !w.wo_b_4;
     bmix(b.bxa, R, w.attn_fn, w.attn_fn_all, w.attn_scale, w.attn_base, w.attn_norm, s);
-    if (rg) {
+    if (rg_on) {
       const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r), 320}, {w.wkv, w.wkv_s, bf(b.bkvp_r), 128}};
       dsk::gemv_fp8_rows(b.bxq, b.bxs, R, seg, 2, kDim, c8k, s);
     } else if (gemm) {
@@ -2132,7 +2160,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
         a.kv_pre = b.bkvp + (size_t)r0 * 512, a.kv_norm = w.kv_norm, a.win = win(i, p.slot + r0);
         attn::decode_prep(a, m, true, s);
       }
-      if (rg) {
+      if (rg_on) {
         const dsk::Fp8Seg qb{w.wq_b, w.wq_b_s, bf(b.bqb), 8192};
         dsk::gemv_fp8_rows(b.bqq, b.bqs, R, &qb, 1, kQLora, cqb, s);
       } else if (gemm) {
@@ -2147,7 +2175,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     const int dsp_sp = R >= 48 ? 1 : std::max(1, std::min(kSplits, (96 + R - 1) / R));
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
                       b.bo, dsp_sp, {b.bso, b.bsml, kSplits}, s, true);
-    if (rg) {
+    if (rg_on && !(w.wo_a_4 && w.wo_b_4)) {
       dsk::gemv_woa_rows(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, s, b.boq, b.bos);
       const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
       dsk::gemv_fp8_rows(b.boq, b.bos, R, &ob, 1, 2048, cob, s);
@@ -2176,7 +2204,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
     if (!w.gate_all) die("dspark::Draft: the wide pass needs the whole router (gate_all)");
-    if (rg) {
+    if (rg_on) {
       dsk::gemv_bf16_rows(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, cg, s);
     } else if (gemm) {
       dsk::gemm_bf16_p(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, s);

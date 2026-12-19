@@ -182,6 +182,7 @@ struct Model::Impl {
   uint32_t* samp_ctr;        // device: the sampler's completion count
   int32_t* dsml_state = nullptr;  // device [4 * kMaxUnits]: per-slot DSML [0..2U) & <think> [2U..4U) (pos, tok) for exact tool/reasoning calls
   uint64_t n_steps = 0;      // launched
+  uint64_t batch_first_step_ = ~0ull, solo_first_step_ = ~0ull;  // first step of the current batch / solo spec lookahead run
   int pos_stride = 1;        // Model::set_pos_stride (bench)
   int pos_group = 1;         // its runs of consecutive rows
   int route_shift = 0;       // Model::set_route_shift (bench)
@@ -217,6 +218,7 @@ struct Model::Impl {
   engram::Store* store = nullptr;
   std::vector<int32_t> hist;  // token ids of the sequence so far (hashing reads 3 back): the current slot's
   std::vector<int32_t> hists[kMaxUnits];  // the other slots' by unit (use_slot swaps them in and out)
+  uint64_t hist_gen = 1;     // bumped on every token-history/state mutation; invalidates pending prefill lookups
   std::vector<int32_t>& hist_of(int u) { return u == cur_unit ? hist : hists[u]; }
   std::vector<uint32_t> ids;  // [R][2][24]
   // vision (docs/vision.md, set_images): the spans of the prefill in progress and their rows (pinned,
@@ -271,7 +273,7 @@ struct Model::Impl {
   // cross-rank threshold per step row, and the exact head kernel on the CTAs that the bound cannot exclude. The
   // sampler then finds the token the full head gives (cert_head, model.cu).
   struct Cert {
-    bool on = false, sampled = false, check = false, relax_ok = false, wide = false;
+    bool on = false, sampled = false, check = false, relax_solo = false, relax_batch = false, wide = false;
     int force = 0;        // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
     float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
     const uint8_t *h8 = nullptr, *h8s = nullptr;  // the FP8 copy and its scales (dspark's)

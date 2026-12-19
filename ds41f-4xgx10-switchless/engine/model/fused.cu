@@ -548,6 +548,7 @@ void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, b
     int b = getenv("DSGB10_WIDE_AR_BLOCKS") ? atoi(getenv("DSGB10_WIDE_AR_BLOCKS")) : 32;
     return b < 1 ? 1 : b > 48 ? 48 : b;
   }();
+  if (R < 1 || R > kMaxRows) die("allreduce_bulk_hc: %d rows", R);
   const bool wire_bf16 = !f32 || bf16_wire;
   const size_t nbytes = (size_t)R * kDim * (wire_bf16 ? 2 : 4);
   const uint32_t chunk = wire_bf16 ? (ch.cap & ~63u) : (ch.cap & ~127u);
@@ -672,7 +673,8 @@ __global__ void __launch_bounds__(1024)
 void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, int col0,
                              int cols, int part_stride, const bf16* res, const float* post, const float* comb,
                              const float* pre, bf16* stream, bf16* yraw, bf16* sub, int blocks, cudaStream_t s) {
-  if (col0 < 0 || cols < 128 || (cols & 127) || col0 + cols > kDim)
+  if (R < 1 || R > kMaxRows) die("allreduce_bulk_hc_strip: %d rows", R);
+  if (col0 < 0 || (col0 & 7) || cols < 128 || (cols & 127) || col0 + cols > kDim)
     die("allreduce_bulk_hc_strip: bad strip col0=%d cols=%d", col0, cols);
   const int b = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   const bool wire_bf16 = !f32 || bf16_wire;
@@ -714,8 +716,11 @@ void allreduce_hc_mix(const comm::DevChannel& ch, const void* part, bool f32, in
 
 void allgather_attn(const comm::DevChannel& ch, const uint8_t* pack, int R, int ncomp, bf16* qa, bf16* kv, float* ckv,
                     float* csc, cudaStream_t s) {
+  const size_t bytes = attn_pack_bytes(R, ncomp);
+  if (R < 1 || R > kMaxRows || ncomp < 0 || ncomp > 2 || bytes > ch.cap)
+    die("allgather_attn: %d rows, ncomp %d, %zu bytes (cap %u)", R, ncomp, bytes, ch.cap);
   attn::launch(k_allgather_attn, dim3(kRanks), dim3(256), 0, s, true, ch, pack, R, ncomp,
-               (uint32_t)attn_pack_bytes(R, ncomp), qa, kv, ckv, csc, nullptr, 0, nullptr);
+               (uint32_t)bytes, qa, kv, ckv, csc, nullptr, 0, nullptr);
 }
 
 void allgather_attn_mix(const comm::DevChannel& ch, const uint8_t* pack, int R, int ncomp, const float* chunks,

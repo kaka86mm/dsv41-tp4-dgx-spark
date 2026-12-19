@@ -149,7 +149,8 @@ int wide_exact(int R = 0) {
   // dense GEMV families for R <= 32 / 33..64 (bit 32 skips wq_b where prefill TC GEMM wins). Unset/0: stock pico.
   static const int wd_lo = getenv("DSGB10_WIDE_DENSE_RG") ? atoi(getenv("DSGB10_WIDE_DENSE_RG")) : 0;
   static const int wd_hi = getenv("DSGB10_WIDE_DENSE_RG_HI") ? atoi(getenv("DSGB10_WIDE_DENSE_RG_HI")) : 0;
-  if (!g_xbody && R > kDecodeRows && R <= 64) {
+  static const int wf4 = getenv("DSGB10_WIDE_FP4") ? atoi(getenv("DSGB10_WIDE_FP4")) : 0;
+  if (!g_xbody && wf4 == 0 && (exact_solo() || v == 0) && R > kDecodeRows && R <= 64) {
     if (R <= 32 && wd_lo > 0) return wd_lo;
     if (R > 32 && wd_hi > 0) return wd_hi;
   }
@@ -173,8 +174,9 @@ int wide_mt() {
 // its norm, and the fused order costs it about 2 % (64 CTAs of 256 threads instead of 640).
 int norm_nt(const dsk::GemvCfg& c, int R) {
   static const bool on = getenv("DSGB10_NORM_EXACT") && atoi(getenv("DSGB10_NORM_EXACT"));
+  static const int wex = getenv("DSGB10_WIDE_EXACT") ? atoi(getenv("DSGB10_WIDE_EXACT")) : 0;
   if (exact_solo() && !g_xbody) return 0;  // copy drafts: the solo bodies only
-  return on && (R <= kDecodeRows || wide_exact(R)) ? 32 * c.wn * c.wk : 0;
+  return on && (R <= kDecodeRows || wex != 0) ? 32 * c.wn * c.wk : 0;
 }
 // exact: DSGB10_R16_EXACT=bits runs parts of a 9..16-row step through the kernels of a step of at most 8 rows, in two
 // groups (the weights are read once per group): 1 wq_a + wkv and wq_b, 2 wo_a + wo_b, 4 the router gate, 8 the MoE,
@@ -682,6 +684,8 @@ void Model::Impl::use_slot(int s) {
   const int u = unit_of[s];
   if (u != cur_unit) hist.swap(hists[cur_unit]), hist.swap(hists[u]);  // Engram's history: slot s's
   cur_slot = s, cur_unit = u;
+  ++hist_gen;
+  if (pf) pf->e_pos0[0] = pf->e_pos0[1] = -1;
   for (int L = 0; L < kLayers; ++L) ring_kv[L] = ring_kv0[L] + u * kRingKvBytes, ring_sc[L] = ring_sc0[L] + u * kRingScBytes;
   if (loop_st.loaded)
     for (int i = 0; i < loop::kCoreLayers; ++i)
@@ -734,6 +738,7 @@ void Model::Impl::engram_rows(int R, const int32_t* tok, const int32_t* pos, con
     h.resize(pos[r]);
     h.push_back(tok[r]);
   }
+  ++hist_gen;
   for (int r0 = 0, r1; r0 < R; r0 = r1) {  // a session's rows: consecutive positions of one slot
     for (r1 = r0 + 1; r1 < R && slot[r1] == slot[r0] && pos[r1] == pos[r1 - 1] + 1;) ++r1;
     engram::hash_positions(*emap, hist_of(slot[r0]).data(), nullptr, pos[r0], r1 - r0,
@@ -871,7 +876,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   if (dumps) dump(sink, L, "attn_in", pos0, R, y, kDim * 2);
   if (ncomp) {  // this rank's 128 rows of the compressor's wkv (and wgate)
-    if (wide && !(wx & 16)) {
+    if (wide && (!g_xbody || !(wx & 16))) {
       // Wave 10B: single-read BF16 GEMM over all R rows instead of 24x 16-row GEMV re-reads (100% lossless)
       dsk::gemm_bf16_rows_p(y, R, kDim, U(w.c_wkv), ncomp == 2 ? U(w.c_wgate) : nullptr, kCompPart,
                             ncomp * kCompPart, pck, ncomp == 2 ? pcs : nullptr, ratio_of(L) == 1, st);
@@ -938,10 +943,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
                          kQLora, c8k, st);
     }
   } else if ((wx & 97) == 65) {  // exact wide (bit 32 = skip wq_b on R > 32 where prefill TC GEMM wins)
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, norm_nt(c8k, R));
     dsk::gemv_fp8_rows(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
   } else if ((wx & 33) == 1) {
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, norm_nt(c8k, R));
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const dsk::Fp8Seg g[2] = {{w.wqb, w.sqb, q + (size_t)r0 * kQ, kQ}, {w.ix_wqb, w.ix_sqb, iqpre + (size_t)r0 * kIdxQ, kIdxQ}};
       dsk::gemv_fp8_multi(oq + (size_t)r0 * kQLora, os + (size_t)r0 * (kQLora / 32), std::min(kDecodeRows, R - r0), g,
@@ -1261,6 +1266,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide
   // MoE (moe_prefill) runs; not with DSGB10_WIDE_EXACT's decode MoE (bit 8), which computes the shared expert itself
   const bool wsh = wide && !(wx & 8) && wide_sh();
+  const bool ffn_bulk = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
   auto shared_side = [&] {
     fork(sb);
     dsk::MoePCfg sh;
@@ -1379,8 +1385,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       return (v == 16 || v == 32 || v == -1) ? v : 64;
     }();
     const int wide_moe_bm = wide_moe_bm_cfg < 0 ? (R <= 96 ? 16 : R <= 160 ? 32 : 64) : wide_moe_bm_cfg;
-    const bool ffn_bulk_p = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
-    const bool do_pipe = wide_sh() && wide_pipe >= 2 && R >= wide_pipe_min && ffn_bulk_p && wide_ar2() && dsk::moe_prefill_fuses(R) && !gs.has_layer(L);
+    const bool do_pipe = wide_sh() && wide_pipe >= 2 && R >= wide_pipe_min && ffn_bulk && wide_ar2() && dsk::moe_prefill_fuses(R);
     if (do_pipe) {
       dsk::MoePCfg mc;
       mc.phases = 1 | 4;
@@ -1405,17 +1410,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
       l2pf(1, L + 1, R);
       join(sa);
-      if (dumps) {
-        dump(sink, L, "ffn_out", pos0, R, sub, kDim * 2);
-        dump(sink, L, "route_idx", pos0, R, ridx, kTopK * 4);
-        dump(sink, L, "route_w", pos0, R, rwts, kTopK * 4);
-        dump(sink, L, "hc_ffn_pre", pos0, R, next_pm, kHc * 4);
-        dump(sink, L, "hc_ffn_post", pos0, R, f_post, kHc * 4);
-        dump(sink, L, "hc_ffn_comb", pos0, R, f_comb, kHc * kHc * 4);
-        dump(sink, L, "out", pos0, R, x, kHcDim * 2);
-        dump(sink, L, "pre_mix", pos0, R, next_pm, kHc * 4);
-      }
-      return;
+      goto ffn_after_ar;
     }
     if (wide_sh()) {  // bucketing + routed up, the shared expert's join, then down (+ combine)
       dsk::MoePCfg mc;
@@ -1443,7 +1438,6 @@ ffn_after_moe:
   l2pf(1, L + 1, R);
   join(sa);  // the mixes
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
-  const bool ffn_bulk = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
   if (ffn_bulk) {  // fused bulk all-reduce + hc_post_pre (DSGB10_WIDE_BF16RS=1: bf16-wire RS like prefill)
     if (wide_ar2()) {
       static const bool bf16rs = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
@@ -1456,6 +1450,7 @@ ffn_after_moe:
   } else {
     ops::allreduce_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
   }
+ffn_after_ar:
   // GLP spec v3 Site B (post-FFN fold, pre-Engram / pre-next-layer): project the four copies of x on their
   // mean, and update yraw (the next attention's pre-norm input) for non-Engram next layers. Inactive rows
   // keep allreduce_hc's yraw and x bit for bit.
@@ -1528,6 +1523,7 @@ uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampl
       if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
       hist.resize(pos0);
       for (int r = 0; r < R; ++r) hist.push_back(tokens[r]);
+      ++hist_gen;
       engram_prepare(pos0, R, seq);
     }
   }
@@ -1628,6 +1624,7 @@ void Model::Impl::engram_late(int pos0, int R, const int32_t* tokens) {
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
   hist.resize(pos0);
   for (int r = 0; r < R; ++r) hist.push_back(tokens[r]);
+  ++hist_gen;
   engram_prepare(pos0, R, late.seq);
   late.on = false;
 }
@@ -1670,7 +1667,7 @@ void Model::Impl::engram_prefetch_tokens(int slot, int pos0, const int32_t* tok,
   }
   for (int i = 0; i < n_cap; ++i) {
     const int32_t v = tok[i];
-    if (v < 0 || v >= nt_max) return;  // Bug #15 guard: never index emap->token_map OOB from stale SampleOut
+    if (v < -1 || v >= nt_max) return;  // Bug #15 guard: never index emap->token_map OOB from stale SampleOut; -1 is vision
     tmp[ctx + i] = v;
   }
   pf_ids.resize((size_t)n_cap * 2 * kEngramCols);
@@ -2168,6 +2165,7 @@ __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict_
     bool use_gum = false;
     bool fb = forced;
     bool is_live = true;
+    bool pad = false;
     float invT = 1.f;
     uint64_t base = 0ull;
     if (in_d) {
@@ -2188,6 +2186,7 @@ __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict_
         }
       } else {
         is_live = false;
+        pad = true;
       }
     }
     const float xn_s = xn[b] * invT * 1.0005f;
@@ -2200,7 +2199,7 @@ __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict_
     rm.invT = invT;
     rm.eps = eps;
     rm.base = base;
-    rm.flags = (use_gum ? 1u : 0u) | (fb ? 2u : 0u);
+    rm.flags = (use_gum ? 1u : 0u) | (fb ? 2u : 0u) | (pad ? 4u : 0u);
     rm.pad = 0u;
     wrow[b] = rm;
     if (is_live) {
@@ -2405,6 +2404,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, 2)
       const int r = m0 + wm * WM + mi * 16 + g + 8 * h;
       if (r < M) {
         const dsk::CertWideRow rm = row_meta[r];
+        if ((rm.flags & 4u) != 0u) continue;
         const bool skip_fb = (rm.flags & 2u) != 0u;
         const bool use_gum = (rm.flags & 1u) != 0u;
         if (clog_out) {
@@ -2477,15 +2477,20 @@ __global__ void __launch_bounds__(256) k_cert_mask_wide(const float* __restrict_
   if (r0 >= R) return;
   const int nr = min(16, R - r0);
   __shared__ float s_T[16];
-  __shared__ uint32_t s_group_fb;
+  __shared__ uint32_t s_group_fb, s_pad;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  if (tid == 0) s_group_fb = 0u;
+  if (tid == 0) s_group_fb = 0u, s_pad = 0u;
   __syncthreads();
   if (tid < nr) {
-    const float Tv = gcand[r0 + tid].v;
-    s_T[tid] = Tv;
-    const bool fb = ((wrow[r0 + tid].flags & 2u) != 0u) || !(fabsf(Tv) < INFINITY);
-    if (fb) atomicOr(&s_group_fb, 1u);
+    const dsk::CertWideRow wr = wrow[r0 + tid];
+    if ((wr.flags & 4u) != 0u) {
+      atomicOr(&s_pad, 1u << tid);
+    } else {
+      const float Tv = gcand[r0 + tid].v;
+      s_T[tid] = Tv;
+      const bool fb = ((wr.flags & 2u) != 0u) || !(fabsf(Tv) < INFINITY);
+      if (fb) atomicOr(&s_group_fb, 1u);
+    }
   }
   __syncthreads();
 
@@ -2504,6 +2509,7 @@ __global__ void __launch_bounds__(256) k_cert_mask_wide(const float* __restrict_
         alive = true;
       } else {
         for (int dr = 0; dr < nr; ++dr) {
+          if (((s_pad >> dr) & 1u) != 0u) continue;
           if (!(htile[(size_t)(r0 + dr) * kCertWideTiles + ti] < s_T[dr])) {
             alive = true;
             break;
@@ -2846,6 +2852,7 @@ __global__ void __launch_bounds__(1024) k_cert_check_wide(const float* logits, c
     __syncthreads();
   }
   if (b >= R) return;
+  if (in_d && b >= in_d->rows) return;
   bool use_gum = false;
   float invT = 1.f;
   uint64_t base = 0;
@@ -2887,7 +2894,7 @@ __global__ void __launch_bounds__(1024) k_cert_check_wide(const float* logits, c
 
 void Model::Impl::cert_head(int R) {
   if (R > kCertRows) die("model: a certified body of %d rows", R);
-  dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);
+  dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
   dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
   attn::launch(k_cert_lo, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale,
@@ -2895,7 +2902,7 @@ void Model::Impl::cert_head(int R) {
   comm::argmax_rows(ch, cert.cand, cert.gcand, kCertRows, st);  // COLLECTIVE: each row's threshold over the ranks
   attn::launch(k_cert_mask, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)cert.B,
                (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, R, logits, cert.mask, cert.stats, cert.force,
-               (const ops::StepIn*)in_d, kVocabPart * rank, cert.relax_ok, cert.sampled);
+               (const ops::StepIn*)in_d, kVocabPart * rank, cert.relax_solo, cert.sampled);
   dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
   if (cert.check) {
     dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, nullptr, chead, st);
@@ -2942,7 +2949,7 @@ void Model::Impl::cert_head_wide(int R) {
     dsk::rmsnorm_5120_cert_fp8(yraw, norm_w, R, kNormEps, cert.bscale, hfin, yq, ys, cert.xn, cert.xd, st);
   }
   attn::launch(k_cert_wide_init, dim3(1), dim3(512), 0, st, false, (const float*)cert.xn, (const float*)cert.xd, R,
-               R_even, (const ops::StepIn*)in_d, cert.sampled, cert.relax_ok, cert.force, allow_skip, cert.wrow,
+               R_even, (const ops::StepIn*)in_d, cert.sampled, cert.relax_batch, cert.force, allow_skip, cert.wrow,
                cert.cand64, cert.mask2d, g64_mask, meta, cert.stats);
   float* clog_p = cert.check ? cert.clog : nullptr;
   if (use_2t) {
@@ -2995,9 +3002,13 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   const char* e = getenv("DSGB10_CERT");
   const int cm = e ? atoi(e) : 0;
   if (cm == 0) return;
-  cert.relax_ok = getenv("DSGB10_RELAX") != nullptr || getenv("DSGB10_RELAX_P") != nullptr ||
-                  (getenv("DSGB10_RELAX_BATCH") != nullptr && atoi(getenv("DSGB10_RELAX_BATCH")) > 0);
-  cert.sampled = (cm >= 2) && !cert.relax_ok;
+  const auto env_pos = [](const char* k) {
+    const char* v = getenv(k);
+    return v && atof(v) > 0.;
+  };
+  cert.relax_solo = env_pos("DSGB10_RELAX") || env_pos("DSGB10_RELAX_P");
+  cert.relax_batch = env_pos("DSGB10_RELAX_BATCH");
+  cert.sampled = (cm >= 2) && !cert.relax_batch;
   const char* we = getenv("DSGB10_WIDE_CERT");
   cert.wide = we ? (atoi(we) != 0) : (cm >= 2);
   double* acc = dalloc<double>((size_t)3 * kVocabPart);
@@ -3043,8 +3054,8 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   cert.bscale = getenv("DSGB10_CERT_BSCALE") ? (float)atof(getenv("DSGB10_CERT_BSCALE")) : 1.f;
   if (!(cert.bscale >= 1.f)) die("model: DSGB10_CERT_BSCALE below 1");
   cert.on = true;
-  std::fprintf(stderr, "cert: rank %d: certified head on (FP8 coarse read; sampled %d; wide %d; bound mean %.4f max %.4f; check %d force %d bscale %g relax_ok %d)\n",
-               rank, (int)cert.sampled, (int)cert.wide, sum / kVocabPart, mx, (int)cert.check, cert.force, cert.bscale, (int)cert.relax_ok);
+  std::fprintf(stderr, "cert: rank %d: certified head on (FP8 coarse read; sampled %d; wide %d; bound mean %.4f max %.4f; check %d force %d bscale %g relax_solo %d relax_batch %d)\n",
+               rank, (int)cert.sampled, (int)cert.wide, sum / kVocabPart, mx, (int)cert.check, cert.force, cert.bscale, (int)cert.relax_solo, (int)cert.relax_batch);
 }
 
 void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
@@ -3258,7 +3269,7 @@ void Model::step(const Ctl& c, int32_t* sampled, Sink* sink) {
   const SampleOut& o = d_->wait(d_->launch(c.rows, c.pos0, c.tokens, sp, c.flags, sink));
   for (int r = 0; r < c.rows; ++r) sampled[r] = o.row[r].token;
 }
-void Model::reset() { d_->hist.clear(); }
+void Model::reset() { d_->hist.clear(); ++d_->hist_gen; }
 void Model::set_images(int n, const int32_t* lo, const int32_t* hi, const uint16_t* rows) {
   Impl& I = *d_;
   I.img_span.clear(), I.img_row0.clear();

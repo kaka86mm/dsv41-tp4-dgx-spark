@@ -181,20 +181,29 @@ int tcp_connect(const char* ip, int port, int timeout_s) {
 
 int tcp_accept(int ls, int timeout_s) {
   pollfd pf{ls, POLLIN, 0};
-  int r = poll(&pf, 1, timeout_s * 1000);
-  if (r == 0) die("comm: the previous rank did not connect within %d s", timeout_s);
-  if (r < 0) die("poll: %s", strerror(errno));
-  int c = accept(ls, nullptr, nullptr);
-  if (c < 0) die("accept: %s", strerror(errno));
-  int one = 1;
-  setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-  return c;
+  for (;;) {
+    int r = poll(&pf, 1, timeout_s * 1000);
+    if (r == 0) die("comm: the previous rank did not connect within %d s", timeout_s);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      die("poll: %s", strerror(errno));
+    }
+    int c = accept(ls, nullptr, nullptr);
+    if (c < 0) {
+      if (errno == EINTR) continue;
+      die("accept: %s", strerror(errno));
+    }
+    int one = 1;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    return c;
+  }
 }
 
 void send_all(int fd, const void* p, size_t n) {
   const char* c = (const char*)p;
   while (n) {
     ssize_t w = write(fd, c, n);
+    if (w < 0 && errno == EINTR) continue;
     if (w <= 0) die("socket write: %s", strerror(errno));
     c += w;
     n -= w;
@@ -205,6 +214,7 @@ void recv_all(int fd, void* p, size_t n) {
   char* c = (char*)p;
   while (n) {
     ssize_t r = read(fd, c, n);
+    if (r < 0 && errno == EINTR) continue;
     if (r <= 0) die("socket read: %s", r ? strerror(errno) : "peer closed");
     c += r;
     n -= r;
@@ -276,6 +286,8 @@ void open_link(Link& L, const char* devname, int gid_index, const std::string& i
       qia.cap.max_inline_data = want_inl;
       L.qp = ibv_create_qp_ex(L.ctx, &qia);
       if (L.qp) {
+        if (qia.cap.max_send_wr < 512)
+          die("%s: send queue too small (%u WRs, need at least 512)", devname, qia.cap.max_send_wr);
         L.qpx = ibv_qp_to_qp_ex(L.qp);
         L.max_inline = qia.cap.max_inline_data;
         break;
@@ -448,6 +460,7 @@ struct Ring::Impl {
   Link to_next[kDomains], to_prev[kDomains];
   Link to_opp[kDomains];  // direct mode only: straight to the opposite rank
   bool direct = false;
+  int direct_mode = 0;
   bool merge = false;
   bool ring_opp = false;  // DSGB10_RING_DIRECT=3: opposite rank via per-domain hairpinned ring transit
   int rs_bal = 0;      // direct mode: how a reduce-scatter's neighbour quarters use the two domains (Options::rs_bal)
@@ -480,6 +493,7 @@ struct Ring::Impl {
   // proxy state (proxy thread only, read racily by describe())
   uint64_t next_post = 1, next_relay_prev = 1, next_relay_next = 1;
   uint64_t done_relay_prev = 0, done_relay_next = 0;
+  uint64_t done_mask_prev = 0, done_mask_next = 0;
   uint64_t held_prev = 0, held_next = 0;  // last relay counted as held back
   ProxyStats st{};
   std::vector<TraceRec> tr;
@@ -513,6 +527,7 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
   if (net) {
     const char* e = std::getenv("DSGB10_RING_DIRECT");
     const int v = o.direct >= 0 ? o.direct : (e ? atoi(e) : 0);
+    I.direct_mode = v;
     I.direct = v != 0;
     I.merge = v >= 2;
     I.ring_opp = v >= 3;
@@ -650,7 +665,7 @@ void Ring::Impl::bootstrap() {
     mine_next[d] = to_next[d].me;
     mine_prev[d] = to_prev[d].me;
   }
-  int32_t hello[3] = {rank, (int32_t)L.cap, direct ? 1 : 0}, got_n[3], got_p[3];
+  int32_t hello[3] = {rank, (int32_t)L.cap, direct_mode}, got_n[3], got_p[3];
   send_all(sock_next, hello, sizeof hello);
   send_all(sock_prev, hello, sizeof hello);
   recv_all(sock_next, got_n, sizeof got_n);
@@ -757,11 +772,17 @@ std::string Ring::describe() const {
                    I.done_relay_next, I.st.posted, I.st.relayed[0], I.st.relayed[1], I.st.relay_waits,
                    I.st.post_retries);
   static const char* names[] = {"fromPrevA", "fromPrevB", "fromNextA", "fromNextB", "opp0", "opp1", "post"};
+  if (o >= (int)sizeof b) o = (int)sizeof b - 1;
   for (int p = 0; p < kSlots && o < (int)sizeof b; p++) {
     o += snprintf(b + o, sizeof b - o, "  slot %d:", p);
-    for (int k = 0; k <= kPost && o < (int)sizeof b; k++)
+    if (o >= (int)sizeof b) { o = (int)sizeof b - 1; break; }
+    for (int k = 0; k <= kPost && o < (int)sizeof b; k++) {
       o += snprintf(b + o, sizeof b - o, " %s=%lu", names[k], (unsigned long)I.flag(p, k)->seq);
+      if (o >= (int)sizeof b) { o = (int)sizeof b - 1; break; }
+    }
+    if (o >= (int)sizeof b) break;
     o += snprintf(b + o, sizeof b - o, "\n");
+    if (o >= (int)sizeof b) o = (int)sizeof b - 1;
   }
   return b;
 }
@@ -778,8 +799,16 @@ int Ring::Impl::poll(Link& l) {
       die("comm: rank %d work completion error %s (wr_id %lx)", rank, ibv_wc_status_str(wc[i].status),
           (unsigned long)wc[i].wr_id);
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
-    if (kind == kWrRelayToPrev) done_relay_prev = seq;
-    if (kind == kWrRelayToNext) done_relay_next = seq;
+    auto mark_done = [](uint64_t s, uint64_t& wm, uint64_t& mask) {
+      if (s <= wm) return;
+      const uint64_t diff = s - wm - 1;
+      if (diff < 64) {
+        mask |= (1ull << diff);
+        while (mask & 1ull) { ++wm; mask >>= 1; }
+      }
+    };
+    if (kind == kWrRelayToPrev) mark_done(seq, done_relay_prev, done_mask_prev);
+    if (kind == kWrRelayToNext) mark_done(seq, done_relay_next, done_mask_next);
     if (kind == kWrStat) {
       StatPend& P = sp[seq % 16];
       if (++P.cqes == P.chains) P.sent_ns = now_ns();
@@ -1017,12 +1046,13 @@ void Ring::Impl::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
 
 // Forward a neighbour's part A to the other neighbour, for whom it comes from the opposite rank:
 // what next sent goes to prev as its opp flag 0, what prev sent goes to next as its opp flag 1.
-// All-exchange relays travel on opt.relay_domain; reduce-scatter relays on the other domain, which
-// then carries part A plus the relay while B has the first one to itself.
+// All-exchange relays alternate domains by sequence parity so multi-chunk pipelined allgathers
+// balance 1:1 across the two adjacent links; reduce-scatter relays stay on the other domain,
+// which then carries part A plus the relay while B has the first one to itself.
 void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_t op) {
   const int p = seq % kSlots;
   const Seg r = relay_seg(op, rank, to_prev_side, n, opt.rs_slow_pct);
-  const int d = op == kOpReduceScatter ? 1 - opt.relay_domain : opt.relay_domain;
+  const int d = op == kOpReduceScatter ? 1 - opt.relay_domain : int(seq & 1);
   Chain c;
   if (to_prev_side) {
     Link& l = to_prev[d];

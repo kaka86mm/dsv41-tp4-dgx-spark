@@ -863,8 +863,9 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
     const size_t cache = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
+    const size_t d_avail = dfree > margin + cache ? dfree - margin - cache : 0;
     const uint64_t mine[3] = {dfree, avail,
-                              std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0)};
+                              std::min(d_avail, avail > margin + cache ? avail - margin - cache : 0)};
     uint64_t all[4][3];
     ring.allgather_host(mine, all, sizeof mine);
     uint64_t pool = (uint64_t)(ram_cap_gib * gib);

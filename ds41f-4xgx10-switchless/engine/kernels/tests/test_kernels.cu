@@ -272,7 +272,7 @@ static void test_moe() {
 
   // moe_up's task queue (dyn) against the static schedule, bit for bit: y and the intermediate
   {
-    const size_t wsb = dsk::moe_workspace_bytes(), hqb = wsb - 2 * sizeof(int);  // hq, hs; then the counters
+    const size_t wsb = dsk::moe_workspace_bytes(), hqb = wsb - 104 * sizeof(int);  // hq, hs; then the counters
     int* didx2 = dev_alloc<int>(48);
     float* dwts2 = dev_alloc<float>(48);
     float* dy2 = dev_alloc<float>((size_t)M8 * D);

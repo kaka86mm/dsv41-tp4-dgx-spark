@@ -303,15 +303,19 @@ struct Store::Impl {
   }
 
   // Resolves the cells of requests in order until resources run out. Returns true on progress.
+  // Yields after a batch of qd new misses (and at request boundaries) so issue()/submit() start
+  // NVMe reads immediately instead of waiting for every layer's request to be scanned.
   bool scan() {
     bool did = false;
     const uint32_t tail = q_tail.load(std::memory_order_acquire);
+    const uint32_t batch = uint32_t(qd);
+    uint32_t queued = 0;
     uint64_t lookups = 0, hits = 0, joined = 0;
     while (q_scan != tail) {
       Active& a = q[q_scan % kQ];
       const Request& r = a.r;
-      bool blocked = false;
-      for (; a.p < r.n_pos && !blocked; a.p++, a.c = 0) {
+      bool blocked = false, yield = false;
+      for (; a.p < r.n_pos && !blocked && !yield; a.p++, a.c = 0) {
         const uint32_t* ids = r.ids + (size_t(a.p) * kLayers + r.layer) * kCols;
         for (; a.c < kCols; a.c++) {
           const uint32_t row = ids[a.c];
@@ -348,6 +352,7 @@ struct Store::Impl {
               m.is_demand = 1;
               inflight.insert(key, mi);
               push_pend(mi);
+              ++queued;
             } else {
               if (misses[mi].in_pf_pend) {
                 // O(1) demand promotion: unlink from pf_pend immediately so earlier prefetches cannot head-of-line block
@@ -370,14 +375,20 @@ struct Store::Impl {
           lookups++;
           a.k++;
           did = true;
+          if (queued >= batch) {
+            ++a.c;
+            yield = true;
+            break;
+          }
         }
-        if (blocked) break;
+        if (blocked || yield) break;
       }
-      if (blocked) break;
+      if (blocked || yield) break;
       a.scanned = true;
       did = true;
       if (a.pending == 0) complete(a);
       q_scan++;
+      if (q_scan != tail) break;  // finish this request, then let issue()/submit() run
     }
     st_lookups.fetch_add(lookups, std::memory_order_relaxed);
     st_hits.fetch_add(hits, std::memory_order_relaxed);
@@ -432,7 +443,7 @@ struct Store::Impl {
   // Starts reads for pending misses while slots are free (strict demand priority over prefetch).
   bool issue() {
     bool did = false;
-    const size_t reserve = std::min<size_t>(16, std::max<size_t>(1, size_t(qd) / 4));
+    const size_t reserve = qd <= 1 ? 0 : std::min<size_t>(16, std::max<size_t>(1, size_t(qd) / 4));
     while (!free_slots.empty()) {
       uint32_t mi = kNone;
       if (pend_head != kNone) {
@@ -580,7 +591,8 @@ struct Store::Impl {
       bool did = reap();
       did |= scan();
       if (!did) did = scan_prefetch();
-      if (issue()) {
+      const bool issued = issue();
+      if (issued || ring->sq_pending()) {
         ring->submit();
         did = true;
       }

@@ -120,71 +120,130 @@ bool GlpState::load(const std::string& path, int hidden_dim, int n_layers, float
 // One copy (the paired attention writer or the tile wrapper): sub [R][5120], dir [5120].
 // Row r is inactive (returns before any load/store -> 0-ULP bit-exact) unless in_d is null or its
 // session's StepSamp::top_k carries ops::kSampGlp.
-__global__ void __launch_bounds__(256) k_glp_project_1copy(ops::bf16* __restrict__ sub, int R,
-                                                            const float* __restrict__ dir, float alpha,
-                                                            const ops::StepIn* __restrict__ in_d) {
+__device__ __forceinline__ void glp_pdl_launch() {
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void glp_pdl_wait() {
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void glp_unpack8(const uint4 v, float* o) {
+  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    o[2 * i] = __uint_as_float(w[i] << 16);
+    o[2 * i + 1] = __uint_as_float(w[i] & 0xFFFF0000u);
+  }
+}
+__device__ __forceinline__ uint4 glp_pack8(const float* x) {
+  uint32_t w[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const __nv_bfloat162 b = __floats2bfloat162_rn(x[2 * i], x[2 * i + 1]);
+    w[i] = *reinterpret_cast<const uint32_t*>(&b);
+  }
+  return make_uint4(w[0], w[1], w[2], w[3]);
+}
+constexpr int kGlpThreads = kDim / 8;  // 640 threads: 8 columns per thread, one single-pass load
+
+__global__ void __launch_bounds__(kGlpThreads) k_glp_project_1copy(ops::bf16* __restrict__ sub, int R,
+                                                                    const float* __restrict__ dir, float alpha,
+                                                                    const ops::StepIn* __restrict__ in_d) {
   __shared__ int s_on;
-  __shared__ float s_red[8];
+  __shared__ float s_red[kGlpThreads / 32];
   __shared__ float s_scale;
   const int r = blockIdx.x;
-  if (r >= R) return;
+  if (r >= R) {
+    glp_pdl_launch();
+    return;
+  }
   if (threadIdx.x == 0) s_on = glp_row_on(in_d, r) ? 1 : 0;
   __syncthreads();
-  if (!s_on) return;
-  const int tid = threadIdx.x;
-  ops::bf16* row = sub + (size_t)r * kDim;
-  float acc = 0.f;
-  for (int d = tid; d < kDim; d += 256) {
-    const float v = __bfloat162float(row[d]);
-    acc = __fadd_rn(acc, __fmul_rn(v, __ldg(dir + d)));
+  if (!s_on) {
+    glp_pdl_launch();
+    return;
   }
+  glp_pdl_launch();
+  glp_pdl_wait();
+  const int tid = threadIdx.x;
+  const int d0 = tid * 8;
+  ops::bf16* row = sub + (size_t)r * kDim;
+  const uint4 raw = *reinterpret_cast<const uint4*>(row + d0);
+  float xv[8];
+  glp_unpack8(raw, xv);
+  const float4 dv0 = __ldg(reinterpret_cast<const float4*>(dir + d0));
+  const float4 dv1 = __ldg(reinterpret_cast<const float4*>(dir + d0 + 4));
+  const float dv[8] = {dv0.x, dv0.y, dv0.z, dv0.w, dv1.x, dv1.y, dv1.z, dv1.w};
+  float acc = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc = __fadd_rn(acc, __fmul_rn(xv[i], dv[i]));
+#pragma unroll
   for (int o = 16; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, o));
   if ((tid & 31) == 0) s_red[tid >> 5] = acc;
   __syncthreads();
   if (tid == 0) {
     float tot = 0.f;
-    for (int w = 0; w < 8; ++w) tot = __fadd_rn(tot, s_red[w]);
+#pragma unroll
+    for (int w = 0; w < kGlpThreads / 32; ++w) tot = __fadd_rn(tot, s_red[w]);
     s_scale = __fmul_rn(alpha, tot);
   }
   __syncthreads();
   const float scale = s_scale;
-  for (int d = tid; d < kDim; d += 256) {
-    const float v = __bfloat162float(row[d]);
-    row[d] = __float2bfloat16_rn(__fsub_rn(v, __fmul_rn(scale, __ldg(dir + d))));
-  }
+  float yv[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) yv[i] = __fsub_rn(xv[i], __fmul_rn(scale, dv[i]));
+  *reinterpret_cast<uint4*>(row + d0) = glp_pack8(yv);
 }
 
 // Four copies: x [R][4][5120]; the projection is on the mean of the copies, subtracted from every copy;
 // when yraw and pre are given, yraw [R][5120] = bf16(hc_pre(x_new, pre)) with attn::hc_pre's arithmetic.
-__global__ void __launch_bounds__(256) k_glp_project_4copy(ops::bf16* __restrict__ x, ops::bf16* __restrict__ yraw,
-                                                            const float* __restrict__ pre, int R,
-                                                            const float* __restrict__ dir, float alpha,
-                                                            const ops::StepIn* __restrict__ in_d) {
+__global__ void __launch_bounds__(kGlpThreads) k_glp_project_4copy(ops::bf16* __restrict__ x, ops::bf16* __restrict__ yraw,
+                                                                    const float* __restrict__ pre, int R,
+                                                                    const float* __restrict__ dir, float alpha,
+                                                                    const ops::StepIn* __restrict__ in_d) {
   __shared__ int s_on;
-  __shared__ float s_red[8];
+  __shared__ float s_red[kGlpThreads / 32];
   __shared__ float s_scale;
   const int r = blockIdx.x;
-  if (r >= R) return;
+  if (r >= R) {
+    glp_pdl_launch();
+    return;
+  }
   if (threadIdx.x == 0) s_on = glp_row_on(in_d, r) ? 1 : 0;
   __syncthreads();
-  if (!s_on) return;
-  const int tid = threadIdx.x;
-  ops::bf16* row = x + (size_t)r * kHcDim;
-  float acc = 0.f;
-  for (int d = tid; d < kDim; d += 256) {
-    const float x0 = __bfloat162float(row[d]);
-    const float x1 = __bfloat162float(row[kDim + d]);
-    const float x2 = __bfloat162float(row[2 * kDim + d]);
-    const float x3 = __bfloat162float(row[3 * kDim + d]);
-    const float h = __fmul_rn(0.25f, __fadd_rn(__fadd_rn(__fadd_rn(x0, x1), x2), x3));
-    acc = __fadd_rn(acc, __fmul_rn(h, __ldg(dir + d)));
+  if (!s_on) {
+    glp_pdl_launch();
+    return;
   }
+  glp_pdl_launch();
+  glp_pdl_wait();
+  const int tid = threadIdx.x;
+  const int d0 = tid * 8;
+  ops::bf16* row = x + (size_t)r * kHcDim;
+  float xv[4][8];
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    glp_unpack8(*reinterpret_cast<const uint4*>(row + (size_t)c * kDim + d0), xv[c]);
+  const float4 dv0 = __ldg(reinterpret_cast<const float4*>(dir + d0));
+  const float4 dv1 = __ldg(reinterpret_cast<const float4*>(dir + d0 + 4));
+  const float dv[8] = {dv0.x, dv0.y, dv0.z, dv0.w, dv1.x, dv1.y, dv1.z, dv1.w};
+  float acc = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float h = __fmul_rn(0.25f, __fadd_rn(__fadd_rn(__fadd_rn(xv[0][i], xv[1][i]), xv[2][i]), xv[3][i]));
+    acc = __fadd_rn(acc, __fmul_rn(h, dv[i]));
+  }
+#pragma unroll
   for (int o = 16; o > 0; o >>= 1) acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, o));
   if ((tid & 31) == 0) s_red[tid >> 5] = acc;
   __syncthreads();
   if (tid == 0) {
     float tot = 0.f;
-    for (int w = 0; w < 8; ++w) tot = __fadd_rn(tot, s_red[w]);
+#pragma unroll
+    for (int w = 0; w < kGlpThreads / 32; ++w) tot = __fadd_rn(tot, s_red[w]);
     s_scale = __fmul_rn(alpha, tot);
   }
   __syncthreads();
@@ -194,39 +253,69 @@ __global__ void __launch_bounds__(256) k_glp_project_4copy(ops::bf16* __restrict
   const float p1 = do_y ? pre[r * 4 + 1] : 0.f;
   const float p2 = do_y ? pre[r * 4 + 2] : 0.f;
   const float p3 = do_y ? pre[r * 4 + 3] : 0.f;
-  ops::bf16* yrow = do_y ? yraw + (size_t)r * kDim : nullptr;
-  for (int d = tid; d < kDim; d += 256) {
-    const float dval = __ldg(dir + d);
-    const float del = __fmul_rn(scale, dval);
-    const ops::bf16 n0 = __float2bfloat16_rn(__fsub_rn(__bfloat162float(row[d]), del));
-    const ops::bf16 n1 = __float2bfloat16_rn(__fsub_rn(__bfloat162float(row[kDim + d]), del));
-    const ops::bf16 n2 = __float2bfloat16_rn(__fsub_rn(__bfloat162float(row[2 * kDim + d]), del));
-    const ops::bf16 n3 = __float2bfloat16_rn(__fsub_rn(__bfloat162float(row[3 * kDim + d]), del));
-    row[d] = n0;
-    row[kDim + d] = n1;
-    row[2 * kDim + d] = n2;
-    row[3 * kDim + d] = n3;
+  float yv[8];
+  float nv[4][8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float del = __fmul_rn(scale, dv[i]);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) nv[c][i] = __fsub_rn(xv[c][i], del);
     if (do_y) {
-      float a = __fadd_rn(__fmul_rn(p0, __bfloat162float(n0)), __fmul_rn(p1, __bfloat162float(n1)));
-      a = __fadd_rn(a, __fmul_rn(p2, __bfloat162float(n2)));
-      a = __fadd_rn(a, __fmul_rn(p3, __bfloat162float(n3)));
-      yrow[d] = __float2bfloat16_rn(a);
+      float a = __fadd_rn(__fmul_rn(p0, __bfloat162float(__float2bfloat16_rn(nv[0][i]))),
+                          __fmul_rn(p1, __bfloat162float(__float2bfloat16_rn(nv[1][i]))));
+      a = __fadd_rn(a, __fmul_rn(p2, __bfloat162float(__float2bfloat16_rn(nv[2][i]))));
+      a = __fadd_rn(a, __fmul_rn(p3, __bfloat162float(__float2bfloat16_rn(nv[3][i]))));
+      yv[i] = a;
     }
   }
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    *reinterpret_cast<uint4*>(row + (size_t)c * kDim + d0) = glp_pack8(nv[c]);
+  if (do_y) *reinterpret_cast<uint4*>(yraw + (size_t)r * kDim + d0) = glp_pack8(yv);
 }
 
 void glp_project_1copy(ops::bf16* sub, int R, const float* dir, float alpha, const ops::StepIn* in_d,
                        cudaStream_t st) {
   if (R <= 0 || dir == nullptr) return;
-  k_glp_project_1copy<<<dim3((unsigned)R), dim3(256), 0, st>>>(sub, R, dir, alpha, in_d);
-  CUDA_CHECK(cudaGetLastError());
+  if (st == nullptr) {
+    k_glp_project_1copy<<<dim3((unsigned)R), dim3(kGlpThreads), 0, st>>>(sub, R, dir, alpha, in_d);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3((unsigned)R);
+  cfg.blockDim = dim3(kGlpThreads);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = st;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  void (*kf)(ops::bf16*, int, const float*, float, const ops::StepIn*) = k_glp_project_1copy;
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, kf, sub, R, dir, alpha, in_d));
 }
 
 void glp_project_4copy(ops::bf16* x, ops::bf16* yraw, const float* pre, int R, const float* dir, float alpha,
                        const ops::StepIn* in_d, cudaStream_t st) {
   if (R <= 0 || dir == nullptr) return;
-  k_glp_project_4copy<<<dim3((unsigned)R), dim3(256), 0, st>>>(x, yraw, pre, R, dir, alpha, in_d);
-  CUDA_CHECK(cudaGetLastError());
+  if (st == nullptr) {
+    k_glp_project_4copy<<<dim3((unsigned)R), dim3(kGlpThreads), 0, st>>>(x, yraw, pre, R, dir, alpha, in_d);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3((unsigned)R);
+  cfg.blockDim = dim3(kGlpThreads);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = st;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  void (*kf)(ops::bf16*, ops::bf16*, const float*, int, const float*, float, const ops::StepIn*) = k_glp_project_4copy;
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, kf, x, yraw, pre, R, dir, alpha, in_d));
 }
 
 }  // namespace model
