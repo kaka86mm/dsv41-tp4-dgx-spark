@@ -1843,8 +1843,8 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   const int kBodies = pld_on ? std::min(kDecodeRows, std::max(kMaxSessRows, pld_cap + 1)) : kMaxSessRows;
   // the step's rows, and the switch's value
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
-  // stack4 + Wave 12 CERT=2: model.cu's kCertRows = 12 certified bodies at most
-  const int cert_bodies = cert.on && head_coded ? std::min(kBodies, 12) : 0;
+  // stack4: gemv_bf16x_norm_masked supports up to kLowRows (8) certified bodies; PLD bodies 9..16 use standard head
+  const int cert_bodies = cert.on && head_coded ? std::min(kBodies, kLowRows) : 0;
   k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, kBodies, cert_bodies, cert.sampled ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
