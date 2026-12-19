@@ -22,6 +22,60 @@ __device__ __forceinline__ void mma_e4m3_e4m3(float d[4], uint32_t a0, uint32_t 
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
 }
 
+// Wave 13: Hardware ue8m0 scale byte selector {BID, 0} (eliminates SHF.R.U32.HI + WAR stall bubbles).
+template <int BID>
+__device__ __forceinline__ void mma_e4m3_e4m3_b(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  if constexpr (BID == 0) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else if constexpr (BID == 1) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{1,0},%11,{1,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else if constexpr (BID == 2) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{2,0},%11,{2,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{3,0},%11,{3,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  }
+}
+
+// Hardware ue8m0 scale byte selector {0,0} for A and {BID,0} for B (e4m3 x e4m3).
+template <int BID>
+__device__ __forceinline__ void mma_e4m3_e4m3_sb(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  if constexpr (BID == 0) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else if constexpr (BID == 1) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{1,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else if constexpr (BID == 2) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{2,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{3,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  }
+}
+
 // Same with B in e2m1 (one value per byte, in bits 5:2).
 __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                               uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
@@ -30,6 +84,33 @@ __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t 
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
+// Hardware ue8m0 scale byte selector {0,0} for A and {BID,0} for B (e4m3 x e2m1, eliminates shift+mask on packed B scales).
+template <int BID>
+__device__ __forceinline__ void mma_e4m3_e2m1_b(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  if constexpr (BID == 0) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else if constexpr (BID == 1) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{1,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else if constexpr (BID == 2) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{2,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{3,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  }
 }
 
 // Blackwell native 488-TFLOPS MXFP4 x MXFP4 (m16n8k64, scale_vec::2X, ue8m0 block-32 scales).
@@ -113,7 +194,8 @@ __device__ __forceinline__ float e2m1_nibble_to_f32(uint32_t nib) {
 __device__ __forceinline__ uint32_t act_scale_byte(float amax) {
   float v = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
   uint32_t b = __float_as_uint(v);
-  return ((b >> 23) & 0xFF) + ((b & 0x7FFFFF) != 0);
+  uint32_t e = ((b >> 23) & 0xFF) + ((b & 0x7FFFFF) != 0);
+  return e > 253u ? 253u : e;  // finite BF16 <= 247; clamp +-Inf so inv = 2^(127-e) >= 2^-126 > 0 (no 0*Inf NaN)
 }
 
 // x / 2^(e-127) rounded to e4m3 (values already within +-448 after the scale, but clamp anyway).
@@ -121,6 +203,14 @@ __device__ __forceinline__ uint32_t quant_e4m3(float x, uint32_t e) {
   float inv = __uint_as_float((254u - e) << 23);  // 2^(127-e), exact
   float q = fminf(fmaxf(x * inv, -448.0f), 448.0f);
   return (uint32_t)__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3);
+}
+
+// Wave 13: Vectorized hardware 4x float -> 4x e4m3 pack (100% bit-exact with quant_e4m3).
+__device__ __forceinline__ uint32_t e4m3x4_hw(float a, float b, float c, float d, float inv) {
+  uint16_t lo, hi;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b * inv), "f"(a * inv));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(d * inv), "f"(c * inv));
+  return (uint32_t)lo | ((uint32_t)hi << 16);
 }
 
 __device__ __forceinline__ float bf16_lo(uint32_t v) { return __uint_as_float(v << 16); }
@@ -172,6 +262,25 @@ __device__ __forceinline__ uint4 ldg_stream128(const void* p) {
   asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                : "l"(p));
+  return r;
+}
+__device__ __forceinline__ uint64_t l2_policy_ef() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ uint4 ldg_ef128(const void* p, uint64_t pol) {
+  uint4 r;
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+               : "l"(p), "l"(pol));
+  return r;
+}
+__device__ __forceinline__ float ldg_ef32(const void* p, uint64_t pol) {
+  float r;
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.f32 %0, [%1], %2;"
+               : "=f"(r)
+               : "l"(p), "l"(pol));
   return r;
 }
 
@@ -291,9 +400,9 @@ __device__ __forceinline__ void rmsnorm_rows(const __nv_bfloat16* x, int ldx, co
           amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
           amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
           const uint32_t e = act_scale_byte(amax);
-          uint2 qv = make_uint2(0, 0);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) (j < 4 ? qv.x : qv.y) |= quant_e4m3(y[j], e) << (8 * (j & 3));
+          const float inv = __uint_as_float((254u - e) << 23);
+          const uint2 qv = make_uint2(e4m3x4_hw(y[0], y[1], y[2], y[3], inv),
+                                      e4m3x4_hw(y[4], y[5], y[6], y[7], inv));
           if (q) *reinterpret_cast<uint2*>(q + (size_t)row * ldq + 8 * c) = qv;
           if (q2) *reinterpret_cast<uint2*>(q2 + (size_t)row * K + 8 * c) = qv;
           if ((tid & 3) == 0) {
@@ -321,8 +430,83 @@ __device__ __forceinline__ uint4 rmsnorm8(const uint4& xv, const uint4& wv, floa
 // = scores / (sum + 1e-20) * route_scale. Results in lanes 0..5 (id, weight); E <= 512. The logits
 // come from an earlier kernel and are read through L2. Every load goes out before any math: one
 // round trip, not one per group of 32 experts (that was 10 us of moe_up's start at one row).
+template <int kPer, bool kExactE = false>
+__device__ __forceinline__ void router_row_k(const float* __restrict__ logits, const float* __restrict__ bias, int E,
+                                             float route_scale, int& id_out, float& w_out) {
+  const int lane = threadIdx.x & 31;
+  float sc[kPer], key[kPer];
+#pragma unroll
+  for (int j = 0; j < kPer; ++j) {
+    const int e = lane + 32 * j;
+    if constexpr (kExactE) {
+      sc[j] = __ldcg(logits + e);
+      key[j] = __ldg(bias + e);
+    } else {
+      sc[j] = e < E ? __ldcg(logits + e) : 0.f;
+      key[j] = e < E ? __ldg(bias + e) : -INFINITY;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < kPer; ++j)
+    if (kExactE || lane + 32 * j < E) {
+      const float l = sc[j];
+      const float sv = sqrtf(l > 20.f ? l : log1pf(expf(l)));
+      sc[j] = sv;
+      key[j] = sv + key[j];
+    }
+  int my_id = 0;
+  float my_sc = 0.f;
+#pragma unroll
+  for (int k = 0; k < kTopK; ++k) {
+    float bv = -INFINITY, bs = 0.f;
+    int bj = 0;
+#pragma unroll
+    for (int j = 0; j < kPer; ++j)
+      if (key[j] > bv) {
+        bv = key[j];
+        bs = sc[j];
+        bj = j;
+      }
+    int be = bv == -INFINITY ? (1 << 30) : (lane + 32 * bj);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+      if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
+    }
+    const float sb = (be < E) ? __shfl_sync(0xffffffffu, bs, be & 31) : 0.f;
+    if (lane == k) my_id = be, my_sc = sb;
+    if (lane == (be & 31) && be < E) {
+#pragma unroll
+      for (int j = 0; j < kPer; ++j)
+        if (j == bj) key[j] = -INFINITY;
+    }
+  }
+  // torch's order for this 6-value sum (4 threads at stride 4, then a shuffle tree with offsets
+  // 2, 1), found with tests/probe_router_sum.py: it reproduces all reference weights
+  static_assert(kTopK == 6, "summation order is written out for top-6");
+  const float p0 = __shfl_sync(0xffffffffu, my_sc, 0);
+  const float p1 = __shfl_sync(0xffffffffu, my_sc, 1);
+  const float p2 = __shfl_sync(0xffffffffu, my_sc, 2);
+  const float p3 = __shfl_sync(0xffffffffu, my_sc, 3);
+  const float p4 = __shfl_sync(0xffffffffu, my_sc, 4);
+  const float p5 = __shfl_sync(0xffffffffu, my_sc, 5);
+  const float sum = (((p0 + p4) + p2) + ((p1 + p5) + p3)) + 1e-20f;
+  id_out = lane < kTopK ? ((unsigned)my_id < (unsigned)E ? my_id : lane) : 0;
+  w_out = lane < kTopK ? my_sc / sum * route_scale : 0.f;
+}
+
 __device__ __forceinline__ void router_row(const float* logits, const float* bias, int E, float route_scale, int& id_out,
                                            float& w_out) {
+  router_row_k<16, false>(logits, bias, E, route_scale, id_out, w_out);
+}
+
+// night T3 (EXPERIMENT, lossy, off unless DSGB10_OEA is set): batch-aware expert re-routing (OEA-style). The row's
+// top-k0 picks stay; each of its other 6 - k0 picks prefers an expert the batch's core already loads (cmask: every
+// row's top-k0), taken in the row's own rank order among its top-kp by the biased key; slots not filled that way
+// keep the row's natural picks in rank order. The weights: router_row's formula over the chosen scores. One warp.
+__device__ __forceinline__ void router_row_oea(const float* logits, const float* bias, int E, float route_scale,
+                                               const uint32_t* cmask, int k0, int kp, int& id_out, float& w_out) {
   constexpr int kPer = 16;
   const int lane = threadIdx.x & 31;
   float sc[kPer], key[kPer];
@@ -339,100 +523,62 @@ __device__ __forceinline__ void router_row(const float* logits, const float* bia
       sc[j] = sqrtf(l > 20.f ? l : log1pf(expf(l)));
       key[j] = sc[j] + key[j];
     }
-  float picked[kTopK];
-  int ids[kTopK];
+  // Store top-kp in warp lanes 0..kp-1 (zero thread-local stack, bit-exact with ids[kMaxP]/scs[kMaxP]).
+  int my_id = 0;
+  float my_sc = 0.f;
+  for (int k = 0; k < kp; ++k) {
+    float bv = -INFINITY;
+    int bj = 0;
+#pragma unroll
+    for (int j = 0; j < kPer; ++j)
+      if (key[j] > bv) bv = key[j], bj = j;
+    int be = bv == -INFINITY ? 1 << 30 : lane + 32 * bj;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+      if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int j = 0; j < kPer; ++j)
+      if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
+    const float sb = __shfl_sync(0xffffffffu, s, be & 31);
+    if (lane == k) my_id = be, my_sc = sb;
+  }
+  const bool in_core =
+      (lane >= k0) && (lane < kp) && (my_id < E) && (((cmask[my_id >> 5] >> (my_id & 31)) & 1u) != 0u);
+  const uint32_t core_mask = __ballot_sync(0xffffffffu, in_core);
+  const uint32_t rem_mask = __ballot_sync(0xffffffffu, (lane >= k0) && (lane < kp) && !in_core);
+  const int n_core = min(kTopK - k0, __popc(core_mask));
+  int slot = -1;
+  if (lane < k0) {
+    slot = lane;
+  } else if (in_core) {
+    const int cr = __popc(core_mask & ((1u << lane) - 1u));
+    if (k0 + cr < kTopK) slot = k0 + cr;
+  } else if (lane < kp) {
+    const int nr = __popc(rem_mask & ((1u << lane) - 1u));
+    if (k0 + n_core + nr < kTopK) slot = k0 + n_core + nr;
+  }
+  int cid_l = 0;
+  float cs_l = 0.f;
 #pragma unroll
   for (int k = 0; k < kTopK; ++k) {
-    float bv = -INFINITY;
-    int bj = 0;
-#pragma unroll
-    for (int j = 0; j < kPer; ++j)
-      if (key[j] > bv) bv = key[j], bj = j;
-    int be = bv == -INFINITY ? 1 << 30 : lane + 32 * bj;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-      const int oe = __shfl_xor_sync(0xffffffffu, be, o);
-      if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
-    }
-    ids[k] = be;
-    float s = 0.f;
-#pragma unroll
-    for (int j = 0; j < kPer; ++j)
-      if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
-    picked[k] = __shfl_sync(0xffffffffu, s, be & 31);
+    const int src = __ffs(__ballot_sync(0xffffffffu, slot == k)) - 1;
+    const int sid = __shfl_sync(0xffffffffu, my_id, src);
+    const float ssc = __shfl_sync(0xffffffffu, my_sc, src);
+    if (lane == k) cid_l = sid, cs_l = ssc;
   }
-  // torch's order for this 6-value sum (4 threads at stride 4, then a shuffle tree with offsets
-  // 2, 1), found with tests/probe_router_sum.py: it reproduces all reference weights
-  static_assert(kTopK == 6, "summation order is written out for top-6");
-  const float sum = (((picked[0] + picked[4]) + picked[2]) + ((picked[1] + picked[5]) + picked[3])) + 1e-20f;
-  id_out = 0, w_out = 0.f;
-#pragma unroll
-  for (int k = 0; k < kTopK; ++k)
-    if (lane == k) id_out = ids[k], w_out = picked[k] / sum * route_scale;
-}
-
-// night T3 (EXPERIMENT, lossy, off unless DSGB10_OEA is set): batch-aware expert re-routing (OEA-style). The row's
-// top-k0 picks stay; each of its other 6 - k0 picks prefers an expert the batch's core already loads (cmask: every
-// row's top-k0), taken in the row's own rank order among its top-kp by the biased key; slots not filled that way
-// keep the row's natural picks in rank order. The weights: router_row's formula over the chosen scores. One warp.
-__device__ __forceinline__ void router_row_oea(const float* logits, const float* bias, int E, float route_scale,
-                                               const uint32_t* cmask, int k0, int kp, int& id_out, float& w_out) {
-  constexpr int kPer = 16, kMaxP = 24;
-  const int lane = threadIdx.x & 31;
-  float sc[kPer], key[kPer];
-#pragma unroll
-  for (int j = 0; j < kPer; ++j) {
-    const int e = lane + 32 * j;
-    sc[j] = e < E ? __ldcg(logits + e) : 0.f;
-    key[j] = e < E ? __ldg(bias + e) : -INFINITY;
-  }
-#pragma unroll
-  for (int j = 0; j < kPer; ++j)
-    if (lane + 32 * j < E) {
-      const float l = sc[j];
-      sc[j] = sqrtf(l > 20.f ? l : log1pf(expf(l)));
-      key[j] = sc[j] + key[j];
-    }
-  int ids[kMaxP];
-  float scs[kMaxP];
-  for (int k = 0; k < kMaxP; ++k) {
-    if (k >= kp) break;
-    float bv = -INFINITY;
-    int bj = 0;
-#pragma unroll
-    for (int j = 0; j < kPer; ++j)
-      if (key[j] > bv) bv = key[j], bj = j;
-    int be = bv == -INFINITY ? 1 << 30 : lane + 32 * bj;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-      const int oe = __shfl_xor_sync(0xffffffffu, be, o);
-      if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
-    }
-    ids[k] = be;
-    float s = 0.f;
-#pragma unroll
-    for (int j = 0; j < kPer; ++j)
-      if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
-    scs[k] = __shfl_sync(0xffffffffu, s, be & 31);
-  }
-  int cid[kTopK];
-  float cs[kTopK];
-  int n = 0;
-  uint32_t used = 0;
-  for (int k = 0; k < k0; ++k) cid[n] = ids[k], cs[n] = scs[k], ++n, used |= 1u << k;
-  for (int k = k0; k < kp && n < kTopK; ++k) {
-    const int e = ids[k];
-    if (e < E && (cmask[e >> 5] >> (e & 31) & 1u)) cid[n] = e, cs[n] = scs[k], ++n, used |= 1u << k;
-  }
-  for (int k = k0; k < kp && n < kTopK; ++k)
-    if (!(used >> k & 1u)) cid[n] = ids[k], cs[n] = scs[k], ++n;
-  const float sum = (((cs[0] + cs[4]) + cs[2]) + ((cs[1] + cs[5]) + cs[3])) + 1e-20f;
-  id_out = 0, w_out = 0.f;
-#pragma unroll
-  for (int k = 0; k < kTopK; ++k)
-    if (lane == k) id_out = cid[k], w_out = cs[k] / sum * route_scale;
+  const float c0 = __shfl_sync(0xffffffffu, cs_l, 0);
+  const float c1 = __shfl_sync(0xffffffffu, cs_l, 1);
+  const float c2 = __shfl_sync(0xffffffffu, cs_l, 2);
+  const float c3 = __shfl_sync(0xffffffffu, cs_l, 3);
+  const float c4 = __shfl_sync(0xffffffffu, cs_l, 4);
+  const float c5 = __shfl_sync(0xffffffffu, cs_l, 5);
+  const float sum = (((c0 + c4) + c2) + ((c1 + c5) + c3)) + 1e-20f;
+  id_out = lane < kTopK ? ((unsigned)cid_l < (unsigned)E ? cid_l : lane) : 0;
+  w_out = lane < kTopK ? cs_l / sum * route_scale : 0.f;
 }
 
 }  // namespace dsk

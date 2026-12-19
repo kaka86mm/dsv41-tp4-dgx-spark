@@ -3,6 +3,8 @@
 #include "dspark/dspark.h"
 #include "server/cmd.h"
 
+#include <malloc.h>
+
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
@@ -63,7 +65,10 @@ Watchdog::Watchdog(int timeout_s, comm::Ring& ring) {
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
       const double t = started;
       if (t > 0 && now_s() - t > timeout_s) {
-        std::fprintf(stderr, "watchdog: step running for %d s, aborting\n%s\n", timeout_s, ring.describe().c_str());
+        const model::Model* mp = mod.load(std::memory_order_relaxed);
+        std::fprintf(stderr, "watchdog: step running for %d s, aborting [stage=%s a=%d b=%d]\n%s\n%s\n",
+                     timeout_s, stage.load(std::memory_order_relaxed), arg1.load(std::memory_order_relaxed),
+                     arg2.load(std::memory_order_relaxed), mp ? mp->hang_diag().c_str() : "no-model", ring.describe().c_str());
         std::fflush(stderr);
         _exit(3);
       }
@@ -91,6 +96,7 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStSpill: m.state_spill(o.h); break;
     case kStUnspill: m.state_unspill(o.h); break;
     case kStKeep: m.state_keep((uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32); break;
+    case kStDropCache: m.state_disk_drop_cache(); break;
     default: die("state: unknown operation %d", o.op);
   }
 }
@@ -109,21 +115,19 @@ void apply_ops(model::Model& m, const Cmd& c) {
   for (int i = 0; i < c.n_ops; ++i) apply_state(m, c.ops[i]);
 }
 
+// 2-hop pipelined broadcast from rank 0 (0 -> {1->2, 3}): zero copies, 3x less wire traffic than allgather_host.
 Cmd bcast(comm::Ring& ring, const Cmd& mine) {
-  Cmd all[4];
-  ring.allgather_host(&mine, all, sizeof(Cmd));
-  return all[0];
+  Cmd out = mine;
+  ring.bcast_host(&out, sizeof(Cmd));
+  return out;
 }
 
-void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank) {
-  constexpr size_t kPiece = 65536;  // allgather_host's limit
-  std::vector<uint8_t> all(4 * kPiece), mine(kPiece);
-  for (size_t off = 0; off < nbytes; off += kPiece) {
-    const size_t n = std::min(kPiece, nbytes - off);
-    if (rank == 0) std::memcpy(mine.data(), static_cast<uint8_t*>(data) + off, n);
-    ring.allgather_host(mine.data(), all.data(), n);
-    if (rank != 0) std::memcpy(static_cast<uint8_t*>(data) + off, all.data(), n);
-  }
+void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int /*rank*/) {
+  ring.bcast_host(data, nbytes);
+}
+
+void bcast_payload_send(comm::Ring& ring, const void* data, size_t nbytes) {
+  ring.bcast_host_send(data, nbytes);
 }
 
 model::Ctl to_ctl(const Cmd& c) {
@@ -255,7 +259,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const int32_t hd[4] = {-1, c.pos0, c.max_new, 0};
     std::fwrite(hd, 4, 4, mhf);
   }
-  std::vector<int32_t> slog_in{c.tokens[0]};
+  std::vector<int32_t> slog_in;
+  if (slog) slog_in.push_back(c.tokens[0]);
   if (slog) std::fprintf(slog, "{\"req\":1,\"pos0\":%d,\"max_new\":%d,\"temp\":%.3f,\"n_top\":%d}\n", c.pos0, c.max_new, c.sp.temperature, c.sp.n_top);
   const uint64_t first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
   int launched = 1, prev_rows = 1;
@@ -729,7 +734,7 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
     if ((fl & model::kFlagSpecAccept) && !any_near_end) fl &= ~model::kFlagSpecAccept;
     b.flags = fl;
     b.sink = sink;
-    wd.started = now_s();
+    wd.arm("launch_batch", n, b.R, &m);
     const model::SampleOut& o = m.wait(m.launch_batch(b));
     ms.push_back(m.last_gpu_ms());
     wd.started = 0;
@@ -757,7 +762,7 @@ void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<Batch
     sps[k] = e[k].sp;
     flat.insert(flat.end(), tokens[k].begin(), tokens[k].end());
   }
-  wd.started = now_s();
+  wd.arm("prefill_batch", n, total, &m);
   const model::SampleOut& o =
       m.wait(m.prefill_batch(n, slots.data(), lens.data(), flat.data(), sps.data(),
                              (c.flags & model::kFlagSpecAccept) != 0, any_warm ? pos0.data() : nullptr,
@@ -952,10 +957,12 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       int off = 0, nw = 0;
       for (int j = 0; j < nc; ++j) {
         const int k = cand[j];
-        const int width = std::min(src[k]->width, std::max(1, (rows_all - S) / nc));
+        const int eff_rows = (S > 1 && rows_all <= S) ? std::min(m.spec_batch_rows(), S + 32) : rows_all;
+        const int width = std::min(src[k]->width, std::max(1, (eff_rows - S) / nc));
         const int a = ahead ? run_rows[k] : 0;
-        const int room = model::ops::kCopyTok / nc;
+        const int room = std::min(model::ops::kCopyTok / nc, model::ops::kCopyTok - off);
         const int want = std::min(1 + a + width, room);
+        if (want < 2 + a) continue;
         b.copy_tok[off] = nx[k].tok[0];
         const int got = 1 + src[k]->window(b.copy_tok + off + 1, want - 1);
         if (got < 2 + a) continue;  // nothing past the step running
@@ -965,6 +972,19 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       }
       for (int w = nw; w < model::ops::kCopyWin; ++w) b.copy[w].ent = -1, b.copy[w].n = 0;
       b.copy_on = s.copy = nw > 0;
+      // Wave 1F: Lookahead Engram Memory Sensor — pre-warm RowCache for upcoming copy windows BEFORE current step finishes
+      for (int w = 0; w < nw; ++w)
+        m.engram_prefetch_tokens(e[b.copy[w].ent].slot, b.copy[w].pos0, b.copy_tok + b.copy[w].off, b.copy[w].n);
+    }
+    // Also lookahead-prefetch next 1-2 steps of any active CopySrc match while current GPU step runs
+    if (copy && !given && !b.copy_on) {
+      int32_t pf_tok[33];
+      for (int k = 0; k < n; ++k) {
+        if (!b.on[k] || ending[k] || !src[k] || src[k]->sp < 0) continue;
+        pf_tok[0] = nx[k].tok[0];
+        const int got = 1 + src[k]->window(pf_tok + 1, 32);
+        if (got >= 2) m.engram_prefetch_tokens(e[k].slot, nx[k].pos0, pf_tok, got);
+      }
     }
     ++n_launch;
     b.pos_bound = std::min(bound, lim - 1);
@@ -995,7 +1015,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   for (int i = 0; !q.empty(); ++i) {
     const Step s = q.front();
     q.pop_front();
-    wd.started = now_s();
+    wd.arm("spec_batch", n, i, &m);
     const model::SampleOut& o = m.wait(s.id);
     wd.started = 0;
     g_t_wait.push_back(now_s());
@@ -1125,6 +1145,28 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   return end;
 }
 
+uint64_t host_mem_available() {
+  FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  size_t kb = 0;
+  while (std::fgets(line, sizeof line, f))
+    if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
+  std::fclose(f);
+  return (uint64_t)kb << 10;
+}
+
+void cluster_mem_reply(model::Model& m, comm::Ring& ring, uint64_t threshold_bytes, bool force_drop,
+                       uint64_t out_avail[4]) {
+  uint64_t avail = host_mem_available();
+  if (force_drop || (threshold_bytes > 0 && avail > 0 && avail < threshold_bytes)) {
+    m.state_disk_drop_cache();
+    malloc_trim(0);
+    avail = host_mem_available();
+  }
+  ring.allgather_host(&avail, out_avail, sizeof(uint64_t));
+}
+
 void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
   bool prof = false;
   int32_t sampled[model::kMaxRows];
@@ -1169,6 +1211,7 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
               c.pos0);
       }
       m.set_tokens(c.pos0, c.n, t.data());
+      if (c.n > 0) m.engram_prefetch_tokens(m.slot(), c.pos0, t.data(), std::min(c.n, 2048));
       std::vector<int32_t> pr(std::max(0, c.n_pred));  // copy drafts: the request's prediction
       if (c.n_pred > 0) bcast_payload(ring, pr.data(), pr.size() * 4, rank);
       set_prediction(m.slot(), pr.data(), (int)pr.size());
@@ -1185,15 +1228,19 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
         m.set_images(c.n, lh.data(), lh.data() + c.n, img.data());
       }
     } else if (c.op == kCmdPrefill) {
-      wd.started = now_s();
+      wd.arm("follow_prefill", c.n, c.pos0, &m);
       const uint64_t n = run_prefill(m, c);
       if (n != ~0ull) m.wait(n);
       m.drain();
       wd.started = 0;
     } else if (c.op == kCmdRows) {
-      wd.started = now_s();
+      wd.arm("follow_rows", c.n, c.pos0, &m);
       m.wait(run_rows(m, c));
       wd.started = 0;
+    } else if (c.op == kCmdMemCheck) {
+      uint64_t all_avail[4]{};
+      const uint64_t thresh = (uint64_t)(uint32_t)c.n << 20;
+      cluster_mem_reply(m, ring, thresh, (c.flags & 1u) != 0, all_avail);
     } else if (c.op != kCmdState) {
       die("rank %d: unknown command %d", rank, c.op);
     }

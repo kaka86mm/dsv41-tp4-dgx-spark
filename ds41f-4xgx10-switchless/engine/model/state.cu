@@ -416,6 +416,11 @@ void Model::Impl::state_spill(int h) {
   const auto it = s.sess.find(h);
   if (it == s.sess.end() || it->second.disk) return;
   Store::Sess& ss = it->second;
+  if (ss.pages.empty() && ss.snaps.empty() && !ss.end) {
+    state_free(h);
+    s.evicted.push_back(h);
+    return;
+  }
   const bool sp = spec != nullptr;
   const double t0 = wall_s();
   std::vector<size_t> dp;
@@ -505,6 +510,7 @@ void Model::Impl::state_unspill(int h) {
     if ((ss.end = store_alloc(h, end_bytes(sp)))) read(ss.end, end_bytes(sp), ss.dend);
   if (!ss.end) ss.end_pos = -1;
   for (auto i = ss.dsnaps.rbegin(); i != ss.dsnaps.rend(); ++i) {
+    if (i->first > ss.saved) continue;  // preserve invariant: every stored snap <= ss.saved
     uint8_t* b = store_alloc(h, snap_bytes(sp));
     if (!b) break;
     read(b, snap_bytes(sp), i->second);
@@ -833,6 +839,10 @@ std::vector<int> Model::state_sessions() const {
 size_t Model::state_disk_capacity() const { return d_->store_s && d_->store_s->disk ? d_->store_s->dpool.size : 0; }
 size_t Model::state_disk_bytes() const { return d_->store_s ? d_->store_s->dbytes : 0; }
 std::string Model::state_disk_path() const { return d_->store_s && d_->store_s->disk ? d_->store_s->disk->path() : ""; }
+void Model::Impl::state_disk_drop_cache() {
+  if (store_s && store_s->disk) store_s->disk->drop_cache();
+}
+void Model::state_disk_drop_cache() { d_->state_disk_drop_cache(); }
 void Model::state_spill(int h) { d_->state_spill(h); }
 void Model::state_unspill(int h) { d_->state_unspill(h); }
 Model::StateInfo Model::state_info(int h) const {

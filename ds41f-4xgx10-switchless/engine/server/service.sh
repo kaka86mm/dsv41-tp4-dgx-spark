@@ -40,6 +40,9 @@
 #                             device memory, the most recently used first, up to this many GiB written at
 #                             the stop (0: nothing is kept). The engine runs with --disk-tag service, so
 #                             that its files are the service's alone
+#   DSGB10_STORE_RAM_GIB (4)  cap on each rank's in-RAM session store pool (passed as --store-ram-gib)
+#   DSGB10_SESSION_MARGIN_GIB (6.5)  startup headroom margin left on every rank after Engram cache
+#   DSGB10_STORE_MIN_AVAIL_GIB (6.0) runtime all-rank MemAvailable headroom floor (proactive spill + fadvise)
 # The boxes, from the environment of every command: FLEET, the fleet file (default fleet/homelab.conf;
 # ringlock.sh): the workers (RANK<r>_SSH), the service's directory (SERVICE_DIR), each rank's files; it is
 # installed beside the frozen engine as bin/fleet.conf on every box, where the engine reads it.
@@ -93,6 +96,9 @@ settings() {
   MIN_AVAIL_GIB=${MIN_AVAIL_GIB:-100}
   YIELD_IDLE_S=${DSGB10_YIELD_IDLE_S:-600} HOLD_S=${DSGB10_HOLD_S:-600}
   KEEP_GIB=${DSGB10_KEEP_GIB:-4}
+  STORE_RAM_GIB=${DSGB10_STORE_RAM_GIB:-4}
+  SESSION_MARGIN_GIB=${DSGB10_SESSION_MARGIN_GIB:-6.5}
+  STORE_MIN_AVAIL_GIB=${DSGB10_STORE_MIN_AVAIL_GIB:-6.0}
 }
 
 # the front-end's addresses, one per line; its URLs; every address's /health code; all of them 200
@@ -123,6 +129,9 @@ check() {
   [ $((8#$(stat -c %a "$KEY") & 8#077)) = 0 ] || die "$KEY can be read by others: chmod 600 it"
   [[ $YIELD_IDLE_S =~ ^[0-9]+$ && $HOLD_S =~ ^[0-9]+$ ]] || die "DSGB10_YIELD_IDLE_S and DSGB10_HOLD_S are seconds"
   [[ $KEEP_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_KEEP_GIB '$KEEP_GIB' is not GiB"
+  [[ $STORE_RAM_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_STORE_RAM_GIB '$STORE_RAM_GIB' is not GiB"
+  [[ $SESSION_MARGIN_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_SESSION_MARGIN_GIB '$SESSION_MARGIN_GIB' is not GiB"
+  [[ $STORE_MIN_AVAIL_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_STORE_MIN_AVAIL_GIB '$STORE_MIN_AVAIL_GIB' is not GiB"
   if [ "$MOCK" = 1 ]; then  # a test instance must share nothing with the service
     [ "$H" != "$(fleet_local "$FLEET_SERVICE_DIR")" ] || die "a mock instance needs its own DSGB10_HOME"
     [ "$LOCK" != "$FLEET_LOCK" ] || die "a mock instance needs its own RING_LOCK"
@@ -226,7 +235,7 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     log "not starting: MemAvailable under $MIN_AVAIL_GIB GiB on $low (another model loaded?)"
     return 1
   fi
-  ARGS="--mode serve --socket $SOCK --disk-tag service --keep-gib ${KEEP_GIB:-4} $EARGS"
+  ARGS="--mode serve --socket $SOCK --disk-tag service --keep-gib ${KEEP_GIB:-4} --store-ram-gib ${STORE_RAM_GIB:-4} --session-margin-gib ${SESSION_MARGIN_GIB:-6.5} --store-min-avail-gib ${STORE_MIN_AVAIL_GIB:-6.0} $EARGS"
   r=1
   for w in "${WS[@]}"; do
     old=$(for ((i = KEEP - 1; i >= 1; i--)); do echo -n "$i "; done)
@@ -263,6 +272,23 @@ stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight,
   R0= READY=0
   rm -f "$RUN/rank0.pid"
   reap_all 10
+  # Drop any clean page-cache pages from kept spill/index files on all 4 ranks after shutdown.
+  if [ "$MOCK" = 0 ] && [ -f "$H/bin/evict_cache.py" ]; then
+    local eps=() w r sp
+    sp=$(fleet_rank "$(fleet_get RANK0_SPILL)" 0)
+    [ -n "$sp" ] && bash -c "python3 '$H/bin/evict_cache.py' '$sp'" >/dev/null 2>&1 &
+    [ -n "$sp" ] && eps+=($!)
+    r=1
+    for w in "${WS[@]}"; do
+      sp=$(fleet_rank "$(fleet_get "RANK${r}_SPILL")" "$r")
+      if [ -n "$sp" ]; then
+        "${SSH[@]}" "$w" "python3 - '$sp'" < "$H/bin/evict_cache.py" >/dev/null 2>&1 &
+        eps+=($!)
+      fi
+      r=$((r + 1))
+    done
+    [ ${#eps[@]} -gt 0 ] && wait "${eps[@]}" 2>/dev/null || true
+  fi
 }
 
 start_front() {
@@ -513,7 +539,7 @@ cmd_start() {
     return
   fi
   mkdir -p "$RUN" "$LOGS" && chmod 700 "$RUN" || die "cannot make $RUN"
-  declare -p ADDR PORT KEY EARGS FARGS NOTE BIN FBIN MIN_AVAIL_GIB YIELD_IDLE_S HOLD_S KEEP_GIB MOCK > "$RUN/settings"
+  declare -p ADDR PORT KEY EARGS FARGS NOTE BIN FBIN MIN_AVAIL_GIB YIELD_IDLE_S HOLD_S KEEP_GIB STORE_RAM_GIB SESSION_MARGIN_GIB STORE_MIN_AVAIL_GIB MOCK > "$RUN/settings"
   rm -f "$RUN/state"
   setsid nohup bash "$SELF" _supervise > /dev/null 2>&1 < /dev/null &
   p=$!

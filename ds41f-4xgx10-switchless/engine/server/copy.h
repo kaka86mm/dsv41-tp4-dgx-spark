@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace srv {
@@ -43,7 +44,7 @@ namespace srv {
 struct CopyKnobs {
   int on = 0, rows = 16, shared = 16, match = 8, n0 = 15, reset = 0, mode = 0, enter = 16, exit = 24, log = 0, backoff = 1;
   int mintok = 0;
-  int sw = 0, delta = 0;  // copy drafts
+  int sw = 0, delta = 0, self = 0, sam = 0;  // copy drafts (+ Wave 2 self-gen + Wave 1E True O(1) SAM)
   static int env(const char* k, int d) {
     const char* v = getenv(k);
     return v && *v ? atoi(v) : d;
@@ -59,6 +60,16 @@ struct CopyKnobs {
       if (c.shared != 0) c.shared = std::max(2, c.shared);
       c.match = std::max(1, env("DSGB10_COPY_MATCH", 8));
       c.n0 = std::max(1, env("DSGB10_COPY_N0", 15));
+      // Prevent solo copy deadlock when DSGB10_EXACT_SOLO skips 9..16 (copy_fit clamps <=15 -> 7 < nk=8 at DRAFT_MAX=7):
+      // auto-promote default n0 to the smallest exact solo bucket - 1 if user did not explicitly override DSGB10_COPY_N0.
+      if (!getenv("DSGB10_COPY_N0")) {
+        const int xs = env("DSGB10_EXACT_SOLO", 0);
+        if (xs > 0) {
+          static constexpr int kWB[8] = {20, 24, 28, 32, 40, 48, 56, 64};
+          for (int i = 0; i < 8; ++i)
+            if ((xs >> i) & 1) { c.n0 = std::max(c.n0, kWB[i] - 1); break; }
+        }
+      }
       c.reset = env("DSGB10_COPY_RESET", 0);
       c.mode = env("DSGB10_COPY_MODE", 0);
       c.enter = std::max(1, env("DSGB10_COPY_ENTER", 16));
@@ -68,6 +79,8 @@ struct CopyKnobs {
       c.mintok = std::max(0, env("DSGB10_COPY_MINTOK", 0));
       c.sw = env("DSGB10_COPY_SW", 0) > 0;
       c.delta = env("DSGB10_COPY_DELTA", 0) > 0;
+      c.self = env("DSGB10_COPY_SELF", 0) > 0;
+      c.sam = env("DSGB10_COPY_SAM", 0) > 0;
       return c;
     }();
     return k;
@@ -134,16 +147,294 @@ class CopyIndex {
   int n_ = 0;
 };
 
+// Deterministic O(1)-amortized inline+flat-hash Suffix Automaton (DSGB10_COPY_SAM=1):
+// - 2 inline edges per State (handles >95% of SAM states in L1 with zero pointer chase) + one flat open-addressed
+//   (state, tok) -> to hash table for degree >= 3 states (root + depth-1 hubs): O(1) lookup, zero per-state heap allocs.
+// - Dual first_endpos / last_endpos (bounded O(1) recency propagation): multi-turn code edits & repeated JSON schemas
+//   match the most recent occurrence < below while falling back to earliest occurrence when last_endpos >= below.
+// - True O(1) incremental Cursor for static corpora (1 edge lookup per feed instead of 128-token rescan) and O(1)
+//   direct suffix-link lookup from last_ for self_gen; 100% deterministic across all TP ranks.
+class CopySam {
+ public:
+  static constexpr int32_t kEmptyKey = INT32_MIN;
+  static constexpr uint64_t kEmptyPair = ~0ull;
+  static constexpr int kRecencyHops = 16;
+  struct OvEdge {
+    int32_t tok, nxt;
+  };
+  struct State {
+    int32_t link = -1, len = 0, first_endpos = -1, prev_endpos = -1, last_endpos = -1;
+    int32_t tok0 = kEmptyKey, to0 = -1, tok1 = kEmptyKey, to1 = -1;
+    int32_t ov_head = -1;
+  };
+  struct Cursor {
+    int32_t p = 0, l = 0;
+    uint32_t gen = 0;
+  };
+  CopySam() { clear(); }
+  void clear() {
+    st_.clear();
+    ov_edges_.clear();
+    ht_k_.clear();
+    ht_v_.clear();
+    ht_cnt_ = 0;
+    st_.push_back(State{});
+    last_ = 0;
+    n_ = 0;
+    ++gen_;
+  }
+  uint32_t gen() const { return gen_; }
+  int size() const { return n_; }
+
+  int32_t go_state(int32_t p, int32_t tok) const {
+    const State& s = st_[p];
+    if (s.tok0 == tok) return s.to0;
+    if (s.tok1 == tok) return s.to1;
+    if (s.ov_head < 0) return -1;
+    return ht_find(p, tok);
+  }
+
+  void extend(const int32_t* c, int n) {
+    if (n <= n_) return;
+    if (n - n_ > 64) {
+      const size_t want_st = (size_t)n * 2 + 16;
+      if (st_.capacity() < want_st) st_.reserve(want_st);
+    }
+    for (int pos = n_; pos < n; ++pos) {
+      const int32_t tok = c[pos];
+      if (tok < 0) {
+        last_ = 0;
+        continue;
+      }
+      const int32_t cur = (int32_t)st_.size();
+      st_.push_back(State{-1, st_[last_].len + 1, pos, -1, pos, kEmptyKey, -1, kEmptyKey, -1, -1});
+      int32_t p = last_;
+      while (p >= 0 && go_state(p, tok) < 0) {
+        set_go_state(p, tok, cur);
+        p = st_[p].link;
+      }
+      if (p < 0) {
+        st_[cur].link = 0;
+      } else {
+        const int32_t q = go_state(p, tok);
+        if (st_[p].len + 1 == st_[q].len) {
+          st_[cur].link = q;
+        } else {
+          const int32_t clone = (int32_t)st_.size();
+          const State sq = st_[q];
+          st_.push_back(State{sq.link, st_[p].len + 1, sq.first_endpos, sq.prev_endpos, sq.last_endpos,
+                              sq.tok0, sq.to0, sq.tok1, sq.to1, -1});
+          if (sq.ov_head >= 0) {
+            for (int32_t e = sq.ov_head; e >= 0; e = ov_edges_[e].nxt) {
+              const int32_t etok = ov_edges_[e].tok;
+              const int32_t eto = ht_find(q, etok);
+              ht_insert_new(clone, etok, eto);
+              const int32_t ne = (int32_t)ov_edges_.size();
+              ov_edges_.push_back(OvEdge{etok, st_[clone].ov_head});
+              st_[clone].ov_head = ne;
+            }
+          }
+          while (p >= 0 && go_state(p, tok) == q) {
+            set_go_state(p, tok, clone);
+            p = st_[p].link;
+          }
+          st_[q].link = st_[cur].link = clone;
+        }
+      }
+      int32_t u = st_[cur].link;
+      for (int h = 0; u > 0 && h < kRecencyHops && st_[u].last_endpos != pos; ++h) {
+        if (st_[u].last_endpos >= 0) st_[u].prev_endpos = st_[u].last_endpos;
+        st_[u].last_endpos = pos;
+        u = st_[u].link;
+      }
+      last_ = cur;
+    }
+    n_ = n;
+    ++gen_;
+  }
+
+  void sync_cursor(Cursor& cur, const int32_t* tail, int tn) const {
+    cur.p = 0;
+    cur.l = 0;
+    cur.gen = gen_;
+    if (st_.size() <= 1 || tn <= 0) return;
+    const int kScan = std::min(tn, 128);
+    for (int i = tn - kScan; i < tn; ++i) step_cursor(cur, tail[i]);
+  }
+
+  void advance(Cursor& cur, int32_t tok, const int32_t* tail, int tn) const {
+    if (cur.gen != gen_) {
+      sync_cursor(cur, tail, tn);
+      return;
+    }
+    if (st_.size() <= 1) return;
+    step_cursor(cur, tok);
+  }
+
+  // Near-aware 3-anchor endpos lookup: among valid {last_endpos, prev_endpos, first_endpos} < below,
+  // prefers the closest forward continuation >= near (preserving locality down a file/code block),
+  // otherwise selects the most recent exact occurrence. O(1) per state, deterministic across all ranks.
+  int lookup_state(int32_t p, int l, int below, int* len, int near = -1) const {
+    *len = 0;
+    while (p > 0) {
+      const State& s = st_[p];
+      int best_fwd = -1, best_rec = -1;
+      const int32_t cands[3] = {s.last_endpos, s.prev_endpos, s.first_endpos};
+      for (int i = 0; i < 3; ++i) {
+        const int32_t e = cands[i];
+        if (e < 0 || e >= below || e + 1 >= n_) continue;
+        const int next_pos = e + 1;
+        if (next_pos > best_rec) best_rec = next_pos;
+        if (near >= 0 && next_pos >= near && (best_fwd < 0 || next_pos < best_fwd)) best_fwd = next_pos;
+      }
+      const int pick = best_fwd >= 0 ? best_fwd : best_rec;
+      if (pick >= 0) {
+        *len = std::min(l, s.len);
+        return pick;
+      }
+      p = s.link;
+      l = p >= 0 ? st_[p].len : 0;
+    }
+    return -1;
+  }
+
+  // O(1) lookup for self_gen (tail always ends with the corpus itself, so last_ is the exact SAM state!).
+  int lookup_self(int below, int* len, int near = -1) const {
+    if (st_.size() <= 1 || last_ <= 0) {
+      *len = 0;
+      return -1;
+    }
+    return lookup_state(last_, st_[last_].len, below, len, near);
+  }
+
+  // Longest suffix of tail[0..tn) present strictly before `below`; returns corpus index after match (or -1).
+  int find(const int32_t* tail, int tn, int below, int* len, int near = -1) const {
+    *len = 0;
+    if (st_.size() <= 1 || tn <= 0) return -1;
+    Cursor cur;
+    sync_cursor(cur, tail, tn);
+    return lookup_state(cur.p, cur.l, below, len, near);
+  }
+
+ private:
+  static uint64_t pack_key(int32_t p, int32_t tok) {
+    return ((uint64_t)(uint32_t)p << 32) | (uint32_t)tok;
+  }
+  static uint32_t hash64(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdull;
+    k ^= k >> 33;
+    return (uint32_t)k;
+  }
+  int32_t ht_find(int32_t p, int32_t tok) const {
+    if (ht_k_.empty()) return -1;
+    const uint64_t key = pack_key(p, tok);
+    const uint32_t mask = (uint32_t)ht_k_.size() - 1;
+    uint32_t idx = hash64(key) & mask;
+    while (true) {
+      const uint64_t k = ht_k_[idx];
+      if (k == key) return ht_v_[idx];
+      if (k == kEmptyPair) return -1;
+      idx = (idx + 1) & mask;
+    }
+  }
+  void ht_rehash(size_t ncap) {
+    std::vector<uint64_t> nk(ncap, kEmptyPair);
+    std::vector<int32_t> nv(ncap, -1);
+    const uint32_t mask = (uint32_t)ncap - 1;
+    for (size_t i = 0; i < ht_k_.size(); ++i) {
+      const uint64_t k = ht_k_[i];
+      if (k == kEmptyPair) continue;
+      uint32_t idx = hash64(k) & mask;
+      while (nk[idx] != kEmptyPair) idx = (idx + 1) & mask;
+      nk[idx] = k;
+      nv[idx] = ht_v_[i];
+    }
+    ht_k_.swap(nk);
+    ht_v_.swap(nv);
+  }
+  // Returns true if inserted new key, false if updated existing key.
+  bool ht_set(int32_t p, int32_t tok, int32_t to) {
+    if (ht_k_.empty() || (ht_cnt_ + 1) * 2 >= ht_k_.size()) ht_rehash(ht_k_.empty() ? 1024 : ht_k_.size() * 2);
+    const uint64_t key = pack_key(p, tok);
+    const uint32_t mask = (uint32_t)ht_k_.size() - 1;
+    uint32_t idx = hash64(key) & mask;
+    while (true) {
+      const uint64_t k = ht_k_[idx];
+      if (k == key) {
+        ht_v_[idx] = to;
+        return false;
+      }
+      if (k == kEmptyPair) {
+        ht_k_[idx] = key;
+        ht_v_[idx] = to;
+        ++ht_cnt_;
+        return true;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+  void ht_insert_new(int32_t p, int32_t tok, int32_t to) { ht_set(p, tok, to); }
+  void set_go_state(int32_t p, int32_t tok, int32_t to) {
+    State& s = st_[p];
+    if (s.tok0 == tok || s.tok0 == kEmptyKey) {
+      s.tok0 = tok;
+      s.to0 = to;
+      return;
+    }
+    if (s.tok1 == tok || s.tok1 == kEmptyKey) {
+      s.tok1 = tok;
+      s.to1 = to;
+      return;
+    }
+    if (ht_set(p, tok, to)) {
+      const int32_t ne = (int32_t)ov_edges_.size();
+      ov_edges_.push_back(OvEdge{tok, s.ov_head});
+      s.ov_head = ne;
+    }
+  }
+  void step_cursor(Cursor& cur, int32_t tok) const {
+    if (tok < 0) {
+      cur.p = 0;
+      cur.l = 0;
+      return;
+    }
+    int32_t p = cur.p, l = cur.l;
+    while (p >= 0 && go_state(p, tok) < 0) {
+      p = st_[p].link;
+      l = p >= 0 ? st_[p].len : 0;
+    }
+    if (p >= 0) {
+      cur.p = go_state(p, tok);
+      cur.l = l + 1;
+    } else {
+      cur.p = 0;
+      cur.l = 0;
+    }
+  }
+
+  std::vector<State> st_;
+  std::vector<OvEdge> ov_edges_;
+  std::vector<uint64_t> ht_k_;
+  std::vector<int32_t> ht_v_;
+  size_t ht_cnt_ = 0;
+  int32_t last_ = 0;
+  int n_ = 0;
+  uint32_t gen_ = 1;
+};
+
 // A corpus and its index; a session slot's prompt is kept between requests and extended when the new one starts
 // with the old one (an agent's next turn).
 struct CopyCorpus {
   std::vector<int32_t> c;
   CopyIndex ix;
+  CopySam sam;
   void set(const int32_t* t, int n) {
     size_t keep = c.size();
-    if (keep > (size_t)n || (keep && std::memcmp(c.data(), t, keep * 4) != 0)) keep = 0, c.clear(), ix.clear();
+    if (keep > (size_t)n || (keep && std::memcmp(c.data(), t, keep * 4) != 0)) keep = 0, c.clear(), ix.clear(), sam.clear();
     c.insert(c.end(), t + keep, t + n);
-    ix.extend(c.data(), n);
+    if (CopyKnobs::get().sam) sam.extend(c.data(), n);
+    else ix.extend(c.data(), n);
   }
 };
 
@@ -152,10 +443,12 @@ struct CopyCorpus {
 struct CopySrc {
   const CopyCorpus* prompt = nullptr;
   CopyCorpus pred;
+  CopyCorpus self_gen;        // Wave 2 (DSGB10_COPY_SELF): rolling generated tokens (captures <think>->answer & code repeats)
   std::vector<int32_t> tail;  // the last tokens of the sequence (kBack at most are read)
-  int src = -1, sp = -1;      // the copy: source (0 prompt, 1 prediction) and the index of the token predicted next
+  int src = -1, sp = -1;      // the copy: source (0 prompt, 1 prediction, 2 self_gen) and the index predicted next
   int mlen = 0;               // tokens in a row that matched behind it
-  int near[2] = {-1, -1};     // where the last copy of each source stood
+  int near[3] = {-1, -1, -1}; // where the last copy of each source stood
+  CopySam::Cursor cur_[2];    // O(1) incremental SAM cursors for static prompt (0) and pred (1)
   int width = 0;              // drafts of the next copy step
   int idle = 0;               // steps without a copy since the last one
   int fails = 0;              // copies in a row that were not accepted whole (CopyKnobs::backoff)
@@ -166,43 +459,99 @@ struct CopySrc {
   // run starts from (at position n); pr: the prediction's tokens (may be empty)
   void init(const CopyCorpus* p, const int32_t* hist, int n, int32_t first, const std::vector<int32_t>& pr) {
     prompt = p;
-    pred.c.clear(), pred.ix.clear();
+    pred.c.clear(), pred.ix.clear(), pred.sam.clear();
+    self_gen.c.clear(), self_gen.ix.clear(), self_gen.sam.clear();
     if (!pr.empty()) pred.set(pr.data(), (int)pr.size());
     const int t = std::min(n, (int)CopyIndex::kBack);
     tail.assign(hist + n - t, hist + n);
     src = sp = -1, mlen = 0, idle = 0, fails = 0;
-    near[0] = near[1] = -1;
+    near[0] = near[1] = near[2] = -1;
+    cur_[0] = CopySam::Cursor{};
+    cur_[1] = CopySam::Cursor{};
+    if (CopyKnobs::get().sam) {
+      if (prompt) prompt->sam.sync_cursor(cur_[0], tail.data(), (int)tail.size());
+      if (!pred.c.empty()) pred.sam.sync_cursor(cur_[1], tail.data(), (int)tail.size());
+    }
     width = CopyKnobs::get().n0;
     feed(first);
   }
-  const CopyCorpus* corpus(int s) const { return s == 1 ? &pred : prompt; }
+  const CopyCorpus* corpus(int s) const { return s == 1 ? &pred : (s == 2 ? &self_gen : prompt); }
   // a token the model wrote
   void feed(int32_t t) {
+    const bool use_self = CopyKnobs::get().self;
+    const int prev_self_n = (int)self_gen.c.size();
     tail.push_back(t);
     if (tail.size() > 4096) tail.erase(tail.begin(), tail.end() - CopyIndex::kBack);
+    bool cont = false;
     if (sp >= 0) {
       const CopyCorpus* c = corpus(src);
-      if (sp < (int)c->c.size() && c->c[sp] == t) {
+      const int lim = (src == 2) ? prev_self_n : (int)c->c.size();
+      if (sp < lim && c->c[sp] == t) {
         ++sp, ++mlen;
-        if (sp < (int)c->c.size() && c->c[sp] >= 0) return;  // the copy goes on
+        if (sp < lim && c->c[sp] >= 0) cont = true;  // the copy goes on
       }
+    }
+    const bool use_sam = CopyKnobs::get().sam;
+    const int n = (int)tail.size();
+    if (use_sam) {
+      if (prompt) prompt->sam.advance(cur_[0], t, tail.data(), n);
+      if (!pred.c.empty()) pred.sam.advance(cur_[1], t, tail.data(), n);
+    }
+    if (use_self) {
+      self_gen.c.push_back(t);
+      if (use_sam) self_gen.sam.extend(self_gen.c.data(), (int)self_gen.c.size());
+      else self_gen.ix.extend(self_gen.c.data(), (int)self_gen.c.size());
+    }
+    if (cont) {
+      // When a prompt match crosses min_match outside a local forward prompt rewrite, check if
+      // recent self_gen matches at least as long so revised <think>->answer / recent code wins.
+      const int min_match = CopyKnobs::get().match;
+      if (src == 0 && use_self && mlen == min_match) {
+        const bool prompt_local = (near[0] >= 0 && sp >= near[0] && sp - near[0] <= 256);
+        const int self_below = std::max(0, prev_self_n - CopyIndex::kGram);
+        if (!prompt_local && self_below >= CopyIndex::kGram) {
+          int l2 = 0;
+          const int g = use_sam ? self_gen.sam.lookup_self(self_below, &l2, near[2])
+                                : self_gen.ix.find(self_gen.c.data(), tail.data(), n, self_below, &l2, near[2]);
+          if (g >= 0 && l2 >= mlen) src = 2, sp = g, mlen = l2;
+        }
+      }
+      return;
     }
     if (sp >= 0) near[src] = sp;
     src = sp = -1, mlen = 0;
-    int l0 = 0, l1 = 0;
-    const int n = (int)tail.size();
-    const int a = prompt ? prompt->ix.find(prompt->c.data(), tail.data(), n, (int)prompt->c.size(), &l0, near[0]) : -1;
-    const int b = pred.c.empty() ? -1 : pred.ix.find(pred.c.data(), tail.data(), n, (int)pred.c.size(), &l1, near[1]);
-    if (b >= 0 && l1 >= l0) src = 1, sp = b, mlen = l1;  // equal matches: the prediction
-    else if (a >= 0) src = 0, sp = a, mlen = l0;
+    int l0 = 0, l1 = 0, l2 = 0;
+    const int self_below = std::max(0, prev_self_n - CopyIndex::kGram);
+    int a = -1, b = -1, g = -1;
+    if (use_sam) {
+      a = prompt ? prompt->sam.lookup_state(cur_[0].p, cur_[0].l, (int)prompt->c.size(), &l0, near[0]) : -1;
+      b = pred.c.empty() ? -1 : pred.sam.lookup_state(cur_[1].p, cur_[1].l, (int)pred.c.size(), &l1, near[1]);
+      g = (use_self && self_below >= CopyIndex::kGram) ? self_gen.sam.lookup_self(self_below, &l2, near[2]) : -1;
+    } else {
+      a = prompt ? prompt->ix.find(prompt->c.data(), tail.data(), n, (int)prompt->c.size(), &l0, near[0]) : -1;
+      b = pred.c.empty() ? -1 : pred.ix.find(pred.c.data(), tail.data(), n, (int)pred.c.size(), &l1, near[1]);
+      g = (use_self && self_below >= CopyIndex::kGram)
+              ? self_gen.ix.find(self_gen.c.data(), tail.data(), n, self_below, &l2, near[2])
+              : -1;
+    }
+    // Dual-horizon longest-suffix selection: longest exact match wins; on equal length >= match, prefer
+    // prediction > local forward prompt rewrite > recent self-gen output > prompt skeleton fallback.
+    const int min_match = CopyKnobs::get().match;
+    const bool prompt_local = (a >= 0 && near[0] >= 0 && a >= near[0] && a - near[0] <= 256);
+    int best_l = 0;
+    if (b >= 0 && l1 >= best_l) src = 1, sp = b, mlen = best_l = l1;
+    if (a >= 0 && l0 > best_l) src = 0, sp = a, mlen = best_l = l0;
+    if (g >= 0 && (l2 > best_l || (l2 == best_l && l2 >= min_match && src == 0 && !prompt_local)))
+      src = 2, sp = g, mlen = best_l = l2;
   }
   bool ready(int min_match) const { return sp >= 0 && mlen >= (min_match << (CopyKnobs::get().backoff ? std::min(fails, 3) : 0)); }
   // the tokens predicted next, at most cap of them: how many
   int window(int32_t* out, int cap) const {
     if (sp < 0) return 0;
     const CopyCorpus* c = corpus(src);
+    const int lim = (src == 2) ? std::max(0, (int)c->c.size() - 1) : (int)c->c.size();
     int n = 0;
-    for (; n < cap && sp + n < (int)c->c.size() && c->c[sp + n] >= 0; ++n) out[n] = c->c[sp + n];
+    for (; n < cap && sp + n < lim && c->c[sp + n] >= 0; ++n) out[n] = c->c[sp + n];
     return n;
   }
   // a copy step of `drafts` drafts ended with `accepted` of them accepted

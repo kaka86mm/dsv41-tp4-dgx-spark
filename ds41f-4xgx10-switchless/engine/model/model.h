@@ -255,11 +255,13 @@ class Model {
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
+  // Wave 1F: fire-and-forget asynchronous Engram RowCache prefetch (DSGB10_ENGRAM_PREFETCH=1, 0 KL delta).
+  void engram_prefetch_tokens(int slot, int pos0, const int32_t* tokens, int n);
   // Spin until step n's sample is in. The result stays valid until step n + ops::kOutSlots is launched.
   const SampleOut& wait(uint64_t n);
   // Rank 0's control word: every step's sampling reads it when it runs and hands it to every rank
   // (SampleOut::ctl), e.g. to stop a decode loop that runs ahead of the host on all ranks at once.
-  void set_ctl(uint64_t v, uint64_t hi = 0);
+  void set_ctl(uint64_t v, uint64_t hi = 0, uint64_t w2 = 0, uint64_t w3 = 0);
   // Prefill: positions [a, a + M) (M <= Options::prefill_rows) through every layer, with the tokens of
   // set_tokens(). Window snapshots (state_snap) of session `handle` at the positions `snaps`, all in
   // (a, a + M], are taken on the way. With sp the last row is sampled: returns its step number (wait()
@@ -343,6 +345,7 @@ class Model {
   size_t state_disk_capacity() const;
   size_t state_disk_bytes() const;  // the file's bytes in spilled sessions
   std::string state_disk_path() const;
+  void state_disk_drop_cache();
   void state_spill(int h);    // session h's state to the disk tier (freed without one: state_evicted)
   void state_unspill(int h);  // and back
   struct StateInfo {
@@ -357,6 +360,7 @@ class Model {
   size_t state_bytes() const;                  // device memory the store holds
   // Wait for everything queued.
   void drain();
+  std::string hang_diag() const;
 
   // launch + wait: sampled [R] (host) gets the chosen token of each row, the same everywhere.
   void step(const Ctl& c, int32_t* sampled, Sink* sink = nullptr);

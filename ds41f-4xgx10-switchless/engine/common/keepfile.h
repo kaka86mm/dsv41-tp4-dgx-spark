@@ -67,6 +67,7 @@ inline bool write_atomic(const std::string& path, const void* data, size_t n, st
     done += (size_t)r;
   }
   const bool ok = done == n && fsync(fd) == 0;
+  if (ok) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
   *why = ok ? "" : tmp + ": " + std::strerror(errno);
   close(fd);
   if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
@@ -90,6 +91,7 @@ inline bool read_private(const std::string& path, size_t max, std::vector<uint8_
   bool ok = private_file(fd, path, why) && fstat(fd, &s) == 0;
   if (ok && (size_t)s.st_size > max) *why = path + " is too large", ok = false;
   if (ok) {
+    posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
     out->resize((size_t)s.st_size);
     size_t done = 0;
     while (done < out->size()) {
@@ -99,6 +101,7 @@ inline bool read_private(const std::string& path, size_t max, std::vector<uint8_
       done += (size_t)r;
     }
     if (done != out->size()) *why = path + ": a short read", ok = false;
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
   }
   close(fd);
   return ok;

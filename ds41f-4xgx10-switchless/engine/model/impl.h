@@ -190,6 +190,12 @@ struct Model::Impl {
   // start under the router gate's GEMV: MODE 1 launches a no-op kernel between them. 0 / unset: today's launches.
   int gate_sep = 0, gate_sep_lo = 2, gate_sep_hi = 4;
   uint64_t n_done = 0;       // known finished
+  int last_R = 0, last_ctx = 0, last_graph = 0;
+  uint32_t last_flags = 0;
+  bool hang_tag_on = false;
+  uint32_t* hang_tag_h = nullptr;
+  uint32_t* hang_tag_d = nullptr;
+  void tag_gpu(cudaStream_t s, int idx, uint32_t val);
   uint64_t last_n = 0;       // the last step waited for
   cudaEvent_t ev_beg[ops::kOutSlots], ev_end[ops::kOutSlots];
   cudaEvent_t ev_pf[5];    // the last prefill chunk: begin, layers 0-19 done, replay done, head done, end
@@ -265,11 +271,13 @@ struct Model::Impl {
   // cross-rank threshold per step row, and the exact head kernel on the CTAs that the bound cannot exclude. The
   // sampler then finds the token the full head gives (cert_head, model.cu).
   struct Cert {
-    bool on = false, sampled = false, check = false, relax_ok = false;
+    bool on = false, sampled = false, check = false, relax_ok = false, wide = false;
     int force = 0;        // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
     float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
     const uint8_t *h8 = nullptr, *h8s = nullptr;  // the FP8 copy and its scales (dspark's)
-    float *B = nullptr, *clog = nullptr, *xn = nullptr, *logits2 = nullptr;
+    float *B = nullptr, *Bw8 = nullptr, *clog = nullptr, *xn = nullptr, *xd = nullptr, *htile = nullptr, *logits2 = nullptr;
+    dsk::CertWideRow* wrow = nullptr;
+    uint64_t *cand64 = nullptr, *mask2d = nullptr;
     comm::ArgMax *cand = nullptr, *gcand = nullptr;
     uint8_t* mask = nullptr;
     uint32_t* stats = nullptr;  // steps, rows checked, mismatches, surviving CTAs (sum), max ratio bits, max CTAs, forced
@@ -277,6 +285,7 @@ struct Model::Impl {
   bool cert_cap = false;  // capturing a certified body
   void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s);
   void cert_head(int R);
+  void cert_head_wide(int R);
 
   Impl(int r, const Options& op);
   ~Impl();
@@ -360,6 +369,7 @@ struct Model::Impl {
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
   void ffn_p(int L, int M);
+  void last_layer_m1_p(int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
   void wave_probe(int L, int a, int M);
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
   void ring_copy(int L, int p0, int p1, int base, bool to_lin);
@@ -385,6 +395,7 @@ struct Model::Impl {
   void state_disk(const std::string& base, size_t bytes, size_t staging, bool reuse, uint64_t run_id);
   void state_keep(uint64_t gen);
   size_t disk_take(int h, size_t bytes);  // room in the disk tier's file for session h (dropping), or kNone
+  void state_disk_drop_cache();
   void state_spill(int h);
   void state_unspill(int h);
   void state_save(int h, int from, int to);
@@ -423,6 +434,7 @@ struct Model::Impl {
   uint64_t launch_spec_batch(const SpecBatch& b);
   uint64_t launch_verify_batch(const SpecBatch& b);
   void engram_late_rows(int R, const int32_t* tok, const int32_t* pos, const int32_t* slot);
+  void engram_prefetch_tokens(int slot, int pos0, const int32_t* tok, int n);
 };
 
 }  // namespace model

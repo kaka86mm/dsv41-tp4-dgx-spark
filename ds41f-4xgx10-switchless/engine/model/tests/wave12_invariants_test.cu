@@ -245,8 +245,11 @@ void test_wide_buckets_and_scheduling_invariants() {
     const int br = model::ops::spec_body_rows(R);
     check(br >= R && br <= model::kMaxRows, "spec_body_rows(R) in [R, kMaxRows]");
     const int G = (R + 15) / 16;
-    check(G <= 40, "gemm_bf16x_head G <= 40 covers full R <= 640");
-    const int bm = (R <= 192 ? 16 : R <= 320 ? 32 : 64);
+    check(G <= 64, "mask2d 64-bit group mask covers full R <= 1024");
+    const int m0 = R <= 640 ? R : (((R + 1) / 2 + 15) & ~15);
+    const int m1 = R <= 640 ? 0 : (R - m0);
+    check((m0 + 15) / 16 <= 40 && (m1 + 15) / 16 <= 40, "gemm_bf16x_head zero-spill balanced chunks stay <= 40 groups");
+    const int bm = (R <= 96 ? 16 : R <= 160 ? 32 : 64);
     check(bm == 16 || bm == 32 || bm == 64, "adaptive WIDE_MOE_BM valid tile_rows");
     check(64 % bm == 0, "adaptive WIDE_MOE_BM divides 64");
   }
@@ -263,7 +266,7 @@ void test_wide_buckets_and_scheduling_invariants() {
     check(cur >= 1 && cur <= 5 && cur <= prev, "WideNd schedule monotone non-increasing in [1, def_nd]");
     prev = cur;
   }
-  std::printf("PASS [3/3]: Wide buckets (R=1..%d), gemm_bf16x_head G<=40, adaptive BM, and WideNd invariants\n",
+  std::printf("PASS [3/3]: Wide buckets (R=1..%d), gemm_bf16x_head balanced G<=40/mask2d G<=64, adaptive BM, and WideNd invariants\n",
               model::kMaxRows);
 }
 

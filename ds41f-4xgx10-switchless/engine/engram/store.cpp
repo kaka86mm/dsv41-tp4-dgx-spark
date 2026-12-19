@@ -104,13 +104,44 @@ struct Store::Impl {
   struct Miss {
     uint64_t key = kNoKey;
     uint32_t waiters = kNone;  // head of the waiter list
-    uint32_t next = kNone;     // pending FIFO link
+    uint32_t next = kNone;     // pending FIFO link (pend or pf_pend)
+    uint32_t prev = kNone;     // doubly-linked back pointer while in pf_pend (O(1) demand promotion)
+    uint8_t in_pf_pend = 0;    // 1 while queued in pf_pend (not yet issued)
+    uint8_t is_demand = 0;     // 1 once owned or joined by a demand request
   };
   std::vector<Miss> misses;
   std::vector<uint32_t> free_misses;
   uint32_t pend_head = kNone, pend_tail = kNone;
+  uint32_t pf_pend_head = kNone, pf_pend_tail = kNone;
+  uint32_t pf_pend_cnt = 0, pf_promoted = 0;
   SlotTable inflight;  // key -> miss
   uint32_t n_inflight_reads = 0;
+  uint32_t n_demand_inflight = 0;
+
+  void push_pend(uint32_t mi) {
+    Miss& m = misses[mi];
+    m.next = kNone;
+    m.prev = kNone;
+    if (pend_tail == kNone) pend_head = mi;
+    else misses[pend_tail].next = mi;
+    pend_tail = mi;
+  }
+  void unlink_pf_pend(uint32_t mi) {
+    Miss& m = misses[mi];
+    const uint32_t pr = m.prev, nx = m.next;
+    if (pr != kNone) misses[pr].next = nx;
+    else pf_pend_head = nx;
+    if (nx != kNone) misses[nx].prev = pr;
+    else pf_pend_tail = pr;
+    m.prev = m.next = kNone;
+    m.in_pf_pend = 0;
+    --pf_pend_cnt;
+  }
+
+  // Lock-free SPSC lookahead prefetch ring of (layer << 32) | row keys (control thread -> worker).
+  static constexpr uint32_t kPfQ = 65536;
+  std::vector<uint64_t> pf_q;
+  std::atomic<uint32_t> pf_tail{0}, pf_head{0};
 
   struct Waiter {
     uint8_t* dest;
@@ -140,7 +171,7 @@ struct Store::Impl {
   std::thread worker;
 
   std::atomic<uint64_t> st_requests{0}, st_lookups{0}, st_hits{0}, st_joined{0}, st_reads{0}, st_bytes{0},
-      st_evictions{0}, st_pads{0};
+      st_evictions{0}, st_pads{0}, st_pf_sub{0}, st_pf_hits{0}, st_pf_dedup{0}, st_pf_issued{0};
 
   Impl(const StoreConfig& c, const HashMap& m) : cfg(c), sp(Split::of(m)) {
     for (int l = 0; l < kLayers; l++) table_rows[l] = m.num_embeddings[l];
@@ -162,6 +193,7 @@ struct Store::Impl {
     inflight.init(max_miss * 2);
     waiters.resize(max_wait);
     for (size_t i = max_wait; i-- > 0;) free_waiters.push_back(uint32_t(i));
+    pf_q.resize(kPfQ);
     cache.init(cfg.cache_bytes);
     worker = std::thread([this] { run(); });
   }
@@ -235,6 +267,29 @@ struct Store::Impl {
     q_tail.store(t + 1, std::memory_order_seq_cst);
     if (sleeping.load(std::memory_order_seq_cst)) wake();
   }
+  void prefetch(int layer, const uint32_t* ids, int n_pos) {
+    if (layer < 0 || layer >= kLayers || !ids || n_pos <= 0 || !cfg.cache_bytes) return;
+    uint32_t t = pf_tail.load(std::memory_order_relaxed);
+    const uint32_t h = pf_head.load(std::memory_order_acquire);
+    uint64_t pushed = 0;
+    for (int p = 0; p < n_pos; ++p) {
+      const uint32_t* row_ids = ids + (size_t(p) * kLayers + layer) * kCols;
+      for (int c = 0; c < kCols; ++c) {
+        const uint32_t row = row_ids[c];
+        if (cfg.rank >= 0 && sp.owner(layer, row) != cfg.rank) continue;
+        if (t - h >= kPfQ) goto pf_done;
+        pf_q[t & (kPfQ - 1)] = key_of(layer, row);
+        ++t;
+        ++pushed;
+      }
+    }
+  pf_done:
+    if (pushed) {
+      st_pf_sub.fetch_add(pushed, std::memory_order_relaxed);
+      pf_tail.store(t, std::memory_order_seq_cst);
+      if (sleeping.load(std::memory_order_seq_cst)) wake();
+    }
+  }
   void wake() {
     futex_word.fetch_add(1, std::memory_order_seq_cst);
     syscall(SYS_futex, &futex_word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
@@ -288,11 +343,22 @@ struct Store::Impl {
               m.key = key;
               m.waiters = kNone;
               m.next = kNone;
+              m.prev = kNone;
+              m.in_pf_pend = 0;
+              m.is_demand = 1;
               inflight.insert(key, mi);
-              if (pend_tail == kNone) pend_head = mi;
-              else misses[pend_tail].next = mi;
-              pend_tail = mi;
+              push_pend(mi);
             } else {
+              if (misses[mi].in_pf_pend) {
+                // O(1) demand promotion: unlink from pf_pend immediately so earlier prefetches cannot head-of-line block
+                unlink_pf_pend(mi);
+                ++pf_promoted;
+                misses[mi].is_demand = 1;
+                push_pend(mi);
+              } else if (!misses[mi].is_demand) {
+                misses[mi].is_demand = 1;
+                ++n_demand_inflight;
+              }
               joined++;
             }
             const uint32_t wi = free_waiters.back();
@@ -326,13 +392,62 @@ struct Store::Impl {
     q_head.store(h, std::memory_order_release);
   }
 
-  // Starts reads for pending misses while slots are free. Returns true if any were queued.
+  // Drains lookahead prefetch keys into pf_pend ONLY when no unscanned demand requests wait.
+  bool scan_prefetch() {
+    if (q_scan != q_tail.load(std::memory_order_acquire)) return false;
+    const uint32_t tail = pf_tail.load(std::memory_order_acquire);
+    uint32_t h = pf_head.load(std::memory_order_relaxed);
+    if (h == tail) return false;
+    const uint32_t max_pf_pend = uint32_t(qd) * 2;
+    if (pf_pend_cnt >= max_pf_pend || free_misses.size() <= 256) return false;
+    bool did = false;
+    uint64_t hits = 0, dedup = 0;
+    for (int step = 0; step < 256 && h != tail && pf_pend_cnt < max_pf_pend && free_misses.size() > 256; ++step) {
+      const uint64_t key = pf_q[h & (kPfQ - 1)];
+      ++h;
+      did = true;
+      if (cache.find(key)) { ++hits; continue; }
+      if (inflight.find(key, [this](uint32_t i) { return misses[i].key; }) != kNone) { ++dedup; continue; }
+      const uint32_t mi = free_misses.back();
+      free_misses.pop_back();
+      Miss& m = misses[mi];
+      m.key = key;
+      m.waiters = kNone;
+      m.next = kNone;
+      m.prev = pf_pend_tail;
+      m.in_pf_pend = 1;
+      m.is_demand = 0;
+      inflight.insert(key, mi);
+      if (pf_pend_tail == kNone) pf_pend_head = mi;
+      else misses[pf_pend_tail].next = mi;
+      pf_pend_tail = mi;
+      ++pf_pend_cnt;
+    }
+    pf_head.store(h, std::memory_order_release);
+    if (hits) st_pf_hits.fetch_add(hits, std::memory_order_relaxed);
+    if (dedup) st_pf_dedup.fetch_add(dedup, std::memory_order_relaxed);
+    return did;
+  }
+
+  // Starts reads for pending misses while slots are free (strict demand priority over prefetch).
   bool issue() {
     bool did = false;
-    while (pend_head != kNone && !free_slots.empty()) {
-      const uint32_t mi = pend_head;
-      pend_head = misses[mi].next;
-      if (pend_head == kNone) pend_tail = kNone;
+    const size_t reserve = std::min<size_t>(16, std::max<size_t>(1, size_t(qd) / 4));
+    while (!free_slots.empty()) {
+      uint32_t mi = kNone;
+      if (pend_head != kNone) {
+        mi = pend_head;
+        pend_head = misses[mi].next;
+        if (pend_head == kNone) pend_tail = kNone;
+        misses[mi].next = kNone;
+        if (misses[mi].is_demand) ++n_demand_inflight;
+      } else if (pf_pend_head != kNone && free_slots.size() > reserve) {
+        mi = pf_pend_head;
+        unlink_pf_pend(mi);
+        st_pf_issued.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        break;
+      }
       const uint32_t si = free_slots.back();
       free_slots.pop_back();
       Slot& s = slots[si];
@@ -367,7 +482,7 @@ struct Store::Impl {
     // With nothing more to issue, round the reads outstanding up to a multiple of read_batch, so the
     // last completion trips the SSD's interrupt threshold instead of its timer. While misses are
     // still pending (deep prefill queues) completions keep coming and no padding is needed.
-    if (cfg.read_batch > 1 && pend_head == kNone)
+    if (cfg.read_batch > 1 && n_demand_inflight > 0 && pend_head == kNone)
       while (unseen % unsigned(cfg.read_batch) && discard_read(kPad)) st_pads.fetch_add(1, std::memory_order_relaxed);
     last_io = now_ns();
     return true;
@@ -437,6 +552,10 @@ struct Store::Impl {
       free_waiters.push_back(wi);
       wi = w.next;
     }
+    if (m.is_demand) {
+      m.is_demand = 0;
+      --n_demand_inflight;
+    }
     inflight.erase(m.key, [this](uint32_t i) { return misses[i].key; });
     m.key = kNoKey;
     free_misses.push_back(s.miss);
@@ -458,7 +577,9 @@ struct Store::Impl {
     uint64_t last = now_ns();
     last_io = last;
     for (;;) {
-      bool did = scan();
+      bool did = reap();
+      did |= scan();
+      if (!did) did = scan_prefetch();
       if (issue()) {
         ring->submit();
         did = true;
@@ -469,8 +590,9 @@ struct Store::Impl {
         continue;
       }
       if (stop.load(std::memory_order_relaxed)) break;
-      if (clear_state.load(std::memory_order_acquire) == 1 && n_inflight_reads == 0 &&
+      if (clear_state.load(std::memory_order_acquire) == 1 && n_inflight_reads == 0 && pf_pend_head == kNone &&
           q_head.load(std::memory_order_relaxed) == q_tail.load(std::memory_order_acquire)) {
+        pf_head.store(pf_tail.load(std::memory_order_acquire), std::memory_order_release);
         cache.clear();
         clear_state.store(2, std::memory_order_release);
         continue;
@@ -496,8 +618,9 @@ struct Store::Impl {
       }
       const uint32_t v = futex_word.load(std::memory_order_seq_cst);
       sleeping.store(true, std::memory_order_seq_cst);
-      if (q_tail.load(std::memory_order_seq_cst) == q_scan && !stop.load(std::memory_order_seq_cst) &&
-          clear_state.load(std::memory_order_seq_cst) != 1)
+      if (q_tail.load(std::memory_order_seq_cst) == q_scan &&
+          pf_tail.load(std::memory_order_seq_cst) == pf_head.load(std::memory_order_relaxed) &&
+          !stop.load(std::memory_order_seq_cst) && clear_state.load(std::memory_order_seq_cst) != 1)
         syscall(SYS_futex, &futex_word, FUTEX_WAIT_PRIVATE, v, top, nullptr, 0);
       sleeping.store(false, std::memory_order_seq_cst);
       // `last` stays: a request that woke us counts as work on the next pass, a timeout does not
@@ -508,7 +631,21 @@ struct Store::Impl {
 Store::Store(const StoreConfig& cfg, const HashMap& map) : impl_(std::make_unique<Impl>(cfg, map)) {}
 Store::~Store() = default;
 void Store::submit(const Request& r) { impl_->submit(r); }
+void Store::prefetch(int layer, const uint32_t* ids, int n_pos) { impl_->prefetch(layer, ids, n_pos); }
 const Split& Store::split() const { return impl_->sp; }
+
+
+std::string Store::debug_str() const {
+  char buf[384];
+  std::snprintf(buf, sizeof(buf),
+                "engram: q=%u/%u/%u pf_q=%u/%u inflight=%u pend=%d pf_pend=%u pf_prom=%u free_slots=%zu free_miss=%zu sleep=%d",
+                impl_->q_head.load(std::memory_order_relaxed), impl_->q_scan,
+                impl_->q_tail.load(std::memory_order_relaxed),
+                impl_->pf_head.load(std::memory_order_relaxed), impl_->pf_tail.load(std::memory_order_relaxed),
+                impl_->n_inflight_reads, impl_->pend_head != kNone ? 1 : 0, impl_->pf_pend_cnt, impl_->pf_promoted,
+                impl_->free_slots.size(), impl_->free_misses.size(), impl_->sleeping.load(std::memory_order_relaxed) ? 1 : 0);
+  return std::string(buf);
+}
 
 StoreStats Store::stats() const {
   StoreStats s;
@@ -520,6 +657,10 @@ StoreStats Store::stats() const {
   s.read_bytes = impl_->st_bytes.load(std::memory_order_relaxed);
   s.evictions = impl_->st_evictions.load(std::memory_order_relaxed);
   s.pad_reads = impl_->st_pads.load(std::memory_order_relaxed);
+  s.pf_submitted = impl_->st_pf_sub.load(std::memory_order_relaxed);
+  s.pf_hits = impl_->st_pf_hits.load(std::memory_order_relaxed);
+  s.pf_dedup = impl_->st_pf_dedup.load(std::memory_order_relaxed);
+  s.pf_issued = impl_->st_pf_issued.load(std::memory_order_relaxed);
   return s;
 }
 

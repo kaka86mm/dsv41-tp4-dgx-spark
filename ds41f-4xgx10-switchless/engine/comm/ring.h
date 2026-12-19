@@ -137,6 +137,9 @@ class Ring {
   // Host-side helpers over the bootstrap sockets (setup and tests only, ~100 µs).
   void barrier();
   void allgather_host(const void* mine, void* all, size_t n);  // all = 4 × n bytes, rank order
+  // 2-hop pipelined broadcast from rank 0 over the bootstrap sockets (0 -> {1->2, 3}); zero extra copies.
+  void bcast_host(void* data, size_t nbytes);
+  void bcast_host_send(const void* data, size_t nbytes);       // rank 0 const-buffer overload
 
  private:
   struct Impl;

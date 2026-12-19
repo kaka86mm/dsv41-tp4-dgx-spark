@@ -106,6 +106,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <csignal>
+#include <execinfo.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -286,7 +289,9 @@ struct Args {
   int top_k = 0;
   uint32_t seed = 1;
   std::string socket = "/tmp/dsgb10-engine.sock";
-  double session_gib = 12, session_margin_gib = 2;
+  double session_gib = 12, store_ram_gib = 4, session_margin_gib = 6.5, store_min_avail_gib = 6.0;
+  size_t store_max_hist_mib = 256;
+  bool session_gib_set = false, store_ram_gib_set = false, session_margin_set = false, store_min_avail_set = false;
   double disk_gib = 32;  // serve: the store's disk tier (0: none)
   std::string disk_dir;  // its directory (default: the fleet's RANK<r>_SPILL)
   std::string disk_tag;  // its files' tag: rank<r>.<tag>.spill (none: rank<r>.spill)
@@ -376,8 +381,11 @@ Args parse(int argc, char** argv) {
     else if (s == "--top-p") a.top_p = std::atof(val().c_str());
     else if (s == "--top-k") a.top_k = std::atoi(val().c_str());
     else if (s == "--socket") a.socket = val();
-    else if (s == "--session-gib") a.session_gib = std::atof(val().c_str());
-    else if (s == "--session-margin-gib") a.session_margin_gib = std::atof(val().c_str());
+    else if (s == "--session-gib") a.session_gib = std::atof(val().c_str()), a.session_gib_set = true;
+    else if (s == "--store-ram-gib") a.store_ram_gib = std::atof(val().c_str()), a.store_ram_gib_set = true;
+    else if (s == "--session-margin-gib") a.session_margin_gib = std::atof(val().c_str()), a.session_margin_set = true;
+    else if (s == "--store-min-avail-gib") a.store_min_avail_gib = std::atof(val().c_str()), a.store_min_avail_set = true;
+    else if (s == "--store-max-hist-mib") a.store_max_hist_mib = (size_t)std::strtoull(val().c_str(), nullptr, 10);
     else if (s == "--disk-gib") a.disk_gib = std::atof(val().c_str());
     else if (s == "--disk-dir") a.disk_dir = val();
     else if (s == "--disk-tag") a.disk_tag = val();
@@ -450,7 +458,20 @@ Args parse(int argc, char** argv) {
   if (!a.prefill_rows) a.prefill_rows = a.mode == "serve" && !a.exact ? 8192 : 4096;
   if (a.disk_tag.size() > 32 || a.disk_tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos)
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
+  if (!a.store_ram_gib_set)
+    if (const char* e = std::getenv("DSGB10_STORE_RAM_GIB"); e && *e)
+      a.store_ram_gib = std::atof(e), a.store_ram_gib_set = true;
+  if (!a.session_margin_set)
+    if (const char* e = std::getenv("DSGB10_SESSION_MARGIN_GIB"); e && *e)
+      a.session_margin_gib = std::atof(e), a.session_margin_set = true;
+  if (!a.store_min_avail_set)
+    if (const char* e = std::getenv("DSGB10_STORE_MIN_AVAIL_GIB"); e && *e)
+      a.store_min_avail_gib = std::atof(e), a.store_min_avail_set = true;
+  if (const char* e = std::getenv("DSGB10_STORE_MAX_HIST_MIB"); e && *e)
+    a.store_max_hist_mib = (size_t)std::strtoull(e, nullptr, 10);
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
+  if (a.store_ram_gib < 0 || a.session_gib < 0 || a.session_margin_gib < 0 || a.store_min_avail_gib < 0)
+    die("--store-ram-gib, --session-gib, --session-margin-gib and --store-min-avail-gib must be >= 0");
   if (a.slice < 0) die("--slice must be >= 0");
   // this box's rank and files: the fleet file's, unless given
   const comm::Fleet& fl = comm::fleet(a.fleet);
@@ -574,7 +595,19 @@ void mem_report(int rank, const char* when) {
 
 }  // namespace
 
+static void crash_handler(int sig) {
+  void* bt[48];
+  int n = backtrace(bt, 48);
+  const char msg[] = "\n=== FATAL SIGNAL BACKTRACE ===\n";
+  (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+  backtrace_symbols_fd(bt, n, STDERR_FILENO);
+  _exit(128 + sig);
+}
+
 int main(int argc, char** argv) {
+  signal(SIGSEGV, crash_handler);
+  signal(SIGBUS, crash_handler);
+  signal(SIGABRT, crash_handler);
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const Args a = parse(argc, argv);
   const double t0 = now_s();
@@ -732,6 +765,9 @@ int main(int argc, char** argv) {
       std::filesystem::remove(disk_base + ".index", ec);
       std::filesystem::remove(disk_base + ".index.new", ec);
     }
+    const double ram_cap_gib = a.store_ram_gib_set
+                                   ? (a.session_gib_set ? std::min(a.session_gib, a.store_ram_gib) : a.store_ram_gib)
+                                   : (a.session_gib_set ? a.session_gib : std::min(a.session_gib, a.store_ram_gib));
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
@@ -740,12 +776,12 @@ int main(int argc, char** argv) {
                               std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0)};
     uint64_t all[4][3];
     ring.allgather_host(mine, all, sizeof mine);
-    uint64_t pool = (uint64_t)(a.session_gib * gib);
+    uint64_t pool = (uint64_t)(ram_cap_gib * gib);
     for (const auto& r : all) pool = std::min(pool, r[2]);
     m.state_reserve(pool);
     if (a.rank == 0) {
-      std::printf("session store: %.2f GiB on every rank (at most %.1f; free device / available host memory before "
-                  "it, ranks 0-3:", m.state_capacity() / gib, a.session_gib);
+      std::printf("session store: %.2f GiB on every rank (cap %.1f; free device / available host memory before "
+                  "it, ranks 0-3:", m.state_capacity() / gib, ram_cap_gib);
       for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
       std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
     }
@@ -770,7 +806,12 @@ int main(int argc, char** argv) {
     so.snap_every = a.snap_every;
     so.slice = a.slice;
     so.snap_thin = !a.snap_all;
-    so.budget = (size_t)(a.session_gib * 1073741824.0);
+    const double serve_cap_gib = a.store_ram_gib_set
+                                     ? (a.session_gib_set ? std::min(a.session_gib, a.store_ram_gib) : a.store_ram_gib)
+                                     : (a.session_gib_set ? a.session_gib : std::min(a.session_gib, a.store_ram_gib));
+    so.budget = (size_t)(serve_cap_gib * 1073741824.0);
+    so.min_avail_bytes = (size_t)(a.store_min_avail_gib * 1073741824.0);
+    so.max_hist_bytes = a.store_max_hist_mib << 20;
     so.keep_index = disk_dir + "/server" + disk_tag + ".index";
     so.keep_bytes = std::min(m.state_disk_capacity(), (size_t)(a.keep_gib * 1073741824.0));  // none without a file
     so.keep_age_s = a.keep_days * 86400;

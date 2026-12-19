@@ -17,12 +17,12 @@ constexpr int kVocabPart = kVocab / kRanks;  // 32320 head rows per rank
 // rows (<= kMaxSessRows), or several sessions' runs of consecutive rows (Model::launch_batch) up to 16. The
 // step buffers, the StepIn / SampleOut rings, the sampler's grid and the graphs are sized by it; a graph is
 // captured on first use, so unused row counts cost nothing.
-constexpr int kMaxRows = 640;
+constexpr int kMaxRows = 896;
 // wide64 (docs/wide64.md): steps of 1..kDecodeRows rows run the decode kernels as before (bit for bit); steps of
 // kDecodeRows + 1 .. kMaxRows rows (several sessions' rows, launch_batch) run the wide body: the dense projections as
 // prefill GEMMs, the MoE as moe_prefill, the attention side in groups of kDecodeRows rows.
 constexpr int kDecodeRows = 16;
-constexpr int kMaxSlots = 126;              // session slots (Options::slots): live sessions' states, at most (Wave 11E)
+constexpr int kMaxSlots = 224;              // session slots (Options::slots): live sessions' states, at most (Wave 1F)
 // Rows of one session in a step, at most, whatever kMaxRows is: the attention kernels' contract for a
 // step's slot table. attn::decode_prep's fused compressor emit and carry race across CTAs at 16 rows of
 // one session (the step runs kv_write and compressor_emit, safe at 16, but the contract holds for any
@@ -35,8 +35,8 @@ constexpr int kMaxSpecEnts = 8;
 // Physical session units (Options::big_slots): a slot of the full context is kUnitMul units of the small
 // slots' size laid end to end, so every kernel's slot * stride addressing stays uniform (a slot table holds
 // units, the server's slots stay logical: cancel bits, Cmd::live).
-constexpr int kMaxUnits = 144;
-constexpr int kUnitMul = 16;
+constexpr int kMaxUnits = 256;
+constexpr int kUnitMul = 32;
 
 // attention, per rank
 constexpr int kQLora = 1280, kQaPart = kQLora / kRanks;  // wq_a: 320 rows per rank

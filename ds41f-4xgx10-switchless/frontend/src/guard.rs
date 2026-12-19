@@ -12,6 +12,15 @@ impl StopMatcher {
         StopMatcher { stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), buf: String::new() }
     }
 
+    /// Zero-allocation fast path when no stop strings are configured; borrows `s` directly.
+    pub fn push_cow<'a>(&mut self, s: &'a str) -> (std::borrow::Cow<'a, str>, bool) {
+        if self.stops.is_empty() {
+            return (std::borrow::Cow::Borrowed(s), false);
+        }
+        let (out, hit) = self.push(s);
+        (std::borrow::Cow::Owned(out), hit)
+    }
+
     /// Text that can be passed on, and whether a stop string ended it.
     pub fn push(&mut self, s: &str) -> (String, bool) {
         if self.stops.is_empty() {
@@ -93,21 +102,35 @@ impl LoopGuard {
             }
         }
         if self.ngram > 0 && self.repeats > 0 {
+            let last = ids[n - 1];
             let max_p = self.ngram_max.max(self.ngram).min(n / self.repeats);
             for period in self.ngram..=max_p {
+                if ids[n - 1 - period] != last {
+                    continue;
+                }
                 let unit = &ids[n - period..];
                 if (1..self.repeats).all(|r| &ids[n - (r + 1) * period..n - r * period] == unit) {
                     return Some(n - (self.repeats - 1) * period);
                 }
             }
         }
-        if self.line_repeats > 0 && self.line_min > 0 {
-            let lines: Vec<&str> =
-                tail_text.split(is_line_break).filter(|l| !l.trim_matches(py_space).is_empty()).map(|l| l.trim_end_matches(py_space)).collect();
-            if lines.len() >= self.line_repeats {
-                let last = lines[lines.len() - 1];
-                if last.chars().count() >= self.line_min && lines[lines.len() - self.line_repeats..].iter().all(|l| *l == last) {
-                    return Some(n);
+        if self.line_repeats > 0 && self.line_min > 0 && !tail_text.is_empty() {
+            let mut it = tail_text
+                .rsplit(is_line_break)
+                .map(|l| l.trim_end_matches(py_space))
+                .filter(|l| !l.trim_matches(py_space).is_empty());
+            if let Some(last) = it.next() {
+                if last.len() >= self.line_min && last.chars().count() >= self.line_min {
+                    let mut count = 1usize;
+                    while count < self.line_repeats {
+                        match it.next() {
+                            Some(l) if l == last => count += 1,
+                            _ => break,
+                        }
+                    }
+                    if count == self.line_repeats {
+                        return Some(n);
+                    }
                 }
             }
         }

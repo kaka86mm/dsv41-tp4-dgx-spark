@@ -50,6 +50,8 @@ class SpillFile {
   void sync();
   // The file stays when this is destroyed: a planned stop kept sessions in it.
   void keep() { keep_ = true; }
+  // Drop any clean page-cache pages backed by this spill file (syncing first if buffered).
+  void drop_cache();
   // `bytes` of the file at `off` to device memory at dst, queued on st (the read itself is done when
   // this returns; its buffer is read again only after the copy).
   void read(void* dst, size_t bytes, size_t off, cudaStream_t st);
@@ -60,6 +62,7 @@ class SpillFile {
   const std::string& path() const { return path_; }
   size_t size() const { return size_; }
   bool direct() const { return direct_; }
+  int fd() const { return fd_; }
 
  private:
   struct Job {

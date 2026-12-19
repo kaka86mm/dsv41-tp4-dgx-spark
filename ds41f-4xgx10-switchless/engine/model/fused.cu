@@ -49,6 +49,58 @@ struct ArShape {
 template <int N>
 using BfVec = std::conditional_t<N == 8, uint4, uint2>;  // N bf16 values
 
+template <bool kLdCg>
+__device__ __forceinline__ void hc_post_pre_u2(uint2 sv2, int r, int d0, const uint16_t* __restrict__ res,
+                                            const float* __restrict__ post, const float* __restrict__ comb,
+                                            const float* __restrict__ pre, uint16_t* __restrict__ stream,
+                                            uint16_t* __restrict__ yraw) {
+  const uint2 x0v = *reinterpret_cast<const uint2*>(res + (size_t)r * kHcDim + (size_t)0 * kDim + d0);
+  const uint2 x1v = *reinterpret_cast<const uint2*>(res + (size_t)r * kHcDim + (size_t)1 * kDim + d0);
+  const uint2 x2v = *reinterpret_cast<const uint2*>(res + (size_t)r * kHcDim + (size_t)2 * kDim + d0);
+  const uint2 x3v = *reinterpret_cast<const uint2*>(res + (size_t)r * kHcDim + (size_t)3 * kDim + d0);
+  float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+  uint16_t* so = stream + (size_t)r * kHcDim;
+  const float* cb_r = comb + r * kHc * kHc;
+  const float v0 = bf2f((uint16_t)(sv2.x & 0xffffu));
+  const float v1 = bf2f((uint16_t)(sv2.x >> 16));
+  const float v2 = bf2f((uint16_t)(sv2.y & 0xffffu));
+  const float v3 = bf2f((uint16_t)(sv2.y >> 16));
+#pragma unroll 1
+  for (int c = 0; c < kHc; ++c) {
+    const float poc = kLdCg ? __ldcg(post + r * kHc + c) : post[r * kHc + c];
+    const float c0 = kLdCg ? __ldcg(cb_r + c) : cb_r[c];
+    const float c1 = kLdCg ? __ldcg(cb_r + 4 + c) : cb_r[4 + c];
+    const float c2 = kLdCg ? __ldcg(cb_r + 8 + c) : cb_r[8 + c];
+    const float c3 = kLdCg ? __ldcg(cb_r + 12 + c) : cb_r[12 + c];
+    const float prc = yraw ? (kLdCg ? __ldcg(pre + r * kHc + c) : pre[r * kHc + c]) : 0.f;
+    auto one = [&](uint16_t u0, uint16_t u1, uint16_t u2, uint16_t u3, float vm) -> uint16_t {
+      float a = __fadd_rn(__fmul_rn(c0, bf2f(u0)), __fmul_rn(c1, bf2f(u1)));
+      a = __fadd_rn(a, __fmul_rn(c2, bf2f(u2)));
+      a = __fadd_rn(a, __fmul_rn(c3, bf2f(u3)));
+      return f2bf(__fadd_rn(__fmul_rn(poc, vm), a));
+    };
+    const uint16_t y0 = one((uint16_t)x0v.x, (uint16_t)x1v.x, (uint16_t)x2v.x, (uint16_t)x3v.x, v0);
+    const uint16_t y1 = one((uint16_t)(x0v.x >> 16), (uint16_t)(x1v.x >> 16), (uint16_t)(x2v.x >> 16), (uint16_t)(x3v.x >> 16), v1);
+    const uint16_t y2 = one((uint16_t)x0v.y, (uint16_t)x1v.y, (uint16_t)x2v.y, (uint16_t)x3v.y, v2);
+    const uint16_t y3 = one((uint16_t)(x0v.y >> 16), (uint16_t)(x1v.y >> 16), (uint16_t)(x2v.y >> 16), (uint16_t)(x3v.y >> 16), v3);
+    *reinterpret_cast<uint2*>(so + (size_t)c * kDim + d0) =
+        make_uint2((uint32_t)y0 | ((uint32_t)y1 << 16), (uint32_t)y2 | ((uint32_t)y3 << 16));
+    if (yraw) {
+      const float t0 = __fmul_rn(prc, bf2f(y0)), t1 = __fmul_rn(prc, bf2f(y1));
+      const float t2 = __fmul_rn(prc, bf2f(y2)), t3 = __fmul_rn(prc, bf2f(y3));
+      acc0 = (c == 0) ? t0 : __fadd_rn(acc0, t0);
+      acc1 = (c == 0) ? t1 : __fadd_rn(acc1, t1);
+      acc2 = (c == 0) ? t2 : __fadd_rn(acc2, t2);
+      acc3 = (c == 0) ? t3 : __fadd_rn(acc3, t3);
+    }
+  }
+  if (yraw) {
+    *reinterpret_cast<uint2*>(yraw + (size_t)r * kDim + d0) =
+        make_uint2((uint32_t)f2bf(acc0) | ((uint32_t)f2bf(acc1) << 16),
+                   (uint32_t)f2bf(acc2) | ((uint32_t)f2bf(acc3) << 16));
+  }
+}
+
 template <int N>
 __device__ __forceinline__ BfVec<N> pack_bf16(const float* f) {
   BfVec<N> o;
@@ -197,8 +249,8 @@ __global__ void __launch_bounds__(256) k_allgather_attn(comm::DevChannel ch, con
     reinterpret_cast<float*>(sb + per_rank)[gi] = v < 25 ? chunk_sum(chunks, nchunks, R, gi / kMixStride, v) : 0.f;
   }
   comm::post_grid(ch, s, per_rank + (chunks ? (uint32_t)R * kMixStride * 4 : 0));
-  launch_dependents();
   comm::wait_all(ch, s);
+  launch_dependents();
   const int k = blockIdx.x;
   const uint8_t* b = comm::src(ch, s, k);
   constexpr int cq = kQaPart / 8, ck = kKvPart / 8, cc = kCompPart / 4;  // 16-byte chunks per row
@@ -242,16 +294,19 @@ __global__ void __launch_bounds__(32 * (RB < 32 ? RB : 32)) k_mix_allreduce(comm
                                                                            float* comb) {
   const int t = threadIdx.x, lane = t & 31;
   constexpr int kNT = 32 * (RB < 32 ? RB : 32);
+  constexpr int kWPB = kNT / 32;
+  const int w0 = blockIdx.x * kWPB + (t >> 5);
   float sc = 0.f, bs = 0.f;
-  if ((t >> 5) < R) sc = attn::hc_lane_scale(scale, lane), bs = attn::hc_lane_base(base, lane);
+  if (w0 < R) sc = attn::hc_lane_scale(scale, lane), bs = attn::hc_lane_base(base, lane);
   const uint64_t s = comm::next_seq(ch);
-  for (int i = t; i < R * kMixStride; i += kNT) {
+  const int gstride = gridDim.x * kNT;
+  for (int i = blockIdx.x * kNT + t; i < R * kMixStride; i += gstride) {
     const int v = i % kMixStride;
     reinterpret_cast<float*>(comm::send_buf(ch, s))[i] = v < 25 ? chunk_sum(chunks, nchunks, R, i / kMixStride, v) : 0.f;
   }
   comm::post_grid(ch, s, (uint32_t)R * kMixStride * 4);
   comm::wait_all(ch, s);
-  for (int warp = t >> 5; warp < R; warp += kNT / 32) {
+  for (int warp = w0; warp < R; warp += gridDim.x * kWPB) {
     float mv = 0.f;
     if (lane < 25) {
       const size_t o = ((size_t)warp * kMixStride + lane) * 4;
@@ -274,7 +329,8 @@ __global__ void __launch_bounds__(32 * kDecodeRows) k_mix_ranks(const float* mix
                                                                 const float* base, float* pre, float* post, float* comb) {
   const int lane = threadIdx.x & 31;
   const float sc = attn::hc_lane_scale(scale, lane), bs = attn::hc_lane_base(base, lane);
-  for (int warp = threadIdx.x >> 5; warp < R; warp += blockDim.x >> 5) {  // wide64: rows past the block's warps
+  const int w0 = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  for (int warp = w0; warp < R; warp += gridDim.x * (blockDim.x >> 5)) {  // Wave 1F: multi-block across SMs
   float mv = 0.f;
   if (lane < 25) {
     mv = mix[warp * kMixStride + lane];
@@ -345,21 +401,6 @@ __global__ void __launch_bounds__(kWideThreads)
     if (i < 0) continue;
     const int r = i / kItems, d0 = blockIdx.x * kArCols + (i % kItems) * N;
     const size_t off = ((size_t)r * kDim + d0) * ES;
-    Vec xin[kHc];
-    float po[kHc], pr[kHc], cb[kHc * kHc];
-#pragma unroll
-    for (int c = 0; c < kHc; ++c) xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
-    if (kMixes) {
-#pragma unroll
-      for (int j = 0; j < kHc; ++j) po[j] = __ldcg(post + r * kHc + j), pr[j] = __ldcg(pre + r * kHc + j);
-#pragma unroll
-      for (int j = 0; j < kHc * kHc; ++j) cb[j] = __ldcg(comb + r * kHc * kHc + j);
-    } else {
-#pragma unroll
-      for (int j = 0; j < kHc; ++j) po[j] = post[r * kHc + j], pr[j] = yraw ? pre[r * kHc + j] : 0.f;
-#pragma unroll
-      for (int j = 0; j < kHc * kHc; ++j) cb[j] = comb[r * kHc * kHc + j];
-    }
     float v[N];
     if constexpr (kF32) {
       const float4 a = comm::sum4_f32(ch, s, off);
@@ -367,35 +408,13 @@ __global__ void __launch_bounds__(kWideThreads)
     } else {
       comm::sum8_bf16(ch, s, off, v);
     }
-#pragma unroll
-    for (int j = 0; j < N; ++j) v[j] = bf2f(f2bf(v[j]));
-    if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = pack_bf16<N>(v);
-    float y[kHc][N];
-#pragma unroll
-    for (int j = 0; j < N; ++j) {
-      float x[kHc];
-#pragma unroll
-      for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[j]);
-#pragma unroll
-      for (int c = 0; c < kHc; ++c) {
-        float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
-        a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
-        a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
-        y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], v[j]), a)));
-      }
-    }
-    uint16_t* so = stream + (size_t)r * kHcDim;
-#pragma unroll
-    for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
-    if (yraw) {
-      float a[N];
-#pragma unroll
-      for (int j = 0; j < N; ++j) {
-        float q = __fadd_rn(__fmul_rn(pr[0], y[0][j]), __fmul_rn(pr[1], y[1][j]));
-        q = __fadd_rn(q, __fmul_rn(pr[2], y[2][j]));
-        a[j] = __fadd_rn(q, __fmul_rn(pr[3], y[3][j]));
-      }
-      *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
+    const Vec sv = pack_bf16<N>(v);
+    if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = sv;
+    if constexpr (N == 8) {
+      hc_post_pre_u2<kMixes>(make_uint2(sv.x, sv.y), r, d0, res, post, comb, pre, stream, yraw);
+      hc_post_pre_u2<kMixes>(make_uint2(sv.z, sv.w), r, d0 + 4, res, post, comb, pre, stream, yraw);
+    } else {
+      hc_post_pre_u2<kMixes>(sv, r, d0, res, post, comb, pre, stream, yraw);
     }
   }
   comm::finish_grid(ch, s);
@@ -498,45 +517,14 @@ __global__ void __launch_bounds__(1024)
         Vec sv;
         if constexpr (kWireBf16) sv = comm::ld_cv16(p + (size_t)j * 16);
         else sv = __ldcv(reinterpret_cast<const uint2*>(p) + j);
-        const size_t elem = elem_base + ((size_t)k * qchunks + j) * N;
-        const int r = (int)(elem / kDim), d0 = (int)(elem % kDim);
+        const uint32_t elem = (uint32_t)(elem_base + ((size_t)k * qchunks + j) * N);
+        const int r = (int)(elem / (uint32_t)kDim), d0 = (int)(elem % (uint32_t)kDim);
         if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = sv;
-        Vec xin[kHc];
-#pragma unroll
-        for (int c = 0; c < kHc; ++c)
-          xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
-        float po[kHc], pr[kHc], cb[kHc * kHc];
-#pragma unroll
-        for (int c = 0; c < kHc; ++c) po[c] = post[r * kHc + c], pr[c] = yraw ? pre[r * kHc + c] : 0.f;
-#pragma unroll
-        for (int c = 0; c < kHc * kHc; ++c) cb[c] = comb[r * kHc * kHc + c];
-        float y[kHc][N];
-#pragma unroll
-        for (int m = 0; m < N; ++m) {
-          const float vm = bf2f(reinterpret_cast<const uint16_t*>(&sv)[m]);
-          float x[kHc];
-#pragma unroll
-          for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[m]);
-#pragma unroll
-          for (int c = 0; c < kHc; ++c) {
-            float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
-            a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
-            a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
-            y[c][m] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], vm), a)));
-          }
-        }
-        uint16_t* so = stream + (size_t)r * kHcDim;
-#pragma unroll
-        for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
-        if (yraw) {
-          float a[N];
-#pragma unroll
-          for (int m = 0; m < N; ++m) {
-            float q = __fadd_rn(__fmul_rn(pr[0], y[0][m]), __fmul_rn(pr[1], y[1][m]));
-            q = __fadd_rn(q, __fmul_rn(pr[2], y[2][m]));
-            a[m] = __fadd_rn(q, __fmul_rn(pr[3], y[3][m]));
-          }
-          *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
+        if constexpr (N == 8) {
+          hc_post_pre_u2<false>(make_uint2(sv.x, sv.y), r, d0, res, post, comb, pre, stream, yraw);
+          hc_post_pre_u2<false>(make_uint2(sv.z, sv.w), r, d0 + 4, res, post, comb, pre, stream, yraw);
+        } else {
+          hc_post_pre_u2<false>(sv, r, d0, res, post, comb, pre, stream, yraw);
         }
       }
     }
@@ -598,8 +586,8 @@ __global__ void __launch_bounds__(1024)
     if constexpr (kInF32 && kBf16Wire) {
       const float4* fin = reinterpret_cast<const float4*>(part);
       for (uint32_t j = t0; j < chunks; j += stride) {
-        const size_t elem = elem_base + (size_t)j * 8;
-        const int r = (int)(elem / cols), d_rel = (int)(elem % cols);
+        const uint32_t elem = (uint32_t)(elem_base + (size_t)j * 8);
+        const int r = (int)(elem / (uint32_t)cols), d_rel = (int)(elem % (uint32_t)cols);
         const size_t idx4 = ((size_t)r * part_stride + part_col0 + d_rel) >> 2;
         const float4 a = fin[idx4], b = fin[idx4 + 1];
         const __nv_bfloat162 b0 = __floats2bfloat162_rn(a.x, a.y);
@@ -611,8 +599,8 @@ __global__ void __launch_bounds__(1024)
     } else {
       constexpr int kElemBytes = kInF32 ? 4 : 2;
       for (uint32_t j = t0; j < chunks; j += stride) {
-        const size_t elem = elem_base + (size_t)j * N;
-        const int r = (int)(elem / cols), d_rel = (int)(elem % cols);
+        const uint32_t elem = (uint32_t)(elem_base + (size_t)j * N);
+        const int r = (int)(elem / (uint32_t)cols), d_rel = (int)(elem % (uint32_t)cols);
         const size_t off = ((size_t)r * part_stride + part_col0 + d_rel) * kElemBytes;
         sb[j] = *reinterpret_cast<const uint4*>(part + off);
       }
@@ -657,45 +645,14 @@ __global__ void __launch_bounds__(1024)
         Vec sv;
         if constexpr (kWireBf16) sv = comm::ld_cv16(p + (size_t)j * 16);
         else sv = __ldcv(reinterpret_cast<const uint2*>(p) + j);
-        const size_t elem = elem_base + ((size_t)k * qchunks + j) * N;
-        const int r = (int)(elem / cols), d0 = col0 + (int)(elem % cols);
+        const uint32_t elem = (uint32_t)(elem_base + ((size_t)k * qchunks + j) * N);
+        const int r = (int)(elem / (uint32_t)cols), d0 = col0 + (int)(elem % (uint32_t)cols);
         if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = sv;
-        Vec xin[kHc];
-#pragma unroll
-        for (int c = 0; c < kHc; ++c)
-          xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
-        float po[kHc], pr[kHc], cb[kHc * kHc];
-#pragma unroll
-        for (int c = 0; c < kHc; ++c) po[c] = post[r * kHc + c], pr[c] = yraw ? pre[r * kHc + c] : 0.f;
-#pragma unroll
-        for (int c = 0; c < kHc * kHc; ++c) cb[c] = comb[r * kHc * kHc + c];
-        float y[kHc][N];
-#pragma unroll
-        for (int m = 0; m < N; ++m) {
-          const float vm = bf2f(reinterpret_cast<const uint16_t*>(&sv)[m]);
-          float x[kHc];
-#pragma unroll
-          for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[m]);
-#pragma unroll
-          for (int c = 0; c < kHc; ++c) {
-            float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
-            a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
-            a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
-            y[c][m] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], vm), a)));
-          }
-        }
-        uint16_t* so = stream + (size_t)r * kHcDim;
-#pragma unroll
-        for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
-        if (yraw) {
-          float a[N];
-#pragma unroll
-          for (int m = 0; m < N; ++m) {
-            float q = __fadd_rn(__fmul_rn(pr[0], y[0][m]), __fmul_rn(pr[1], y[1][m]));
-            q = __fadd_rn(q, __fmul_rn(pr[2], y[2][m]));
-            a[m] = __fadd_rn(q, __fmul_rn(pr[3], y[3][m]));
-          }
-          *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
+        if constexpr (N == 8) {
+          hc_post_pre_u2<false>(make_uint2(sv.x, sv.y), r, d0, res, post, comb, pre, stream, yraw);
+          hc_post_pre_u2<false>(make_uint2(sv.z, sv.w), r, d0 + 4, res, post, comb, pre, stream, yraw);
+        } else {
+          hc_post_pre_u2<false>(sv, r, d0, res, post, comb, pre, stream, yraw);
         }
       }
     }
@@ -780,16 +737,19 @@ void mix_allreduce(const comm::DevChannel& ch, const float* chunks, int nchunks,
   else if (R <= kDecodeRows)
     attn::launch(k_mix_allreduce<kDecodeRows>, dim3(1), dim3(32 * kDecodeRows), 0, s, false, ch, chunks, nchunks, R, scale,
                  base, pre, post, comb);
-  else
+  else {
+    // Single-block side-stream collective: overlaps moe_prefill with 0 exposed latency and zero grid-barrier SM starvation risk
     attn::launch(k_mix_allreduce<kMaxRows>, dim3(1), dim3(32 * 32), 0, s, false, ch, chunks, nchunks, R, scale, base, pre,
                  post, comb);
+  }
 }
 
 void mix_ranks(const float* mix, int R, const float* scale, const float* base, float* pre, float* post, float* comb,
                cudaStream_t s) {
   if (R < 1 || R > kMaxRows) die("mix_ranks: %d rows", R);
-  attn::launch(k_mix_ranks, dim3(1), dim3(32 * std::min(R, kDecodeRows)), 0, s, false, mix, R, scale, base, pre, post,
-               comb);
+  const int wpb = std::min(R, kDecodeRows);
+  const int nb = std::min((R + wpb - 1) / wpb, 2);
+  attn::launch(k_mix_ranks, dim3(nb), dim3(32 * wpb), 0, s, false, mix, R, scale, base, pre, post, comb);
 }
 
 }  // namespace model::ops

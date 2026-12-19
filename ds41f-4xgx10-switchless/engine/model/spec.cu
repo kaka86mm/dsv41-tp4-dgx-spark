@@ -45,6 +45,14 @@ bool spec_copy_env() {
   }();
   return on;
 }
+bool spec_copy_shared_env() {
+  static const bool on = [] {
+    if (!spec_copy_env()) return false;
+    const char* e = getenv("DSGB10_COPY_SHARED");
+    return !e || !*e || atoi(e) != 0;
+  }();
+  return on;
+}
 // wide64: DSGB10_DRAFT1=T (> dspark::kBatchEnts): batch steps of T or more entries draft them in one pass
 int draft1_min() {
   static const int t = [] {
@@ -102,17 +110,28 @@ ops::StepSamp samp_of(const Sampling& s) { return ops::StepSamp{s.seed, s.temper
 // greedy and asks no top logprobs (the sampler then needs the argmax alone).
 __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                           cudaGraphConditionalHandle h, int cert_bodies, int cert_sampled) {
-  constexpr int n = sizeof(ops::StepIn) / 4;
   static_assert(sizeof(ops::StepIn) % 4 == 0, "StepIn");
   const uint32_t slot = *counter % ops::kInSlots;
-  for (int i = threadIdx.x; i < n; i += blockDim.x)
-    reinterpret_cast<uint32_t*>(d)[i] = reinterpret_cast<const volatile uint32_t*>(ring + slot)[i];
+  const ops::StepIn* src = ring + slot;
+  // Wave 3B: solo spec only ever uses [0..kMaxSessRows) and samp[0] (~260 B vs 29 KB)
+  if (threadIdx.x < kMaxSessRows) {
+    d->tokens[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->tokens)[threadIdx.x];
+    d->pos[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->pos)[threadIdx.x];
+    d->slot[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->slot)[threadIdx.x];
+    d->sess[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->sess)[threadIdx.x];
+  }
+  constexpr int w_beg = (int)(offsetof(ops::StepIn, e_wait) / 4);
+  constexpr int w_end = (int)((offsetof(ops::StepIn, samp) + sizeof(ops::StepSamp)) / 4);
+  const volatile uint32_t* sp = reinterpret_cast<const volatile uint32_t*>(src);
+  uint32_t* dp = reinterpret_cast<uint32_t*>(d);
+  for (int i = w_beg + threadIdx.x; i < w_end; i += blockDim.x) dp[i] = sp[i];
   __syncthreads();
   if (threadIdx.x == 0) {
+    d->sbatch = 0;
     if (d->spec == ops::kSpecVerify) {
       const int R = ss->next_rows;
       d->rows = R;
-      for (int r = 0; r < kMaxRows; ++r) {
+      for (int r = 0; r < kMaxSessRows; ++r) {
         d->tokens[r] = r < R ? ss->next_tok[r] : 0;
         d->pos[r] = ss->next_pos0 + min(r, R - 1);
       }
@@ -181,10 +200,10 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   ss->next_rows = 1 + k;
   ss->next_pos0 = P;
   ss->next_tok[0] = ss->bonus;
-  for (int j = 1; j < kMaxRows; ++j) ss->next_tok[j] = j <= k ? drafts[j - 1] : 0;
+  for (int j = 1; j < ops::kSessTok; ++j) ss->next_tok[j] = j <= k ? drafts[j - 1] : 0;
   o.next_rows = 1 + k;
   o.next_pos0 = P;
-  for (int j = 0; j < kMaxRows; ++j) o.next_tok[j] = ss->next_tok[j];
+  for (int j = 0; j < ops::kSessTok; ++j) o.next_tok[j] = ss->next_tok[j];
   for (int j = 0; j < ops::kDrafts; ++j) o.drafts[j] = drafts[j], o.survival[j] = surv[j];
   if (cf)
     for (int j = 0; j < 16; ++j) o.cf[j] = cf[j];
@@ -209,7 +228,7 @@ struct WideNd {
   int t[4]{};
   int nd[4]{};
 };
-__host__ __device__ inline int pick_wide_nd(int S, int def_nd, WideNd w) {
+__host__ __device__ inline int pick_wide_nd(int S, int def_nd, const WideNd& w) {
   int out = def_nd;
   for (int i = 0; i < w.n; ++i)
     if (S >= w.t[i]) out = w.nd[i];
@@ -233,6 +252,7 @@ WideNd parse_wide_nd(int def_nd) {
 }
 __global__ void k_accept_wide_prep(const ops::StepIn* in, const ops::SpecState* ss, int* acc_pos, int* bstart,
                                    int R_body) {
+  static_assert(ops::kMaxSess <= 256, "k_accept_wide_prep: 256 threads cover kMaxSess");
   const int t = threadIdx.x;
   if (t < ops::kMaxSess && t < in->nsess && in->sess_on[t]) bstart[t] = ss[t].pos0 + ss[t].count - 1;
   for (int r = t; r < R_body; r += blockDim.x) {
@@ -249,35 +269,153 @@ __global__ void k_prefill_acc_pos(const ops::StepIn* in, int* acc_pos, int R_bod
   for (int r = threadIdx.x; r < R_body; r += blockDim.x) acc_pos[r] = r < in->rows ? in->pos[r] : -1;
 }
 
+// Zero-stack device arithmetic matching ops::wide_bucket_rows(i) for all 30 buckets (avoids 240B local stack array!).
+__device__ __forceinline__ int dev_wide_bucket_rows(int i) {
+  if (i < 4) return 20 + 4 * i;
+  if (i < 8) return 40 + 8 * (i - 4);
+  if (i < 16) return 80 + 16 * (i - 8);
+  return 224 + 32 * (i - 16);
+}
+__device__ __forceinline__ int dev_spec_body(int R) {
+  if (R <= kDecodeRows) return R - 1;
+  int i = 0;
+  while (i < ops::kNumWideBuckets - 1 && dev_wide_bucket_rows(i) < R) ++i;
+  return kDecodeRows + i;
+}
+__device__ __forceinline__ int dev_spec_body_rows(int R) {
+  return R <= kDecodeRows ? R : dev_wide_bucket_rows(dev_spec_body(R) - kDecodeRows);
+}
+__device__ __forceinline__ int dev_copy_fit(int n, int xb) {
+  if (!xb) return n;
+  while (n > ops::kLowRows - 1) {
+    const int R = 1 + n;
+    if (R <= kDecodeRows) return ops::kLowRows - 1;
+    const int b = dev_spec_body(R) - kDecodeRows;
+    if (b < 24 && ((xb >> b) & 1)) return n;
+    n = (b > 0 ? dev_wide_bucket_rows(b - 1) : kDecodeRows) - 1;
+  }
+  return n;
+}
+__device__ __forceinline__ int dev_spec_copy_pick(const ops::StepIn& d, int k, const ops::SpecState& s, int avail, int* at) {
+  for (int w = 0; w < ops::kCopyWin; ++w) {
+    const ops::CopyWin& c = d.copy[w];
+    if (c.ent != k || c.n < 2 || c.off < 0 || c.off + c.n > ops::kCopyTok) continue;
+    const int off = s.next_pos0 - c.pos0;
+    if (off < 0 || off >= c.n - 1) return 0;
+    const int32_t* t = d.copy_tok + c.off + off;
+    if (t[0] != s.next_tok[0]) return 0;
+    int n = c.n - 1 - off;
+    if (n > c.max) n = c.max;
+    if (n > d.spos_end[k] - 1 - s.next_pos0) n = d.spos_end[k] - 1 - s.next_pos0;
+    if (n > avail) n = avail;
+    n = dev_copy_fit(n, d.copy_on >> 8);
+    const int nk = s.next_rows < 1 ? 1 : s.next_rows > ops::kSessTok ? ops::kSessTok : s.next_rows;
+    if (c.mode & 1)
+      for (int j = 1; j < nk && j <= n; ++j)
+        if (s.next_tok[j] != t[j]) return 0;
+    if (n < nk) return 0;
+    *at = c.off + off + 1;
+    return n;
+  }
+  return 0;
+}
+__device__ __forceinline__ int dev_spec_batch_layout(ops::StepIn& d, const ops::SpecState* ss, int* row0) {
+  const int ns = d.nsess < 1 ? 1 : d.nsess > ops::kMaxSess ? ops::kMaxSess : d.nsess;
+  int R = 0, base = 0, cap = 0;
+  if (d.copy_on) {
+    for (int k = 0; k < ns; ++k)
+      if (d.sess_on[k]) base += ss[k].next_rows < 1 ? 1 : ss[k].next_rows > ops::kSessTok ? ops::kSessTok : ss[k].next_rows;
+    cap = d.copy_cap;
+    if (base > kDecodeRows && dev_spec_body_rows(base) > cap) cap = dev_spec_body_rows(base);
+    if (cap > kMaxRows) cap = kMaxRows;
+  }
+  for (int k = 0; k < ns; ++k) {
+    row0[k] = R;
+    if (!d.sess_on[k]) continue;
+    int nk = ss[k].next_rows;
+    nk = nk < 1 ? 1 : nk > ops::kSessTok ? ops::kSessTok : nk;
+    if (d.copy_on) {
+      base -= nk;
+      int at = 0;
+      int nc = dev_spec_copy_pick(d, k, ss[k], cap - R - base - 1, &at);
+      if (nc > 0) {
+        for (int j = 0; j <= nc && R < kMaxRows; ++j, ++R) {
+          d.tokens[R] = j ? d.copy_tok[at + j - 1] : ss[k].next_tok[0];
+          d.pos[R] = ss[k].next_pos0 + j;
+          d.slot[R] = d.sess_slot[k];
+          d.sess[R] = k;
+        }
+        continue;
+      }
+    }
+    for (int j = 0; j < nk && R < kMaxRows; ++j, ++R) {
+      d.tokens[R] = ss[k].next_tok[j];
+      d.pos[R] = ss[k].next_pos0 + j;
+      d.slot[R] = d.sess_slot[k];
+      d.sess[R] = k;
+    }
+  }
+  for (int k = ns; k < ops::kMaxSess; ++k) row0[k] = 0;
+  if (R < 1) R = 1;
+  d.rows = R;
+  return R;
+}
+
 __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
-                                IfHandles hif, cudaGraphConditionalHandle hpass, IfHandles hchk, int ndb, WideNd wn,
+                                const __grid_constant__ IfHandles hif, cudaGraphConditionalHandle hpass,
+                                const __grid_constant__ IfHandles hchk, int ndb, const __grid_constant__ WideNd wn,
                                 int xmask, int xbase, int cgm, int wide_acc) {
-  constexpr int n = sizeof(ops::StepIn) / 4;
+  __shared__ int s_R, s_B, s_S, s_ndb_s;
   const uint32_t slot = *counter % ops::kInSlots;
-  for (int i = threadIdx.x; i < n; i += blockDim.x)
-    reinterpret_cast<uint32_t*>(d)[i] = reinterpret_cast<const volatile uint32_t*>(ring + slot)[i];
+  const ops::StepIn* src = ring + slot;
+  const int spec_mode = *reinterpret_cast<const volatile int32_t*>(&src->spec);
+  const int copy_on = *reinterpret_cast<const volatile int32_t*>(&src->copy_on);
+  // Wave 3B: zero-penalty compact copy — skip row arrays when kSpecVerify (device lays them out from ss),
+  // copy only [0..B) when kSpecGiven, and skip copy_tok[1024] when copy_on == 0.
+  if (spec_mode != ops::kSpecVerify) {
+    const int r_raw = *reinterpret_cast<const volatile int32_t*>(&src->rows);
+    const int R_in = r_raw < 1 ? 1 : (r_raw > kMaxRows ? kMaxRows : r_raw);
+    const int B_in = dev_spec_body_rows(R_in);
+    for (int r = threadIdx.x; r < B_in; r += blockDim.x) {
+      d->tokens[r] = reinterpret_cast<const volatile int32_t*>(src->tokens)[r];
+      d->pos[r] = reinterpret_cast<const volatile int32_t*>(src->pos)[r];
+      d->slot[r] = reinterpret_cast<const volatile int32_t*>(src->slot)[r];
+      d->sess[r] = reinterpret_cast<const volatile int32_t*>(src->sess)[r];
+    }
+  }
+  constexpr int w_beg = (int)(offsetof(ops::StepIn, e_wait) / 4);
+  constexpr int w_nocopy = (int)(offsetof(ops::StepIn, copy) / 4);
+  constexpr int w_full = (int)(sizeof(ops::StepIn) / 4);
+  const int w_end = copy_on ? w_full : w_nocopy;
+  const volatile uint32_t* sp = reinterpret_cast<const volatile uint32_t*>(src);
+  uint32_t* dp = reinterpret_cast<uint32_t*>(d);
+  for (int i = w_beg + threadIdx.x; i < w_end; i += blockDim.x) dp[i] = sp[i];
   __syncthreads();
   if (threadIdx.x == 0) {
-    if (d->spec == ops::kSpecVerify) ops::spec_batch_layout(*d, ss, row0);  // spec_batch.h
+    if (d->spec == ops::kSpecVerify) dev_spec_batch_layout(*d, ss, row0);
     else ops::spec_batch_row0(*d, row0);  // a given step: the host's layout, one row per entry on
-    for (int k = 0; k < ops::kMaxSess; ++k)
-      for (int j = 0; j < dspark::kMaxAcc; ++j) stab[k * dspark::kMaxAcc + j] = d->sess_slot[k];
-    int s_cnt = 0;
     const int ns = d->nsess < 1 ? 1 : d->nsess > ops::kMaxSess ? ops::kMaxSess : d->nsess;
+    int S = 0;
     for (int k = 0; k < ns; ++k)
-      if (d->sess_on[k]) ++s_cnt;
-    const int ndb_s = pick_wide_nd(s_cnt, ndb, wn);
-    const int S = ops::spec_batch_passes(*d, bent, pstab, ndb_s);
+      if (d->sess_on[k]) bent[S++] = k;
+    for (int c = S; c < ops::kMaxSess; ++c) bent[c] = 0;
+    const int ndb_s = pick_wide_nd(S, ndb, wn);
+    const int R_cur = d->rows < 1 ? 1 : (d->rows > kMaxRows ? kMaxRows : d->rows);
+    s_R = R_cur;
+    s_B = dev_spec_body_rows(R_cur);
+    s_S = S;
+    s_ndb_s = ndb_s;
     *counter += 1;
-    int body = ops::spec_body(d->rows);  // wide64: a bucket's body past kDecodeRows
+    int body = dev_spec_body(d->rows);  // wide64: a bucket's body past kDecodeRows
     // copy drafts (DSGB10_EXACT_SOLO): a wide step of ONE entry's rows (a copy step) takes its bucket's exact body
     if (cgm) {  // the copy graph: bodies 0 .. xbase - 1 run 1 .. xbase rows, then the exact buckets of the mask
       if (d->rows <= xbase) {
         body = d->rows - 1;
       } else {  // the smallest exact bucket that holds the rows (the layout keeps a copy step to those: copy_fit)
         int bi = d->rows > kDecodeRows ? body - kDecodeRows : 0, top = 0;
-        for (int i = 0; i < ops::kNumWideBuckets; ++i)
+        constexpr int kXBits = ops::kNumWideBuckets < 24 ? ops::kNumWideBuckets : 24;
+        for (int i = 0; i < kXBits; ++i)
           if ((xmask >> i) & 1) top = i;
         while (bi < top && !((xmask >> bi) & 1)) ++bi;
         if (bi > top) bi = top;
@@ -285,7 +423,8 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
         for (int i = 0; i < bi; ++i) j += (xmask >> i) & 1;
         body = xbase + j;
       }
-    } else if (xmask && S == 1 && d->rows > kDecodeRows && ((xmask >> (body - kDecodeRows)) & 1)) {
+    } else if (xmask && S == 1 && d->rows > kDecodeRows && (body - kDecodeRows) < 24 &&
+               ((xmask >> (body - kDecodeRows)) & 1)) {
       int j = 0;
       for (int i = 0; i < body - kDecodeRows; ++i) j += (xmask >> i) & 1;
       body = xbase + j;
@@ -295,6 +434,22 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
     for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], (!skip_if && d->sess_on[k]) ? 1u : 0u);
     cudaGraphSetConditional(hpass, (unsigned)(S - 1));
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
+  }
+  __syncthreads();
+  // Parallel exact-B pad fill + stab + pstab across all 128 threads (zero kMaxRows tail work)
+  const int R_cur = s_R, B_cur = s_B, S_cur = s_S, ndb_s = s_ndb_s;
+  const int32_t lt = d->tokens[R_cur - 1], lp = d->pos[R_cur - 1], lsl = d->slot[R_cur - 1], lse = d->sess[R_cur - 1];
+  for (int r = R_cur + threadIdx.x; r < B_cur; r += blockDim.x) {
+    d->tokens[r] = lt;
+    d->pos[r] = lp;
+    d->slot[r] = lsl;
+    d->sess[r] = lse;
+  }
+  for (int i = threadIdx.x; i < ops::kMaxSess * dspark::kMaxAcc; i += blockDim.x)
+    stab[i] = d->sess_slot[i / dspark::kMaxAcc];
+  for (int i = threadIdx.x; i < ops::kMaxSess * ndb_s; i += blockDim.x) {
+    const int c = i / ndb_s;
+    pstab[i] = c < S_cur ? d->sess_slot[bent[c]] : 0;
   }
 }
 
@@ -317,7 +472,10 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     const int P = s.pos0 + s.count;
     const int maxk = min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P);
     const float thresh = in->sthresh[k];
-    if (in->gate == ops::kGateRatio) {
+    if (in->rbudget > kDecodeRows && in->wide_use_thresh) {
+      // Wide steps: let all drafts >= DSGB10_WIDE_THRESH reach the global wide cost-ratio optimizer so free pad rows pack 100%.
+      while (n < maxk && surv[n] >= thresh) ++n;
+    } else if (in->gate == ops::kGateRatio) {
       float e = 1.f, best = 1.f / in->step_ms[0];
       for (int j = 1; j <= maxk; ++j) {
         e += surv[j - 1];
@@ -333,9 +491,9 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   }
   if (k < ops::kMaxSess) sn[k] = on ? n : -1;
   __syncthreads();
-  // Parallel 128-thread (4-warp) budget + wide-gate trimming (bit-identical tie-breaking: smallest survival, ties -> higher q).
-  __shared__ float sw_v[4];
-  __shared__ int sw_q[4];
+  // Parallel 256-thread (8-warp) budget + wide-gate trimming (bit-identical tie-breaking: smallest survival, ties -> higher q).
+  __shared__ float sw_v[8];
+  __shared__ int sw_q[8];
   __shared__ int s_rows, s_best_step;
   __shared__ uint8_t s_drop[kMaxRows];
   if (in->rbudget > 0) {
@@ -354,7 +512,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
       float rv = sw_v[0];
       int rq = sw_q[0];
 #pragma unroll
-      for (int w = 1; w < 4; ++w)
+      for (int w = 1; w < 8; ++w)
         if (sw_q[w] >= 0 && (rq < 0 || sw_v[w] < rv || (sw_v[w] == rv && sw_q[w] > rq))) rv = sw_v[w], rq = sw_q[w];
       __syncthreads();
       out_v = rv;
@@ -376,8 +534,13 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     }
     if (in->rbudget > kDecodeRows && s_rows > kDecodeRows) {
       auto cost = [&](int R) {
-        return R <= kDecodeRows ? in->wcost[0] + in->wcost[1] * R
-                                : in->wcost[2] + in->wcost[3] * ops::spec_body_rows(R);
+        if (R <= kDecodeRows) return in->wcost[0] + in->wcost[1] * R;
+        const float rb = (float)dev_spec_body_rows(R);
+        const float bk = in->wcost_ex[0];
+        const float body = (bk > 0.f && rb > bk)
+                               ? (in->wcost[2] + in->wcost[3] * bk + in->wcost_ex[1] * (rb - bk))
+                               : (in->wcost[2] + in->wcost[3] * rb);
+        return body + in->wcost_ex[2];
       };
       __shared__ float s_etok;
       if (k == 0) {
@@ -436,7 +599,13 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   for (int j = 1; j < ops::kSessTok; ++j) s.next_tok[j] = j <= n ? drafts[j - 1] : 0;
   o.next_srows[k] = 1 + n;
   o.next_spos0[k] = P;
-  for (int j = 0; j < ops::kSessTok; ++j) o.next_stok[k][j] = s.next_tok[j];
+  // Expose valid ungated Step k+2 DSpark tail drafts (ssv > 0) in o.next_stok[k][n+1..maxk_pf] for async Engram
+  // lookahead prefetch; SpecState s.next_tok[k] and all gated tokens [0..n] remain 100% identical.
+  const int maxk_pf = min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P);
+  o.next_stok[k][0] = s.bonus;
+  for (int j = 1; j < ops::kSessTok; ++j)
+    o.next_stok[k][j] = (j <= n) ? drafts[j - 1]
+                                 : ((j <= maxk_pf && ssv[k][j - 1] > 0.f && drafts[j - 1] >= 0) ? drafts[j - 1] : 0);
   __threadfence_system();
 }
 
@@ -462,8 +631,12 @@ __device__ __forceinline__ bool copy_chunk(const ops::StepIn* in, const ops::Spe
 // After the verdicts: each entry's accept (acc: its last kMaxAcc final rows; an entry of at most kMaxAcc final rows:
 // all of them, as before), and the loop's first chunk and condition.
 __global__ void k_copy_acc(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, int* acc, int* lp,
-                           cudaGraphConditionalHandle hw) {
+                           cudaGraphConditionalHandle hw, int wide_acc) {
   if (threadIdx.x != 0) return;
+  if (wide_acc && in->rows > kDecodeRows) {
+    cudaGraphSetConditional(hw, 0u);  // accept_wide already accepted all final rows (even > kMaxAcc)
+    return;
+  }
   for (int k = 0; k < ops::kMaxSess; ++k) {
     const int c = ss[k].count, over = c > dspark::kMaxAcc ? c - dspark::kMaxAcc : 0;
     acc[k] = c - over, acc[ops::kMaxSess + k] = ss[k].pos0 + over, acc[2 * ops::kMaxSess + k] = row0[k] + over;
@@ -477,7 +650,8 @@ __global__ void k_copy_next(const ops::StepIn* in, const ops::SpecState* ss, con
   cudaGraphSetConditional(hw, copy_chunk(in, ss, row0, lp) ? 1u : 0u);
 }
 // A wide body's rows' ratio-2 projections and scores (block r: row r) into save [2][kMaxRows][kHead].
-__global__ void k_copy_save(const float* kv, const float* sc, float* save) {
+__global__ void k_copy_save(const ops::StepIn* in, const float* kv, const float* sc, float* save) {
+  if (!in->copy_on) return;
   const int r = blockIdx.x;
   for (int c = threadIdx.x; c < kHead; c += blockDim.x) {
     save[(size_t)r * kHead + c] = kv[(size_t)r * kHead + c];
@@ -494,10 +668,10 @@ struct CopyCarry {
   size_t stride;
 };
 __global__ void k_copy_repair(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, const float* save,
-                              CopyCarry carry) {
+                              const __grid_constant__ CopyCarry carry) {
   const int j = blockIdx.x, y = blockIdx.y;
   const int ns = min(max(in->nsess, 1), ops::kMaxSess);
-  if (in->rows <= kDecodeRows) return;
+  if (!in->copy_on || in->rows <= kDecodeRows) return;
   for (int k = 0; k < ns; ++k) {
     if (!in->sess_on[k]) continue;
     int sr = 0;
@@ -745,7 +919,7 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 1048576;  // Wave 7A-4: 1 MiB (fits 256-row accept_wide main_proj gather = 655 KB)
+  static constexpr uint32_t kBlock = 2097152;  // Wave 1F: 2 MiB (fits 224x7=1568-row draft_batch_wide gather = 1.34 MiB)
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
@@ -994,9 +1168,8 @@ void Model::Impl::spec_head_coded() {
 }
 
 void Model::Impl::spec_copy_save(int k, int R, cudaStream_t s) {
-  if (!spec || !spec->copy || k < 0 || k > 2) return;
-  if (exact_solo() && !g_ctail) return;  // copy drafts: the copy graph's bodies only
-  k_copy_save<<<R, 128, 0, s>>>(ckvf, cscf, spec->csave + (size_t)k * 2 * kMaxRows * kHead);
+  if (!spec || !spec->copy || !g_ctail || k < 0 || k > 2) return;
+  k_copy_save<<<R, 128, 0, s>>>(in_d, ckvf, cscf, spec->csave + (size_t)k * 2 * kMaxRows * kHead);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1198,7 +1371,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   // take (1..kLowRows rows; the exact wide buckets) and the copy tail. Without the variable: one graph, as before.
   const bool two = sp.copy && exact_solo() != 0;
   if (!two) cg = false;
-  const bool copyt = sp.copy && (!two || cg);  // this graph holds the copy tail
+  const bool bcopy = sp.copy && (!two || spec_copy_shared_env());
+  const bool copyt = cg ? sp.copy : bcopy;  // this graph holds the copy tail (solo cgraphs or shared multi-user copy)
   auto& gmap = cg ? sp.cgraphs : sp.bgraphs;
   const auto it = gmap.find(ctx);
   if (it != gmap.end()) return it->second;
@@ -1221,14 +1395,14 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   const int nwide = wide > kDecodeRows ? ops::spec_body(wide) - kDecodeRows + 1 : 0;
   const int bodies = opt.bgraph_bodies > 0 ? std::min(kDecodeRows, opt.bgraph_bodies) : kDecodeRows + nwide;
   // copy drafts (DSGB10_EXACT_SOLO): after them, an exact body for each wide bucket of the mask (one-entry steps)
-  const int xall = (1 << nwide) - 1;
+  const int xall = (1 << std::min(nwide, 24)) - 1;  // copy_on>>8 holds 24 exact-solo bucket bits (avoids 1<<32+ UB)
   const int xmask = (opt.bgraph_bodies > 0 || nwide == 0 || (two && !cg)) ? 0 : (exact_solo() & xall);
   const int pb = cg ? (int)dsk::kLowRows : bodies;  // the bodies of exact row counts (the copy graph: 1..kLowRows rows)
   int xbodies = 0, xrows[ops::kNumWideBuckets] = {};
-  for (int i = 0; i < ops::kNumWideBuckets; ++i)
+  for (int i = 0; i < std::min(ops::kNumWideBuckets, 24); ++i)
     if ((xmask >> i) & 1) xrows[xbodies++] = ops::wide_bucket_rows(i);
   const bool noif = opt.bgraph_noif, check = opt.bgraph_check;
-  const bool wide_acc = !copyt && !noif && !check && (!getenv("DSGB10_WIDE_ACCEPT") || atoi(getenv("DSGB10_WIDE_ACCEPT")) != 0);
+  const bool wide_acc = !cg && !noif && !check && (!getenv("DSGB10_WIDE_ACCEPT") || atoi(getenv("DSGB10_WIDE_ACCEPT")) != 0);
   if (wide_acc && rank == 0 && gmap.empty())
     std::printf("spec: DSGB10_WIDE_ACCEPT=1 (one-pass wide DSpark accept for R > %d)\n", kDecodeRows);
   const int nbents = cg ? 1 : sp.bents;  // copy step graph (DSGB10_EXACT_SOLO) runs S==1 solo steps only
@@ -1272,7 +1446,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     g_xbody = false, g_ctail = false;
     // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64)
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                R > kDecodeRows ? kMaxRows : kDecodeRows, dsml_state);
+                R > kDecodeRows ? R : kDecodeRows, dsml_state);
     if (wide_acc && b < pb && R > kDecodeRows) {
       k_accept_wide_prep<<<1, 256, 0, st>>>(in_d, sp.ss, sp.acc_pos, sp.draft->batch_start(), R);
       CUDA_CHECK(cudaGetLastError());
@@ -1302,7 +1476,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   if (copyt) {
     CUDA_CHECK(cudaGraphConditionalHandleCreate(&hw, g, 0, 0));
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-    k_copy_acc<<<1, 32, 0, st>>>(in_d, sp.ss, sp.row0, sp.acc, sp.clp, hw);
+    k_copy_acc<<<1, 32, 0, st>>>(in_d, sp.ss, sp.row0, sp.acc, sp.clp, hw, wide_acc ? 1 : 0);
     if (wide > kDecodeRows) {
       CopyCarry cc{};
       for (int y = 0; y < 3; ++y) cc.kv[y] = kvs0[y].carry_kv, cc.sc[y] = kvs0[y].carry_sc;
@@ -1434,8 +1608,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   if (!cg) sp.bnodes = nodes;
   // the gates, one kernel over the entries on, then the publication
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-  static_assert(ops::kMaxSess <= 128, "k_spec_gate_batch_all: a thread per entry");
-  k_spec_gate_batch_all<<<1, 128, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, sp.draft->batch_survival(0), 16,
+  static_assert(ops::kMaxSess <= 256, "k_spec_gate_batch_all: a thread per entry");
+  k_spec_gate_batch_all<<<1, 256, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, sp.draft->batch_survival(0), 16,
                                            out_h);
   k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
   CUDA_CHECK(cudaGetLastError());
@@ -1590,6 +1764,38 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  // Wave 4C Lookahead Engram Sensor (solo): asynchronously warm Step k+1 AND Step k+2 n-gram hashes from
+  // the latest completed SampleOut's full DSpark draft chain while the current GPU verify step runs.
+  if (store && n >= 1) {
+    static thread_local const void* tl_impl = nullptr;
+    static thread_local uint64_t tl_pf_step = ~0ull;
+    uint64_t ready_m = ~0ull;
+    for (uint64_t off = 1; off <= 2 && off <= n; ++off) {
+      const uint64_t m = n - off;
+      const ops::SampleOut& po = out_h[m % ops::kOutSlots];
+      if (__atomic_load_n(&po.seq, __ATOMIC_ACQUIRE) == (uint32_t)(m + 1)) {
+        ready_m = m;
+        break;
+      }
+    }
+    if (ready_m != ~0ull && (tl_impl != this || tl_pf_step != ready_m)) {
+      tl_impl = this;
+      tl_pf_step = ready_m;
+      const ops::SampleOut& po = out_h[ready_m % ops::kOutSlots];
+      const int p0 = po.next_pos0;
+      const int cap = std::min(ops::kDrafts, c.max_drafts);
+      if (p0 >= 0 && p0 < slot_ctx_[cur_slot] && po.next_tok[0] >= 0 && po.next_tok[0] < kVocab) {
+        int32_t pf_tok[1 + ops::kDrafts];
+        pf_tok[0] = po.next_tok[0];
+        int got = 1;
+        for (int j = 0; j < cap && p0 + got < slot_ctx_[cur_slot]; ++j) {
+          if (po.drafts[j] < 0 || po.drafts[j] >= kVocab) break;
+          pf_tok[got++] = po.drafts[j];
+        }
+        if (got >= 2) engram_prefetch_tokens(cur_slot, p0, pf_tok, got);
+      }
+    }
+  }
   n_steps = n + 1;
   return n;
 }
@@ -1610,19 +1816,36 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
   in.rbudget = b.budget > 0 ? std::min(b.budget, spec_row_cap()) : 0;
   static const float wsmin = getenv("DSGB10_WIDE_SMIN") ? (float)atof(getenv("DSGB10_WIDE_SMIN")) : 0.f;
   in.wsmin = wsmin;
-  static const std::array<float, 4> wc = [] {
-    std::array<float, 4> c{26.f, 2.1f, 56.f, 1.6f};
-    if (const char* e = getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
+  static const std::array<float, 7> wc = [] {
+    // 4-arg: c0,c1,c2,c3; 6/7-arg: c0,c1,c2,c3,Bk,c4[,cs] (concave wide target + S*nd drafter offset)
+    std::array<float, 7> c{26.f, 2.1f, 56.f, 1.6f, 0.f, 1.6f, 0.f};
+    if (const char* e = getenv("DSGB10_WIDE_COST")) {
+      const int got = std::sscanf(e, "%f,%f,%f,%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3], &c[4], &c[5], &c[6]);
+      if (got < 6) c[4] = 0.f, c[5] = c[3], c[6] = 0.f;
+      else if (got < 7) c[6] = 0.f;
+    }
     return c;
   }();
+  static const WideNd wn_cost = parse_wide_nd(dspark::draft_rows_batch());
+  static const bool wide_thresh_set = [] {
+    const char* e = getenv("DSGB10_WIDE_THRESH");
+    return e && *e && atof(e) >= 0.0;
+  }();
+  int s_on_cnt = 0;
+  for (int k = 0; k < ops::kMaxSess; ++k) s_on_cnt += in.sess_on[k] ? 1 : 0;
+  const int ndb_est = pick_wide_nd(s_on_cnt, dspark::draft_rows_batch(), wn_cost);
+  in.wcost_ex[0] = wc[4];
+  in.wcost_ex[1] = wc[5];
+  in.wcost_ex[2] = wc[6] * (float)(s_on_cnt * ndb_est);
+  in.wide_use_thresh = (wide_thresh_set && in.rbudget > kDecodeRows) ? 1 : 0;
   for (int i = 0; i < 4; ++i) in.wcost[i] = wc[i];
   // copy drafts: the host's windows, for a verify step of a graph captured with them
   in.copy_on = spec->copy && mode == ops::kSpecVerify && b.copy_on ? 1 : 0;
-  if (in.copy_on) {  // copy drafts: a one-entry step's rows fit a body that is exact (spec_batch.h copy_fit)
+  if (in.copy_on) {  // copy drafts: solo exact bodies on S==1; multi-user shared copy on bgraphs when DSGB10_COPY_SHARED!=0
     int S = 0;
     for (int k = 0; k < ops::kMaxSess; ++k) S += in.sess_on[k] ? 1 : 0;
     if (S == 1 && in.sess_on[0]) in.copy_on |= exact_solo() << 8;
-    else if (exact_solo()) in.copy_on = 0;  // the copy step graph holds one-entry bodies only: no window in a shared step
+    else if (exact_solo() && !spec_copy_shared_env()) in.copy_on = 0;
   }
   in.copy_cap = std::max(1, std::min(b.copy_cap, spec_row_cap()));
   if (in.copy_on) {
@@ -1670,8 +1893,9 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     pos_last = std::max(pos_last, b.pos0[k]);
     ++R;
   }
-  for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
-    in.tokens[r] = 0;
+  const int B_pad = ops::spec_body_rows(R);
+  for (int r = R; r < B_pad; ++r) {  // pad only to captured bucket B (zero kMaxRows tail cost)
+    in.tokens[r] = in.tokens[R - 1];
     in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
@@ -1685,7 +1909,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     e_seq += 2;
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-    engram_rows(R, in.tokens, in.pos, in.slot, seq);
+    engram_rows(R, in.tokens, in.pos, in.slot, seq, ops::spec_body_rows(R));  // wide64: match captured body engram_seg(B)
   }
   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);
@@ -1709,7 +1933,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
       slot0 = unit_of[b.slot[k]];
       break;
     }
-  for (int r = 0; r < kMaxRows; ++r) in.tokens[r] = 0, in.pos[r] = 0, in.slot[r] = slot0, in.sess[r] = 0;  // the device's
+  in.tokens[0] = 0, in.pos[0] = 0, in.slot[0] = slot0, in.sess[0] = 0;  // device lays out [0..B) from ss in k_spec_in_batch
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
   in.rows = 1;  // the device's
   in.nsess = b.n;
@@ -1723,12 +1947,50 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
     late.on = true, late.any = true, late.batch = true;
     late.pos0 = -1, late.R = 0, late.seq[0] = seq[0], late.seq[1] = seq[1];
   }
-  // copy drafts: a step that carries a copy window runs the copy step graph (DSGB10_EXACT_SOLO), every other the batch step graph
-  const cudaGraphExec_t e = spec_batch_graph(scan_ctx(std::min(b.pos_bound, opt.max_ctx - 1)), in.copy_on != 0);
+  const cudaGraphExec_t e = spec_batch_graph(scan_ctx(std::min(b.pos_bound, opt.max_ctx - 1)), (in.copy_on >> 8) != 0);
   const int slot = (int)(n % ops::kOutSlots);
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
+  // Wave 4C Lookahead Engram Sensor (batch): asynchronously push Step k+1 + Step k+2 lookahead hashes from the
+  // latest completed DSpark draft chains (including valid ungated tail tokens) into Store::prefetch BEFORE Step k ends.
+  // (CopySam windows are already prefetched by cmd.cpp immediately prior to launch_verify_batch.)
+  if (store && n >= 1) {
+    static thread_local const void* tl_bimpl = nullptr;
+    static thread_local uint64_t tl_bpf_step = ~0ull;
+    uint64_t ready_m = ~0ull;
+    for (uint64_t off = 1; off <= 2 && off <= n; ++off) {
+      const uint64_t m = n - off;
+      const ops::SampleOut& po = out_h[m % ops::kOutSlots];
+      if (__atomic_load_n(&po.seq, __ATOMIC_ACQUIRE) == (uint32_t)(m + 1)) {
+        ready_m = m;
+        break;
+      }
+    }
+    if (ready_m != ~0ull && (tl_bimpl != this || tl_bpf_step != ready_m)) {
+      tl_bimpl = this;
+      tl_bpf_step = ready_m;
+      const ops::SampleOut& po = out_h[ready_m % ops::kOutSlots];
+      const int ndb_max = dspark::draft_rows_batch();
+      for (int k = 0; k < b.n; ++k) {
+        if (!b.on[k]) continue;
+        const int p0 = po.next_spos0[k];
+        const int nr = po.next_srows[k];
+        const int s_lim = std::min(b.pos_end[k], slot_ctx_[b.slot[k]]);
+        if (p0 < 0 || nr < 1 || p0 >= s_lim || po.next_stok[k][0] < 0 || po.next_stok[k][0] >= kVocab) continue;
+        const int max_look = std::min<int>(ops::kSessTok,
+                                           std::min(1 + std::min(ops::kDrafts, std::min(ndb_max, b.cap[k])), s_lim - p0));
+        int32_t pf_tok[ops::kSessTok];
+        int look_n = 0;
+        for (int j = 0; j < max_look; ++j) {
+          const int32_t t = po.next_stok[k][j];
+          if (t < 0 || t >= kVocab || (j >= nr && t == 0)) break;
+          pf_tok[look_n++] = t;
+        }
+        if (look_n >= 2) engram_prefetch_tokens(b.slot[k], p0, pf_tok, look_n);
+      }
+    }
+  }
   n_steps = n + 1;
   return n;
 }

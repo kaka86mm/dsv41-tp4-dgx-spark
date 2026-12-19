@@ -42,8 +42,8 @@ __device__ __forceinline__ uint64_t ld_acquire_gpu(const unsigned long long* p) 
 __device__ __forceinline__ void st_release_gpu(unsigned long long* p, uint64_t v) {
   asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
-__device__ __forceinline__ void st_relaxed_sys_u32(uint32_t* p, uint32_t v) {
-  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+__device__ __forceinline__ void st_relaxed_sys_u64(uint64_t* p, uint64_t v) {
+  asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
 
 // Sequence number of the collective about to run. Every block of the kernel reads the same value.
@@ -82,8 +82,8 @@ __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint
     }
     if (last) {
       Flag* f = ch.post[slot(s)];
-      st_relaxed_sys_u32(&f->nbytes, nbytes);
-      st_relaxed_sys_u32(&f->op, op);
+      static_assert(offsetof(Flag, nbytes) == 8 && offsetof(Flag, op) == 12, "Flag nbytes/op must form an aligned u64");
+      st_relaxed_sys_u64(reinterpret_cast<uint64_t*>(&f->nbytes), (uint64_t)nbytes | ((uint64_t)op << 32));
       st_release_sys(&f->seq, s);
     }
   }
@@ -166,26 +166,37 @@ __device__ __forceinline__ void bf16x8_to_f32(uint4 v, float f[8]) {
 }
 
 // Fixed-order sum of the 16-byte chunk at byte offset off: ((c0 + c1) + c2) + c3 in fp32.
+// Issue all 4 ranks ld.global.cv loads up front for 4x DRAM MLP, then accumulate in exact rank order 0,1,2,3.
 __device__ __forceinline__ void sum8_bf16(const DevChannel& ch, uint64_t s, size_t off, float out[8]) {
-  bf16x8_to_f32(ld_cv16(src(ch, s, 0) + off), out);
+  const int p = slot(s);
+  const uint4 v0 = ld_cv16(ch.src[p][0] + off);
+  const uint4 v1 = ld_cv16(ch.src[p][1] + off);
+  const uint4 v2 = ld_cv16(ch.src[p][2] + off);
+  const uint4 v3 = ld_cv16(ch.src[p][3] + off);
+  bf16x8_to_f32(v0, out);
+  const uint4 vs[3] = {v1, v2, v3};
 #pragma unroll
-  for (int k = 1; k < kRanks; k++) {
+  for (int k = 0; k < 3; k++) {
     float f[8];
-    bf16x8_to_f32(ld_cv16(src(ch, s, k) + off), f);
+    bf16x8_to_f32(vs[k], f);
 #pragma unroll
     for (int j = 0; j < 8; j++) out[j] += f[j];
   }
 }
 __device__ __forceinline__ float4 sum4_f32(const DevChannel& ch, uint64_t s, size_t off) {
-  uint4 v = ld_cv16(src(ch, s, 0) + off);
-  float4 a = make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
+  const int p = slot(s);
+  const uint4 v0 = ld_cv16(ch.src[p][0] + off);
+  const uint4 v1 = ld_cv16(ch.src[p][1] + off);
+  const uint4 v2 = ld_cv16(ch.src[p][2] + off);
+  const uint4 v3 = ld_cv16(ch.src[p][3] + off);
+  float4 a = make_float4(__uint_as_float(v0.x), __uint_as_float(v0.y), __uint_as_float(v0.z), __uint_as_float(v0.w));
+  const uint4 vs[3] = {v1, v2, v3};
 #pragma unroll
-  for (int k = 1; k < kRanks; k++) {
-    v = ld_cv16(src(ch, s, k) + off);
-    a.x += __uint_as_float(v.x);
-    a.y += __uint_as_float(v.y);
-    a.z += __uint_as_float(v.z);
-    a.w += __uint_as_float(v.w);
+  for (int k = 0; k < 3; k++) {
+    a.x += __uint_as_float(vs[k].x);
+    a.y += __uint_as_float(vs[k].y);
+    a.z += __uint_as_float(vs[k].z);
+    a.w += __uint_as_float(vs[k].w);
   }
   return a;
 }

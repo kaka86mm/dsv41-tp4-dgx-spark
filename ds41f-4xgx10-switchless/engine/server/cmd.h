@@ -21,7 +21,17 @@ void pin_self(int cpu);
 struct Watchdog {
   std::atomic<double> started{0};
   std::atomic<bool> stop{false};
+  std::atomic<const char*> stage{"idle"};
+  std::atomic<int> arg1{0}, arg2{0};
+  std::atomic<const model::Model*> mod{nullptr};
   std::thread th;
+  void arm(const char* stg, int a = 0, int b = 0, const model::Model* m = nullptr) {
+    stage.store(stg, std::memory_order_relaxed);
+    arg1.store(a, std::memory_order_relaxed);
+    arg2.store(b, std::memory_order_relaxed);
+    if (m) mod.store(m, std::memory_order_relaxed);
+    started.store(now_s(), std::memory_order_release);
+  }
   Watchdog(int timeout_s, comm::Ring& ring);
   ~Watchdog();
 };
@@ -41,6 +51,7 @@ enum : int32_t {
   kStSpill,        // state_spill(h)
   kStUnspill,      // state_unspill(h)
   kStKeep,         // state_keep(gen): a planned stop's kept sessions (gen = a | b << 32)
+  kStDropCache,    // state_disk_drop_cache(): POSIX_FADV_DONTNEED on the spill file on every rank
 };
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;
@@ -69,6 +80,7 @@ enum : int32_t {
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
   kCmdBatchPrefill = 22,  // Wave 7B-1: packed multi-session prefill (Model::prefill_batch)
+  kCmdMemCheck = 23,      // Wave 3C: all-rank MemAvailable headroom probe + spill page-cache drop
 };
 enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
 struct Cmd {
@@ -128,6 +140,8 @@ Cmd bcast(comm::Ring& ring, const Cmd& mine);
 void apply_ops(model::Model& m, const Cmd& c);
 // rank 0's payload of nbytes, to every rank (in pieces of 64 KiB, the bootstrap sockets' limit)
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank);
+// Rank-0 zero-copy send overload (const-correct; avoids cloning large prompt/image buffers).
+void bcast_payload_send(comm::Ring& ring, const void* data, size_t nbytes);
 model::Ctl to_ctl(const Cmd& c);
 
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
@@ -204,11 +218,13 @@ struct BatchEntry {
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
 };
 constexpr uint64_t kCtlPauseHi = 1ull << 63;
-inline bool ctl_any(const model::SampleOut& o) { return (o.ctl | o.ctl_hi) != 0; }
+inline bool ctl_any(const model::SampleOut& o) { return (o.ctl | o.ctl_hi | o.ctl2 | o.ctl3) != 0; }
 inline bool ctl_slot(const model::SampleOut& o, int slot) {
-  return slot < 64 ? ((o.ctl & (1ull << slot)) != 0) : ((o.ctl_hi & (1ull << (slot - 64))) != 0);
+  if (slot < 0 || slot >= 255) return false;
+  const uint64_t w = slot < 64 ? o.ctl : slot < 128 ? o.ctl_hi : slot < 192 ? o.ctl2 : o.ctl3;
+  return (w & (1ull << (slot & 63))) != 0;
 }
-inline bool ctl_pause(const model::SampleOut& o) { return (o.ctl_hi & kCtlPauseHi) != 0; }
+inline bool ctl_pause(const model::SampleOut& o) { return (o.ctl3 & kCtlPauseHi) != 0; }
 enum : uint32_t { kBatchSolo = 1, kCmdLoop = 1u << 16 };  // kCmdBatch / kCmdLoop flags
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled
@@ -266,6 +282,13 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
 // Host timeline of the last decode loop (diagnostics): per step, when its sample arrived, when the
 // next step's Engram lookups were submitted, and when the step after was launched.
 extern std::vector<double> g_t_wait, g_t_late, g_t_launch;
+
+// Host /proc/meminfo MemAvailable in bytes (0 on read failure).
+uint64_t host_mem_available();
+// Collective reply to kCmdMemCheck: if force_drop or MemAvailable < threshold_bytes, drops spill
+// page cache and trims glibc heap, then allgathers every rank's MemAvailable into out_avail[4].
+void cluster_mem_reply(model::Model& m, comm::Ring& ring, uint64_t threshold_bytes, bool force_drop,
+                       uint64_t out_avail[4]);
 
 // Ranks 1-3: run rank 0's commands until kCmdStop.
 void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank);

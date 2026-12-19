@@ -37,15 +37,19 @@ void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const f
 // i < n = (pos[rows-1]+1)/ratio (0 past row r's own length), and with bkeys the block maxima (the row's
 // newest block pinned to 0xFFFF). max_n >= n sizes the grid; keys_stride >= max_n rounded up to 256.
 void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n,
-                   uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s);
+                   uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s,
+                   uint32_t* gh = nullptr, bool pin_bkeys = true);
 // The indexer's selection for a prefill chunk's rows on this rank (ascending positions): batches of
 // `batch` rows, each scored (index_score_p) and then selected by attn::index_topk (torch.topk-exact: the
 // min(kmax, len) best positions ascending, -1 padded; out [rows][kmax]) while the batch's keys
 // [batch][keys_stride] are still in L2. With bkeys ([batch][keys_stride/8] scratch) also the pool of
-// layer 20: the best pool_k blocks of 8 positions [rows][pool_k].
+// layer 20: the best pool_k blocks of 8 positions [rows][pool_k]. With gh ([batch][2048] zero-initialised
+// global histogram, self-zeroed on select) and bmax_scratch ([batch][keys_stride/8]), fuses Pass 1 into
+// index_score_p and uses block-max filtering + smem candidate gather (21x fewer key reads at 1M context).
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
-                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s);
+                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, uint32_t* gh = nullptr,
+                  uint16_t* bmax_scratch = nullptr);
 
 // ---- compressor (prefill_comp.cu) -------------------------------------------------------------------
 // attn::compressor_project as a tensor-core GEMM (x [rows][5120] bf16 -> kv, score fp32 [rows][512];
@@ -86,6 +90,9 @@ struct HcBoundary {
   uint8_t *xq4 = nullptr, *xs4 = nullptr;  // Wave 11D: fused lane-matched MXFP4 [rows][2560], ue8m0 [rows][160]
   float *pre_out = nullptr, *post_out = nullptr, *comb_out = nullptr;
   float* proj_out = nullptr;          // optional [rows][25]: hc_fn . y and sum(y^2) (tests)
+  bool skip_x_out = false;     // Wave 13: caller will not read x_out (normed p.y); skip DRAM write when x_raw is in SMEM
+  bool discard_sub = false;    // Wave 1F: discard dead L2 lines of sub after reading (128B aligned)
+  bool discard_res = false;    // Wave 1F: discard dead L2 lines of res after reading (128B aligned)
 };
 void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s);
 // hc_boundary_p's rows per CTA (4, 8, 16, 32; -1: by the chunk's rows; 0: the default) and L2 prefetch

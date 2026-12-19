@@ -125,6 +125,7 @@ struct StoreStats {
   uint64_t requests = 0, lookups = 0, hits = 0, joined = 0;  // joined: miss on a row already in flight
   uint64_t reads = 0, read_bytes = 0, evictions = 0;
   uint64_t pad_reads = 0;  // discarded reads that rounded a batch up to read_batch
+  uint64_t pf_submitted = 0, pf_hits = 0, pf_dedup = 0, pf_issued = 0;
 };
 
 class Store {
@@ -135,11 +136,15 @@ class Store {
   Store& operator=(const Store&) = delete;
 
   void submit(const Request& r);  // non-blocking, from one control thread
+  // Fire-and-forget asynchronous RowCache warm for lookahead positions (non-blocking, demand-priority,
+  // deduplicated against cache and in-flight misses). ids [n_pos][kLayers][kCols] need not outlive this call.
+  void prefetch(int layer, const uint32_t* ids, int n_pos);
   static void wait(const Request& r) {
     while (r.done->load(std::memory_order_acquire) != r.seq) {
     }
   }
-  StoreStats stats() const;  // approximate while requests are in flight
+  StoreStats stats() const;
+  std::string debug_str() const;  // approximate while requests are in flight
   void clear_cache();        // drop every cached row (between benchmarks); call when idle
   const Split& split() const;
 
