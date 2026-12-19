@@ -602,6 +602,94 @@ std::vector<int> parse_list(const std::string& s) {
   return v;
 }
 
+void test_bulk_hc_ring(comm::Ring& ring, const std::vector<int>& rows) {
+  const comm::DevChannel& ch = ring.dev();
+  const int rank = ring.rank();
+  for (int R : rows) {
+    Inputs in(R);
+    for (bool f32 : {false, true}) {
+      for (bool bf16_wire : {false, true}) {
+        if (!f32 && bf16_wire) continue;  // bf16 partials are always bf16 on the wire
+        Outs ref(R), got(R);
+        const std::string t = "R=" + std::to_string(R) + (f32 ? " fp32" : " bf16") +
+                              (f32 ? (bf16_wire ? " bf16-wire" : " f32-rs") : "");
+        Dev<bf16> tmp((size_t)R * kDim);
+        if (!f32) {
+          comm::allreduce_bulk_bf16(ch, B(in.pb[rank].p), B(ref.sub.p), (size_t)R * kDim, g_s);
+          attn::hc_post(ref.sub.p, in.x.p, in.post.p, in.comb.p, R, ref.stream.p, g_s);
+          attn::hc_pre(ref.stream.p, in.pre.p, R, nullptr, ref.yraw.p, nullptr, g_s);
+        } else if (!bf16_wire) {
+          comm::allreduce_bulk_f32_bf16(ch, in.pf[rank].p, B(ref.sub.p), (size_t)R * kDim, g_s);
+          attn::hc_post(ref.sub.p, in.x.p, in.post.p, in.comb.p, R, ref.stream.p, g_s);
+          attn::hc_pre(ref.stream.p, in.pre.p, R, nullptr, ref.yraw.p, nullptr, g_s);
+        } else {
+          model::ops::f32_to_bf16(in.pf[rank].p, tmp.p, R * kDim, g_s);
+          comm::allreduce_bulk_bf16(ch, tmp.p, B(ref.sub.p), (size_t)R * kDim, g_s);
+          attn::hc_post_pre(ref.sub.p, in.x.p, in.post.p, in.comb.p, in.pre.p, R, ref.stream.p, ref.yraw.p, g_s);
+        }
+        model::ops::allreduce_bulk_hc(ch, in.part(rank, f32), f32, bf16_wire, R, B(in.x.p), in.post.p, in.comb.p,
+                                      in.pre.p, B(got.stream.p), B(got.yraw.p), B(got.sub.p), g_s);
+        same(t + " sub", ref.sub, got.sub);
+        same(t + " stream", ref.stream, got.stream);
+        same(t + " yraw", ref.yraw, got.yraw);
+
+        // Graph benchmark: 20 reps of 10 calls each
+        auto time_it = [&](auto fn) {
+          cudaGraph_t g;
+          CUDA_CHECK(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeThreadLocal));
+          for (int i = 0; i < 10; ++i) fn();
+          CUDA_CHECK(cudaStreamEndCapture(g_s, &g));
+          cudaGraphExec_t ge;
+          CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
+          CUDA_CHECK(cudaGraphDestroy(g));
+          cudaEvent_t e0, e1;
+          CUDA_CHECK(cudaEventCreate(&e0));
+          CUDA_CHECK(cudaEventCreate(&e1));
+          std::vector<float> times;
+          ring.barrier();
+          for (int it = 0; it < 16; ++it) {
+            CUDA_CHECK(cudaEventRecord(e0, g_s));
+            CUDA_CHECK(cudaGraphLaunch(ge, g_s));
+            CUDA_CHECK(cudaEventRecord(e1, g_s));
+            CUDA_CHECK(cudaStreamSynchronize(g_s));
+            float ms = 0;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            if (it >= 2) times.push_back(ms * 1000.f / 10.f);
+          }
+          CUDA_CHECK(cudaEventDestroy(e0));
+          CUDA_CHECK(cudaEventDestroy(e1));
+          CUDA_CHECK(cudaGraphExecDestroy(ge));
+          std::sort(times.begin(), times.end());
+          return times[times.size() / 2];
+        };
+        float t_sep = time_it([&] {
+          if (!f32) {
+            comm::allreduce_bulk_bf16(ch, B(in.pb[rank].p), B(ref.sub.p), (size_t)R * kDim, g_s);
+            attn::hc_post(ref.sub.p, in.x.p, in.post.p, in.comb.p, R, ref.stream.p, g_s);
+            attn::hc_pre(ref.stream.p, in.pre.p, R, nullptr, ref.yraw.p, nullptr, g_s);
+          } else if (!bf16_wire) {
+            comm::allreduce_bulk_f32_bf16(ch, in.pf[rank].p, B(ref.sub.p), (size_t)R * kDim, g_s);
+            attn::hc_post(ref.sub.p, in.x.p, in.post.p, in.comb.p, R, ref.stream.p, g_s);
+            attn::hc_pre(ref.stream.p, in.pre.p, R, nullptr, ref.yraw.p, nullptr, g_s);
+          } else {
+            model::ops::f32_to_bf16(in.pf[rank].p, tmp.p, R * kDim, g_s);
+            comm::allreduce_bulk_bf16(ch, tmp.p, B(ref.sub.p), (size_t)R * kDim, g_s);
+            attn::hc_post_pre(ref.sub.p, in.x.p, in.post.p, in.comb.p, in.pre.p, R, ref.stream.p, ref.yraw.p, g_s);
+          }
+        });
+        float t_fused = time_it([&] {
+          model::ops::allreduce_bulk_hc(ch, in.part(rank, f32), f32, bf16_wire, R, B(in.x.p), in.post.p, in.comb.p,
+                                        in.pre.p, B(got.stream.p), B(got.yraw.p), nullptr, g_s);
+        });
+        if (rank == 0)
+          std::printf("  R=%2d %-4s wire=%d (cap=%u): separate=%.1f us  fused_bulk_hc=%.1f us  diff=%+.1f us (%.1f%%)  fails=%d\n",
+                      R, f32 ? "f32" : "bf16", (int)bf16_wire, ch.cap, t_sep, t_fused, t_fused - t_sep,
+                      (t_fused - t_sep) / t_sep * 100.f, g_fail);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -635,6 +723,9 @@ int main(int argc, char** argv) {
     if (w == "test") {
       if (o.mode == comm::Options::kRing) die("test runs in loop mode (one box)");
       test(rows.empty() ? std::vector<int>{1, 6, 8} : rows, o);
+    } else if (w == "bulkhc") {
+      comm::Ring ring(o);
+      test_bulk_hc_ring(ring, rows.empty() ? std::vector<int>{16, 24, 32, 48, 64} : rows);
     } else if (w == "bench") {
       comm::Ring ring(o);
       bench(ring, rows.empty() ? std::vector<int>{1, 6} : rows, n, rounds, o.mode != comm::Options::kRing);

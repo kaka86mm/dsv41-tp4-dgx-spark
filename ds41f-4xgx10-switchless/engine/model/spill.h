@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -21,12 +22,19 @@
 
 #include <cuda_runtime.h>
 
+#include "engram/uring.h"
 #include "model/state.h"
 
 namespace model::detail {
 
 class SpillFile {
  public:
+  static constexpr int kReadBufs = 4;
+  struct ReadReq {
+    void* dst;
+    size_t bytes;
+    size_t off;
+  };
   // <base>.spill of `bytes`, with `staging` bytes of pinned memory for writes in flight; its directory
   // made (mode 0700: kept sessions are conversations). An earlier run's file is removed first, unless
   // `reuse`: then it is opened as it is (checked before: state.cu kept_check). Dies when the directory or
@@ -55,6 +63,10 @@ class SpillFile {
   // `bytes` of the file at `off` to device memory at dst, queued on st (the read itself is done when
   // this returns; its buffer is read again only after the copy).
   void read(void* dst, size_t bytes, size_t off, cudaStream_t st);
+  // Pipelined batch read (io_uring high-QD when available, overlapping NVMe reads with H2D copies and
+  // optional per-block on_copied callbacks on st; graceful fallback to read() otherwise).
+  void read_batch(const ReadReq* reqs, size_t n, cudaStream_t st,
+                  void (*on_copied)(void* ctx, size_t idx) = nullptr, void* ctx = nullptr);
 
   // The checksum slot of the block at file offset `off`: as it went out, or as it came back.
   uint64_t* sum(size_t off, bool back) { return sums_ + (back ? slots_ : 0) + off / kPoolGrain; }
@@ -62,6 +74,7 @@ class SpillFile {
   const std::string& path() const { return path_; }
   size_t size() const { return size_; }
   bool direct() const { return direct_; }
+  bool using_uring() const { return uring_on_; }
   int fd() const { return fd_; }
 
  private:
@@ -80,10 +93,15 @@ class SpillFile {
   size_t size_ = 0;
   bool direct_ = true;
   bool keep_ = false;
-  uint8_t* stage_ = nullptr;  // pinned
-  Pool stage_pool_;           // offsets into stage_ (base null)
-  uint8_t* rbuf_[2] = {};     // pinned read buffers of kReadBuf
-  cudaEvent_t rev_[2] = {};   // their last copies
+  bool uring_on_ = false;
+  int write_qd_ = 32;
+  int read_qd_ = 16;
+  size_t chunk_bytes_ = 1u << 20;
+  std::unique_ptr<engram::Uring> ruring_;  // caller-thread io_uring for read_batch
+  uint8_t* stage_ = nullptr;               // pinned
+  Pool stage_pool_;                        // offsets into stage_ (base null)
+  uint8_t* rbuf_[kReadBufs] = {};          // pinned read buffers of kReadBuf
+  cudaEvent_t rev_[kReadBufs] = {};        // their last copies
   int rnext_ = 0;
   uint64_t* sums_ = nullptr;  // pinned: 2 x slots_, out then back
   size_t slots_ = 0;

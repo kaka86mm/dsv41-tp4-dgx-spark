@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 #include "common/check.h"
 
@@ -18,39 +19,18 @@ namespace engram {
 class Uring {
  public:
   explicit Uring(unsigned entries, unsigned flags = 0) {
-    io_uring_params p;
-    std::memset(&p, 0, sizeof(p));
-    p.flags = flags;
-    fd_ = int(syscall(__NR_io_uring_setup, entries, &p));
-    if (fd_ < 0) die("io_uring_setup(%u): %s", entries, strerror(errno));
-    sq_sz_ = p.sq_off.array + p.sq_entries * sizeof(unsigned);
-    cq_sz_ = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
-    const bool single = p.features & IORING_FEAT_SINGLE_MMAP;
-    if (single) sq_sz_ = cq_sz_ = sq_sz_ > cq_sz_ ? sq_sz_ : cq_sz_;
-    sq_ptr_ = map(sq_sz_, IORING_OFF_SQ_RING);
-    cq_ptr_ = single ? sq_ptr_ : map(cq_sz_, IORING_OFF_CQ_RING);
-    sqes_sz_ = p.sq_entries * sizeof(io_uring_sqe);
-    sqes_ = static_cast<io_uring_sqe*>(map(sqes_sz_, IORING_OFF_SQES));
-    auto* sq = static_cast<uint8_t*>(sq_ptr_);
-    auto* cq = static_cast<uint8_t*>(cq_ptr_);
-    sq_head_ = reinterpret_cast<unsigned*>(sq + p.sq_off.head);
-    sq_tail_ = reinterpret_cast<unsigned*>(sq + p.sq_off.tail);
-    sq_mask_ = *reinterpret_cast<unsigned*>(sq + p.sq_off.ring_mask);
-    sq_entries_ = p.sq_entries;
-    auto* array = reinterpret_cast<unsigned*>(sq + p.sq_off.array);
-    for (unsigned i = 0; i < sq_entries_; i++) array[i] = i;
-    cq_head_ = reinterpret_cast<unsigned*>(cq + p.cq_off.head);
-    cq_tail_ = reinterpret_cast<unsigned*>(cq + p.cq_off.tail);
-    cq_mask_ = *reinterpret_cast<unsigned*>(cq + p.cq_off.ring_mask);
-    cq_entries_ = p.cq_entries;
-    cqes_ = reinterpret_cast<io_uring_cqe*>(cq + p.cq_off.cqes);
-    local_tail_ = published_ = *sq_tail_;
+    if (!init(entries, flags)) die("io_uring_setup(%u): %s", entries, strerror(errno));
+  }
+  static std::unique_ptr<Uring> create_optional(unsigned entries, unsigned flags = 0) {
+    std::unique_ptr<Uring> u(new Uring(NoDie{}));
+    if (!u->init(entries, flags)) return nullptr;
+    return u;
   }
   ~Uring() {
-    munmap(sqes_, sqes_sz_);
-    if (cq_ptr_ != sq_ptr_) munmap(cq_ptr_, cq_sz_);
-    munmap(sq_ptr_, sq_sz_);
-    close(fd_);
+    if (sqes_) munmap(sqes_, sqes_sz_);
+    if (cq_ptr_ && cq_ptr_ != sq_ptr_) munmap(cq_ptr_, cq_sz_);
+    if (sq_ptr_) munmap(sq_ptr_, sq_sz_);
+    if (fd_ >= 0) close(fd_);
   }
   Uring(const Uring&) = delete;
   Uring& operator=(const Uring&) = delete;
@@ -88,6 +68,22 @@ class Uring {
     s->buf_index = uint16_t(buf_index);
     s->user_data = user_data;
   }
+  void prep_read(io_uring_sqe* s, int fd, void* buf, unsigned len, uint64_t off, uint64_t user_data) {
+    s->opcode = IORING_OP_READ;
+    s->fd = fd;
+    s->addr = reinterpret_cast<uint64_t>(buf);
+    s->len = len;
+    s->off = off;
+    s->user_data = user_data;
+  }
+  void prep_write(io_uring_sqe* s, int fd, const void* buf, unsigned len, uint64_t off, uint64_t user_data) {
+    s->opcode = IORING_OP_WRITE;
+    s->fd = fd;
+    s->addr = reinterpret_cast<uint64_t>(buf);
+    s->len = len;
+    s->off = off;
+    s->user_data = user_data;
+  }
 
   // Publishes the queued SQEs and enters the kernel to submit them, optionally waiting for
   // `wait_nr` completions. Returns the number submitted.
@@ -117,6 +113,38 @@ class Uring {
   void cq_advance(unsigned n) { __atomic_store_n(cq_head_, *cq_head_ + n, __ATOMIC_RELEASE); }
 
  private:
+  struct NoDie {};
+  explicit Uring(NoDie) {}
+  bool init(unsigned entries, unsigned flags) {
+    io_uring_params p;
+    std::memset(&p, 0, sizeof(p));
+    p.flags = flags;
+    fd_ = int(syscall(__NR_io_uring_setup, entries, &p));
+    if (fd_ < 0) return false;
+    sq_sz_ = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+    cq_sz_ = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
+    const bool single = p.features & IORING_FEAT_SINGLE_MMAP;
+    if (single) sq_sz_ = cq_sz_ = sq_sz_ > cq_sz_ ? sq_sz_ : cq_sz_;
+    sq_ptr_ = map(sq_sz_, IORING_OFF_SQ_RING);
+    cq_ptr_ = single ? sq_ptr_ : map(cq_sz_, IORING_OFF_CQ_RING);
+    sqes_sz_ = p.sq_entries * sizeof(io_uring_sqe);
+    sqes_ = static_cast<io_uring_sqe*>(map(sqes_sz_, IORING_OFF_SQES));
+    auto* sq = static_cast<uint8_t*>(sq_ptr_);
+    auto* cq = static_cast<uint8_t*>(cq_ptr_);
+    sq_head_ = reinterpret_cast<unsigned*>(sq + p.sq_off.head);
+    sq_tail_ = reinterpret_cast<unsigned*>(sq + p.sq_off.tail);
+    sq_mask_ = *reinterpret_cast<unsigned*>(sq + p.sq_off.ring_mask);
+    sq_entries_ = p.sq_entries;
+    auto* array = reinterpret_cast<unsigned*>(sq + p.sq_off.array);
+    for (unsigned i = 0; i < sq_entries_; i++) array[i] = i;
+    cq_head_ = reinterpret_cast<unsigned*>(cq + p.cq_off.head);
+    cq_tail_ = reinterpret_cast<unsigned*>(cq + p.cq_off.tail);
+    cq_mask_ = *reinterpret_cast<unsigned*>(cq + p.cq_off.ring_mask);
+    cq_entries_ = p.cq_entries;
+    cqes_ = reinterpret_cast<io_uring_cqe*>(cq + p.cq_off.cqes);
+    local_tail_ = published_ = *sq_tail_;
+    return true;
+  }
   void* map(size_t sz, uint64_t off) {
     void* p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd_, off);
     if (p == MAP_FAILED) die("io_uring mmap: %s", strerror(errno));
@@ -126,10 +154,10 @@ class Uring {
   int fd_ = -1;
   void *sq_ptr_ = nullptr, *cq_ptr_ = nullptr;
   size_t sq_sz_ = 0, cq_sz_ = 0, sqes_sz_ = 0;
-  unsigned *sq_head_, *sq_tail_, *cq_head_, *cq_tail_;
-  unsigned sq_mask_, cq_mask_, sq_entries_, cq_entries_;
-  io_uring_sqe* sqes_;
-  io_uring_cqe* cqes_;
+  unsigned *sq_head_ = nullptr, *sq_tail_ = nullptr, *cq_head_ = nullptr, *cq_tail_ = nullptr;
+  unsigned sq_mask_ = 0, cq_mask_ = 0, sq_entries_ = 0, cq_entries_ = 0;
+  io_uring_sqe* sqes_ = nullptr;
+  io_uring_cqe* cqes_ = nullptr;
   unsigned local_tail_ = 0, published_ = 0;
 };
 

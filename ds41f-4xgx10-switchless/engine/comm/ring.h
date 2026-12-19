@@ -40,10 +40,20 @@ enum Op : uint32_t { kOpAllExchange = 0, kOpReduceScatter = 1 };
 
 // The flags a rank waits on before reading a collective's contributions: both halves of each
 // neighbour's direct write (they may travel on different PCI domains) and the two relayed halves.
-enum WaitFlag { kWaitPrevA, kWaitPrevB, kWaitNextA, kWaitNextB, kWaitOpp0, kWaitOpp1, kNumWait };
+enum WaitFlag {
+  kWaitPrevA,
+  kWaitPrevB,
+  kWaitNextA,
+  kWaitNextB,
+  kWaitOpp0a,
+  kWaitOpp0b,
+  kWaitOpp1a,
+  kWaitOpp1b,
+  kNumWait
+};
 
 // Buffer sets: collective s uses set s % kSlots.
-constexpr int kSlots = 3;
+constexpr int kSlots = 4;
 
 // What a kernel needs to take part in collectives. Plain data, passed by value.
 struct DevChannel {
@@ -103,6 +113,26 @@ struct Options {
   // Proxy-side statistics per (op, size class), printed to stderr every stats_s seconds while there is traffic
   // (diagnostics: every data chain is then signalled). -1: from the environment (DSGB10_COMM_STATS), 0 = off.
   int stats_s = -1;
+  // Cut-through relay + dual-domain balanced all-exchange: when a relayed segment A is at least this many bytes
+  // (and split across domains), split A into 4 pipelined slices so the neighbour relays slice 0 while slices 1..3
+  // are still in flight, and alternate all-exchange relay slices across both PCI domains (0.75n / 0.75n).
+  // -1: from DSGB10_RING_CUT (default 8192 when fast-path env is enabled, 0 otherwise); 0 = off.
+  int cut_from = -1;
+  // Env-gated RDMA fast-path controls (-1: read env / DSGB10_RING_FAST umbrella, default 0 = off):
+  //   DSGB10_RING_RQP=0|1|2        dedicated relay QP per (peer, domain): 0=off, 1=both ax+rs, 2=ax-only (keeps rs on main qp)
+  //   DSGB10_RING_RO=0|1|2         PCIe Relaxed Ordering (1: local DMA read lkey RO; 2: local+remote data RO, strict flag MR)
+  //   DSGB10_RING_NSLICE=N         default cut-through relay slices for both ax & rs (default 4)
+  //   DSGB10_RING_NSLICE_AX=N      cut-through slices for op=ax (1=off, or 2|4|8|16|32; overrides NSLICE)
+  //   DSGB10_RING_NSLICE_RS=N      cut-through slices for op=rs (1=off, or 2..32; overrides NSLICE)
+  //   DSGB10_RING_RSLACK=1|2       relay completion slack (2 safe with kSlots=4, removes inter-op relay stall)
+  //   DSGB10_RING_PIPE=1           depth-2 in-flight pipelining in collectives.cu (allgather/reduce_scatter/alltoall)
+  //   DSGB10_RING_FAST=1|2         umbrella: 1=(RQP=1,RO=1,NSLICE=8,RSLACK=2,PIPE=1), 2=(RQP=1,RO=2,NSLICE=16,RSLACK=2,PIPE=1)
+  int rqp = -1;
+  int ro = -1;
+  int nslices = -1;
+  int nslices_ax = -1;
+  int nslices_rs = -1;
+  int rslack = -1;
 };
 
 // Proxy-side timeline of one collective, CLOCK_MONOTONIC_RAW ns on this box (0: not seen).
