@@ -22,10 +22,10 @@ target_link_libraries(bench_kernels dsk_kernels)
 
 # the prefill attention side (M5, part 2), checked against engine/attn's kernels and reference cases
 add_executable(test_pure_fp8_port tests/test_pure_fp8_port.cu)
-target_link_libraries(test_pure_fp8_port dsk_kernels)
+target_link_libraries(test_pure_fp8_port dsk_kernels dsattn)
 
 add_executable(test_decode_moe_port tests/test_decode_moe_port.cu)
-target_link_libraries(test_decode_moe_port dsk_kernels)
+target_link_libraries(test_decode_moe_port dsk_kernels dsattn)
 
 add_executable(test_pattn tests/test_pattn.cu)
 target_link_libraries(test_pattn dsk_kernels dsattn)
