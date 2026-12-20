@@ -1505,7 +1505,6 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
 }
 
 uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink) {
-  detail::pf_l2_pin_disarm(st);
   if (!bound) die("model: step before bind");
   const int pos_last = pos0 + R - 1;
   if (R < 1 || R > kMaxRows || pos0 < 0 || pos_last >= slot_ctx_[cur_slot] ||
@@ -1540,7 +1539,6 @@ uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampl
 }
 
 uint64_t Model::Impl::launch_batch(const Batch& b) {
-  detail::pf_l2_pin_disarm(st);
   if (!bound) die("model: step before bind");
   const int R = b.R;
   if (R < 1 || R > kMaxRows || b.nsess < 1 || b.nsess > ops::kMaxSess || b.sess[0] != 0 || b.sess[R - 1] != b.nsess - 1)
