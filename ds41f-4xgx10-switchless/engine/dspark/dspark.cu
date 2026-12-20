@@ -197,6 +197,167 @@ __global__ void __launch_bounds__(32 * kDraft) router3_kernel(const float* logit
   }
 }
 
+// Drafter-only OEA router (DSGB10_DRAFT_OEA=K0,KP[,MINR], e.g. 2,8 or 2,8,20; MIT-adapted from Thor TP4
+// router3_wide_oea_kernel): keeps each draft row's top k0 experts exact and prefers the pass's shared core
+// experts among top kp for the remaining kTopK - k0 picks. 100% lossless on the target model (drafter proposals
+// only). MINR (default 3): only runs OEA for passes of at least MINR rows, so solo passes (R=5..7) can stay exact.
+__global__ void __launch_bounds__(512) router3_oea_kernel(int R, int oea_k0, int oea_kp, int oea_minr,
+                                                          const float* logits, const float* bias, int* idx,
+                                                          float* wts, bool zdup) {
+  __shared__ uint32_t cmask[4];
+  __shared__ int s_cand_id[16][12];
+  __shared__ float s_cand_sc[16][12];
+  __shared__ int s_ids[16][kTopK];
+  __shared__ float s_picked[16][kTopK];
+  pdl_trigger();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (threadIdx.x < 4) cmask[threadIdx.x] = 0u;
+  __syncthreads();  // cmask zeroed before any warp's first-loop atomicOr
+  float b[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) b[j] = bias[lane + 32 * j];
+  pdl_wait();
+  const bool use_oea = oea_k0 > 0 && oea_k0 < kTopK && oea_kp >= kTopK && R >= oea_minr;
+  if (use_oea) {
+    for (int r = warp; r < R; r += 16) {
+      float sc[4], key[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float l = logits[(size_t)r * kExperts + lane + 32 * j];
+        sc[j] = sqrtf(l > 20.f ? l : log1pf(expf(l)));
+        key[j] = sc[j] + b[j];
+      }
+      for (int k = 0; k < oea_k0; ++k) {
+        float bv = -INFINITY;
+        int bj = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (key[j] > bv) bv = key[j], bj = j;
+        int be = bv == -INFINITY ? 1 << 30 : lane + 32 * bj;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+          const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+          if (better(ov, oe, bv, be)) bv = ov, be = oe;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (lane + 32 * j == be) key[j] = -INFINITY;
+        if (lane == 0 && be < kExperts) atomicOr(&cmask[be >> 5], 1u << (be & 31));
+      }
+    }
+    __syncthreads();
+  }
+  for (int r = warp; r < R; r += 16) {
+    float sc[4], key[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float l = logits[(size_t)r * kExperts + lane + 32 * j];
+      sc[j] = sqrtf(l > 20.f ? l : log1pf(expf(l)));
+      key[j] = sc[j] + b[j];
+    }
+    const int k_exact = use_oea ? oea_k0 : kTopK;
+    for (int k = 0; k < k_exact; ++k) {
+      float bv = -INFINITY;
+      int bj = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        if (key[j] > bv) bv = key[j], bj = j;
+      int be = bv == -INFINITY ? 1 << 30 : lane + 32 * bj;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+        if (better(ov, oe, bv, be)) bv = ov, be = oe;
+      }
+      float s = 0.f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
+      const float ps = __shfl_sync(0xffffffffu, s, be & 31);
+      if (lane == 0) {
+        s_ids[warp][k] = be;
+        s_picked[warp][k] = ps;
+      }
+    }
+    if (use_oea) {
+      const int extra = min(oea_kp - oea_k0, 12);
+      for (int p = 0; p < extra; ++p) {
+        float bv = -INFINITY;
+        int bj = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (key[j] > bv) bv = key[j], bj = j;
+        int be = bv == -INFINITY ? 1 << 30 : lane + 32 * bj;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+          const int oe = __shfl_xor_sync(0xffffffffu, be, o);
+          if (better(ov, oe, bv, be)) bv = ov, be = oe;
+        }
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
+        const float ps = __shfl_sync(0xffffffffu, s, be & 31);
+        if (lane == 0) {
+          s_cand_id[warp][p] = be;
+          s_cand_sc[warp][p] = ps;
+        }
+      }
+      if (lane == 0) {
+        uint32_t used = 0u;
+        for (int k = oea_k0; k < kTopK; ++k) {
+          int chosen = -1;
+          for (int p = 0; p < extra; ++p) {
+            const int cid = s_cand_id[warp][p];
+            if ((used & (1u << p)) == 0u && cid < kExperts && ((cmask[cid >> 5] >> (cid & 31)) & 1u)) {
+              chosen = p;
+              break;
+            }
+          }
+          if (chosen < 0) {
+            for (int p = 0; p < extra; ++p) {
+              if ((used & (1u << p)) == 0u) {
+                chosen = p;
+                break;
+              }
+            }
+          }
+          used |= (1u << chosen);
+          s_ids[warp][k] = s_cand_id[warp][chosen];
+          s_picked[warp][k] = s_cand_sc[warp][chosen];
+        }
+      }
+    }
+    __syncwarp();
+    const float sum = __fadd_rn(__fadd_rn(__fadd_rn(s_picked[warp][0], s_picked[warp][2]), s_picked[warp][1]), 1e-20f);
+    if (lane < kTopKPad) {
+      const int k = lane % kTopK;
+      idx[(size_t)r * kTopKPad + lane] = s_ids[warp][k];
+      wts[(size_t)r * kTopKPad + lane] =
+          zdup && lane >= kTopK ? 0.f : __fmul_rn(__fdiv_rn(s_picked[warp][k], sum), kRouteScale);
+    }
+  }
+}
+
+struct DraftOea {
+  int k0 = 0, kp = 0, min_rows = 3;
+};
+DraftOea draft_oea_cfg() {
+  static const DraftOea cfg = [] {
+    DraftOea c{};
+    if (const char* e = getenv("DSGB10_DRAFT_OEA"); e && *e) {
+      int k0 = 0, kp = 0, minr = 3;
+      const int n = std::sscanf(e, "%d,%d,%d", &k0, &kp, &minr);
+      if ((n == 2 || n == 3) && k0 > 0 && k0 < kTopK && kp >= kTopK && minr >= 1)
+        c.k0 = k0, c.kp = kp, c.min_rows = minr;
+    }
+    return c;
+  }();
+  return cfg;
+}
+
 // Step j of the Markov chain on this rank's vocab slice: the Markov embedding e of the step's token (ids[0] for
 // j = 0, else the gathered argmax of step j - 1; forced[j] when given), bias = head slice . e (fp32), dl[j] =
 // logits[j] + bias, and dl[j]'s argmax (ties: the lowest id). A warp per L2 row group of 8 rows: lane l holds 8
@@ -1540,6 +1701,31 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
     CUDA_CHECK(cudaDeviceSynchronize());
     if (rank_ == 0) std::printf("dspark: rank 0: DSGB10_DRAFT_FP4=%d (100%% output-lossless)\n", dfp4);
   }
+  if (const char* e = getenv("DSGB10_DRAFT_GATE_FP8"); e && *e && atoi(e) != 0) {
+    // Drafter-only FP8 router gates (DSGB10_DRAFT_GATE_FP8=1): quantize each block's router rows once BF16 L2 ->
+    // e4m3 L1 + ue8m0 scales (~2 MB total); the target model's weights stay untouched.
+    for (int i = 0; i < kBlocks; ++i) {
+      BlockW& bw = w_.b[i];
+      const uint8_t* src = bw.gate_all ? bw.gate_all : bw.gate;
+      if (!src) continue;
+      const int N = bw.gate_all ? kExperts : 32;
+      uint8_t *gq = nullptr, *gs = nullptr;
+      CUDA_CHECK(cudaMalloc(&gq, (size_t)N * kDim));
+      CUDA_CHECK(cudaMalloc(&gs, (size_t)(N / 32) * (kDim / 32)));
+      b.fp4_allocs.push_back(gq);
+      b.fp4_allocs.push_back(gs);
+      dsk::quant_bf16_l2_to_fp8_l1(src, gq, gs, N, kDim, nullptr);
+      bw.gate_fp8 = gq, bw.gate_fp8_s = gs;
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (rank_ == 0) std::printf("dspark: rank 0: DSGB10_DRAFT_GATE_FP8=1 (100%% output-lossless)\n");
+  }
+  if (rank_ == 0) {
+    const DraftOea doea = draft_oea_cfg();
+    if (doea.k0 > 0)
+      std::fprintf(stderr, "dspark: DSGB10_DRAFT_OEA=%d,%d,%d (router3_oea_kernel active for R>=%d, 100%% target-lossless)\n",
+                   doea.k0, doea.kp, doea.min_rows, doea.min_rows);
+  }
   {  // blk7: the block rows into device memory, read back (every rank the same environment)
     int* o;
     int got[2] = {-1, -1};
@@ -1770,10 +1956,13 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
       dsk::gemv_fp8(b.oq, b.os, nd, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.part), cob, s);
     {  // draft-pass prefetch site 1: the router rows and the shared expert, under the all-reduce and the FFN's mHC front
       const bool sh4 = w.moe.sh_w1_4 != nullptr;
-      const void* const p[4] = {w.gate_all, sh4 ? w.moe.sh_w1_4 : w.moe.sh_w1, sh4 ? w.moe.sh_w3_4 : w.moe.sh_w3,
+      const void* const gsrc = w.gate_fp8 ? w.gate_fp8 : w.gate_all;
+      const void* const p[4] = {gsrc, sh4 ? w.moe.sh_w1_4 : w.moe.sh_w1, sh4 ? w.moe.sh_w3_4 : w.moe.sh_w3,
                                 sh4 ? w.moe.sh_w2_4 : w.moe.sh_w2};
       const size_t shn = sh4 ? (size_t)576 * kDim / 2 : (size_t)576 * kDim;
-      const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, shn, shn, shn};
+      const size_t gn = w.gate_fp8 ? (size_t)(w.gate_all ? kExperts : 32) * kDim
+                                  : (w.gate_all ? (size_t)kExperts * kDim * 2 : 0);
+      const size_t n[4] = {gn, shn, shn, shn};
       comm_->prefetch(1, p, n, 4, s);
     }
     if (!taps.attn_out[i] && comm_->all_reduce_hc(b.part, false, nd, b.xa, b.post, b.comb, b.xb, s)) {
@@ -1790,15 +1979,28 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
     mix(b.xb, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
     tap_mix(taps.mix[i][1], b.pre, b.post, b.comb, s);
     tap(taps.ffn_in[i], b.y, rows_bytes, s);
-    if (w.gate_all) {
+    if (w.gate_fp8) {
+      if (w.gate_all) {
+        dsk::gemv_fp8w_f32(bf(b.y), nd, w.gate_fp8, w.gate_fp8_s, kExperts, kDim, b.lg, cg, s);
+      } else {
+        dsk::gemv_fp8w_f32(bf(b.y), nd, w.gate_fp8, w.gate_fp8_s, 32, kDim, b.lg_r, cg, s);
+        const GatherSeg gl{b.lg_r, 32 * 4, b.lg, kExperts * 4, 32 * 4, nd};
+        comm_->all_gather(&gl, 1, s);  // COLLECTIVE: all-gather of the router logits
+      }
+    } else if (w.gate_all) {
       dsk::gemv_bf16(bf(b.y), nd, w.gate_all, kExperts, kDim, b.lg, nullptr, cg, false, s);
     } else {
       dsk::gemv_bf16(bf(b.y), nd, w.gate, 32, kDim, b.lg_r, nullptr, cg, false, s);
       const GatherSeg gl{b.lg_r, 32 * 4, b.lg, kExperts * 4, 32 * 4, nd};
       comm_->all_gather(&gl, 1, s);  // COLLECTIVE: all-gather of the router logits
     }
-    launch(router3_kernel<false>, dim3(1), dim3(32 * nd), 0, s, true, (const float*)b.lg, w.gate_bias, b.idx,
-           b.wts, false);
+    const DraftOea doea = draft_oea_cfg();
+    if (doea.k0 > 0 && nd >= doea.min_rows)
+      launch(router3_oea_kernel, dim3(1), dim3(512), 0, s, true, nd, doea.k0, doea.kp, doea.min_rows,
+             (const float*)b.lg, w.gate_bias, b.idx, b.wts, false);
+    else
+      launch(router3_kernel<false>, dim3(1), dim3(32 * nd), 0, s, true, (const float*)b.lg, w.gate_bias, b.idx,
+             b.wts, false);
     tap(taps.route_idx[i], b.idx, nd * kTopKPad * 4, s);
     tap(taps.route_w[i], b.wts, nd * kTopKPad * 4, s);
     dsk::moe(b.xq, b.xs, nd, b.idx, b.wts, w.moe, b.moe_ws, b.ymoe, mc, s);
@@ -2026,15 +2228,28 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     }
     // ---- FFN sublayer: 128 experts, top-3 per row, and the shared expert
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
-    if (w.gate_all) {
+    if (w.gate_fp8) {
+      if (w.gate_all) {
+        dsk::gemv_fp8w_f32(bf(b.by), R, w.gate_fp8, w.gate_fp8_s, kExperts, kDim, b.blg, cg, s);
+      } else {
+        dsk::gemv_fp8w_f32(bf(b.by), R, w.gate_fp8, w.gate_fp8_s, 32, kDim, b.blg_r, cg, s);
+        const GatherSeg gl{b.blg_r, 32 * 4, b.blg, kExperts * 4, 32 * 4, R};
+        comm_->all_gather(&gl, 1, s);  // COLLECTIVE: all-gather of the router logits
+      }
+    } else if (w.gate_all) {
       dsk::gemv_bf16(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, nullptr, cg, false, s);
     } else {
       dsk::gemv_bf16(bf(b.by), R, w.gate, 32, kDim, b.blg_r, nullptr, cg, false, s);
       const GatherSeg gl{b.blg_r, 32 * 4, b.blg, kExperts * 4, 32 * 4, R};
       comm_->all_gather(&gl, 1, s);  // COLLECTIVE: all-gather of the router logits
     }
-    launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
-           b.bwts, false);
+    const DraftOea doea = draft_oea_cfg();
+    if (doea.k0 > 0 && R >= doea.min_rows)
+      launch(router3_oea_kernel, dim3(1), dim3(512), 0, s, true, R, doea.k0, doea.kp, doea.min_rows,
+             (const float*)b.blg, w.gate_bias, b.bidx, b.bwts, false);
+    else
+      launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
+             b.bwts, false);
     dsk::moe(b.bxq, b.bxs, R, b.bidx, b.bwts, w.moe, b.bmoe_ws, b.bymoe, mc, s);
     if (!comm_->all_reduce_hc(b.bymoe, true, R, b.bxb, b.bpost, b.bcomb, b.bxa, s)) {
       comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
@@ -2216,7 +2431,17 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
     if (!w.gate_all) die("dspark::Draft: the wide pass needs the whole router (gate_all)");
-    if (rg_on) {
+    if (w.gate_fp8) {
+      if (gemm) {
+        dsk::gemm_fp8w_f32_p(bf(b.by), R, w.gate_fp8, w.gate_fp8_s, kExperts, kDim, b.blg, s);
+      } else {
+        for (int r0 = 0; r0 < R; r0 += brows) {  // chunks of the narrow pass's FP8 GEMV (at most 16 rows)
+          const int m = std::min(brows, R - r0);
+          dsk::gemv_fp8w_f32(bf(b.by) + (size_t)r0 * kDim, m, w.gate_fp8, w.gate_fp8_s, kExperts, kDim,
+                             b.blg + (size_t)r0 * kExperts, cg, s);
+        }
+      }
+    } else if (rg_on) {
       dsk::gemv_bf16_rows(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, cg, s);
     } else if (gemm) {
       dsk::gemm_bf16_p(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, s);
@@ -2225,8 +2450,13 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
         dsk::gemv_bf16(bf(b.by) + (size_t)r0 * kDim, std::min(brows, R - r0), w.gate_all, kExperts, kDim,
                        b.blg + (size_t)r0 * kExperts, nullptr, cg, false, s);
     }
-    launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
-           b.bwts, true);
+    const DraftOea doea = draft_oea_cfg();
+    if (doea.k0 > 0 && R >= doea.min_rows)
+      launch(router3_oea_kernel, dim3(1), dim3(512), 0, s, true, R, doea.k0, doea.kp, doea.min_rows,
+             (const float*)b.blg, w.gate_bias, b.bidx, b.bwts, true);
+    else
+      launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
+             b.bwts, true);
     static const int wide_moe_bm_cfg = [] {
       const char* e = std::getenv("DSGB10_WIDE_MOE_BM");
       if (!e || !*e) return 64;

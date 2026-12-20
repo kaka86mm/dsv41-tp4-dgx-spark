@@ -21,6 +21,11 @@ __device__ __forceinline__ uint16_t f2bf(float f) { return __bfloat16_as_ushort(
 __device__ __forceinline__ void launch_dependents() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 // Before next_seq: the kernel before this one (and so every earlier collective) has finished.
 __device__ __forceinline__ void wait_prev() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+// DSGB10_BULK_PDL=0 disables PDL on the bulk all-reduce kernels (default: on, like allreduce_hc).
+bool bulk_pdl_enabled() {
+  static const bool bulk_pdl = !getenv("DSGB10_BULK_PDL") || atoi(getenv("DSGB10_BULK_PDL")) != 0;
+  return bulk_pdl;
+}
 
 // allreduce_hc's grid: block b takes columns [128 b, 128 b + 128) of every row, in items of 16 bytes of
 // each contribution (8 columns of bf16 partial sums, 4 of fp32), one item per thread from warp 1 on. So
@@ -456,6 +461,7 @@ __global__ void __launch_bounds__(1024)
   constexpr int N = kWireBf16 ? 8 : 4;
   using Vec = std::conditional_t<kWireBf16, uint4, uint2>;
   static_assert(kDim % N == 0, "kDim aligned to bulk vector width");
+  wait_prev();  // PDL: part/res and the ring's seq are ready before we read them or call next_seq
   const uint64_t s0 = comm::next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t nchunks = (nbytes + chunk - 1) / chunk;
@@ -539,6 +545,7 @@ __global__ void __launch_bounds__(1024)
     if (i + 1 < nchunks) reduce(i + 1, s + 2);
   }
   comm::finish_grid(ch, s0 + 2 * nchunks - 1);
+  launch_dependents();  // after the final stream/yraw writes (all blocks)
 }
 
 void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, const bf16* res,
@@ -564,12 +571,16 @@ void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, b
   uint16_t* st_o = reinterpret_cast<uint16_t*>(stream);
   uint16_t* yr_o = reinterpret_cast<uint16_t*>(yraw);
   uint16_t* sb_o = reinterpret_cast<uint16_t*>(sub);
+  const bool pdl = bulk_pdl_enabled();
   if (!f32)
-    k_allreduce_bulk_hc<false, true><<<blocks, 1024, 0, s>>>(ch, p, nbytes, chunk, r, post, comb, pre, st_o, yr_o, sb_o);
+    attn::launch(k_allreduce_bulk_hc<false, true>, dim3(blocks), dim3(1024), 0, s, pdl, ch, p, nbytes, chunk, r, post,
+                 comb, pre, st_o, yr_o, sb_o);
   else if (bf16_wire)
-    k_allreduce_bulk_hc<true, true><<<blocks, 1024, 0, s>>>(ch, p, nbytes, chunk, r, post, comb, pre, st_o, yr_o, sb_o);
+    attn::launch(k_allreduce_bulk_hc<true, true>, dim3(blocks), dim3(1024), 0, s, pdl, ch, p, nbytes, chunk, r, post,
+                 comb, pre, st_o, yr_o, sb_o);
   else
-    k_allreduce_bulk_hc<true, false><<<blocks, 1024, 0, s>>>(ch, p, nbytes, chunk, r, post, comb, pre, st_o, yr_o, sb_o);
+    attn::launch(k_allreduce_bulk_hc<true, false>, dim3(blocks), dim3(1024), 0, s, pdl, ch, p, nbytes, chunk, r, post,
+                 comb, pre, st_o, yr_o, sb_o);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -592,6 +603,7 @@ __global__ void __launch_bounds__(1024)
   constexpr bool kWireBf16 = !kInF32 || kBf16Wire;
   constexpr int N = kWireBf16 ? 8 : 4;
   using Vec = std::conditional_t<kWireBf16, uint4, uint2>;
+  wait_prev();  // PDL: part/res and the ring's seq are ready before we read them or call next_seq
   const uint64_t s0 = comm::next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t nchunks = (nbytes + chunk - 1) / chunk;
@@ -685,6 +697,7 @@ __global__ void __launch_bounds__(1024)
     if (i + 1 < nchunks) reduce(i + 1, s + 2);
   }
   comm::finish_grid(ch, s0 + 2 * nchunks - 1);
+  launch_dependents();  // after the final stream/yraw writes (all blocks)
 }
 
 void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, int col0,
@@ -713,15 +726,16 @@ void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool 
   uint16_t* st_o = reinterpret_cast<uint16_t*>(stream);
   uint16_t* yr_o = reinterpret_cast<uint16_t*>(yraw);
   uint16_t* sb_o = reinterpret_cast<uint16_t*>(sub);
+  const bool pdl = bulk_pdl_enabled();
   if (!f32)
-    k_allreduce_bulk_hc_strip<false, true><<<b, 1024, 0, s>>>(ch, p, nbytes, chunk, col0, cols, part_stride, part_col0,
-                                                              r, post, comb, pre, st_o, yr_o, sb_o, glp_in_d);
+    attn::launch(k_allreduce_bulk_hc_strip<false, true>, dim3(b), dim3(1024), 0, s, pdl, ch, p, nbytes, chunk, col0, cols,
+                 part_stride, part_col0, r, post, comb, pre, st_o, yr_o, sb_o, glp_in_d);
   else if (bf16_wire)
-    k_allreduce_bulk_hc_strip<true, true><<<b, 1024, 0, s>>>(ch, p, nbytes, chunk, col0, cols, part_stride, part_col0,
-                                                             r, post, comb, pre, st_o, yr_o, sb_o, glp_in_d);
+    attn::launch(k_allreduce_bulk_hc_strip<true, true>, dim3(b), dim3(1024), 0, s, pdl, ch, p, nbytes, chunk, col0, cols,
+                 part_stride, part_col0, r, post, comb, pre, st_o, yr_o, sb_o, glp_in_d);
   else
-    k_allreduce_bulk_hc_strip<true, false><<<b, 1024, 0, s>>>(ch, p, nbytes, chunk, col0, cols, part_stride, part_col0,
-                                                              r, post, comb, pre, st_o, yr_o, sb_o, glp_in_d);
+    attn::launch(k_allreduce_bulk_hc_strip<true, false>, dim3(b), dim3(1024), 0, s, pdl, ch, p, nbytes, chunk, col0, cols,
+                 part_stride, part_col0, r, post, comb, pre, st_o, yr_o, sb_o, glp_in_d);
   CUDA_CHECK(cudaGetLastError());
 }
 

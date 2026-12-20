@@ -156,17 +156,22 @@ __global__ void __launch_bounds__(kGlpThreads) k_glp_project_1copy(ops::bf16* __
   __shared__ float s_red[kGlpThreads / 32];
   __shared__ float s_scale;
   const int r = blockIdx.x;
-  glp_pdl_wait();
+  // PDL ordering invariant: launch_dependents merely lets the next kernel start its prologue; this kernel
+  // must still wait for the predecessor (wo_b) before exiting, so the next kernel's own wait (which waits
+  // for this kernel's completion) transitively orders it after wo_b's writes to sub even on inactive rows.
   if (r >= R) {
     glp_pdl_launch();
+    glp_pdl_wait();
     return;
   }
   if (threadIdx.x == 0) s_on = glp_row_on(in_d, r) ? 1 : 0;
   __syncthreads();
   if (!s_on) {
     glp_pdl_launch();
+    glp_pdl_wait();
     return;
   }
+  glp_pdl_wait();
   const int tid = threadIdx.x;
   const int d0 = tid * 8;
   ops::bf16* row = sub + (size_t)r * kDim;
@@ -208,17 +213,22 @@ __global__ void __launch_bounds__(kGlpThreads) k_glp_project_4copy(ops::bf16* __
   __shared__ float s_red[kGlpThreads / 32];
   __shared__ float s_scale;
   const int r = blockIdx.x;
-  glp_pdl_wait();
+  // PDL ordering invariant: launch_dependents merely lets the next kernel start its prologue; this kernel
+  // must still wait for the predecessor before exiting, so the next kernel's own wait (which waits for
+  // this kernel's completion) transitively orders it after the predecessor's writes even on inactive rows.
   if (r >= R) {
     glp_pdl_launch();
+    glp_pdl_wait();
     return;
   }
   if (threadIdx.x == 0) s_on = glp_row_on(in_d, r) ? 1 : 0;
   __syncthreads();
   if (!s_on) {
     glp_pdl_launch();
+    glp_pdl_wait();
     return;
   }
+  glp_pdl_wait();
   const int tid = threadIdx.x;
   const int d0 = tid * 8;
   ops::bf16* row = x + (size_t)r * kHcDim;
@@ -290,17 +300,22 @@ __global__ void __launch_bounds__(kGlpThreads) k_glp_correct_mid_after_pipe(ops:
   __shared__ float s_red[kGlpThreads / 32];
   __shared__ float s_scale;
   const int r = blockIdx.x;
-  glp_pdl_wait();
+  // PDL ordering invariant: launch_dependents merely lets the next kernel start its prologue; this kernel
+  // must still wait for the predecessor before exiting, so the next kernel's own wait (which waits for
+  // this kernel's completion) transitively orders it after the predecessor's writes even on inactive rows.
   if (r >= R) {
     glp_pdl_launch();
+    glp_pdl_wait();
     return;
   }
   if (threadIdx.x == 0) s_on = glp_row_on(in_d, r) ? 1 : 0;
   __syncthreads();
   if (!s_on) {
     glp_pdl_launch();
+    glp_pdl_wait();
     return;
   }
+  glp_pdl_wait();
   const int tid = threadIdx.x;
   const int d0 = tid * 8;
   const uint4 sraw = *reinterpret_cast<const uint4*>(sub + (size_t)r * kDim + d0);
