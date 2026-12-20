@@ -86,7 +86,7 @@ pub const LINE_WINDOW_TOKENS: usize = 512;
 
 impl Default for LoopGuard {
     fn default() -> Self {
-        LoopGuard { ngram: 32, ngram_max: 256, repeats: 4, identical: 64, line_repeats: 8, line_min: 16 }
+        LoopGuard { ngram: 32, ngram_max: 256, repeats: 4, identical: 64, line_repeats: 16, line_min: 16 }
     }
 }
 
@@ -126,7 +126,7 @@ impl LoopGuard {
         }
         if self.line_repeats > 0 && self.line_min > 0 {
             let lines: Vec<&str> =
-                tail_text.split(is_line_break).filter(|l| !l.trim_matches(py_space).is_empty()).map(|l| l.trim_end_matches(py_space)).collect();
+                tail_text.split(is_line_break).filter(|l| !l.trim_matches(py_space).is_empty()).map(|l| l.trim_matches(py_space)).collect();
             if lines.len() >= self.line_repeats {
                 let last = lines[lines.len() - 1];
                 if last.chars().count() >= self.line_min && lines[lines.len() - self.line_repeats..].iter().all(|l| *l == last) {
@@ -163,9 +163,19 @@ mod tests {
         assert_eq!(g.check(&ids, ""), Some(36));
         assert_eq!(g.check(&ids[..36 * 4 - 1], ""), None);
         assert_eq!(g.check(&vec![7; 64], ""), Some(1));
-        let text = "line that repeats itself\n".repeat(8);
+        let text = "line that repeats itself\n".repeat(16);
         assert_eq!(g.check(&[1, 2, 3], &text), Some(3));
         assert_eq!(g.check(&[1, 2, 3], &"short\n".repeat(8)), None);
+    }
+
+    #[test]
+    fn indented_braces_and_table_rows_do_not_false_positive() {
+        let g = LoopGuard::default();
+        // 16 indented closing braces trim to "}" (1 char, under line_min 16): not a loop.
+        assert_eq!(g.check(&[1, 2, 3], &"                }\n".repeat(16)), None);
+        let row = "| item 0 | value 1 |";
+        assert_eq!(row.len(), 20);
+        assert_eq!(g.check(&[1, 2, 3], &format!("{row}\n").repeat(8)), None);
     }
 
     #[test]

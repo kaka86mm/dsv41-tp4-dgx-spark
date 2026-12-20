@@ -79,6 +79,14 @@ fn sanitized(obj: Option<&Map<String, Value>>, url: Option<String>, data: Option
     Ok(Value::Object(r))
 }
 
+fn has_video(content: &Value) -> bool {
+    let Some(parts) = content.as_array() else { return false };
+    parts.iter().any(|p| {
+        is_video(p)
+            || (p.get("type").and_then(Value::as_str) == Some("tool_result") && has_video(&p["content"]))
+    })
+}
+
 fn collect(content: &Value, videos: &mut Vec<Value>, images: &mut usize) -> Result<(), String> {
     if let Some(parts) = content.as_array() {
         for p in parts {
@@ -152,12 +160,16 @@ pub async fn expand(req: &mut Value, addr: Option<&str>) -> Result<(), String> {
         if !m.is_object() {
             return Err(invalid("messages must be objects"));
         }
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "user" && has_video(&m["content"]) {
+            return Err(invalid("video input is only supported on user messages"));
+        }
         collect(&m["content"], &mut videos, &mut images)?;
     }
     if videos.is_empty() {
         return Ok(());
     }
-    let addr = addr.ok_or_else(|| invalid("video input requires a configured vision encoder (--vision-addr)"))?;
+    let addr = addr.ok_or_else(|| invalid("video input is not enabled on this server"))?;
     let budget = MAX_IMAGES.saturating_sub(images);
     if videos.len() > budget {
         return Err(invalid("at most 100 images and video frames combined per request"));
@@ -292,6 +304,23 @@ mod tests {
         expand(&mut r, None).await.unwrap();
         assert_eq!(r, old);
         r["messages"][0]["content"] = json!([{"type":"video_url","video_url":"https://example.com/a.mp4"}]);
-        assert!(expand(&mut r, None).await.unwrap_err().contains("--vision-addr"));
+        let err = expand(&mut r, None).await.unwrap_err();
+        assert_eq!(err, "cannot read the video: video input is not enabled on this server");
+        assert!(!err.contains("--vision-addr"));
+    }
+
+    #[tokio::test]
+    async fn videos_only_on_user_messages() {
+        let video = json!([{"type":"video_url","video_url":"https://example.com/a.mp4"}]);
+        for role in ["system", "developer", "assistant", "tool"] {
+            let mut r = json!({"messages": [{"role": role, "content": video.clone()}]});
+            let err = expand(&mut r, Some("127.0.0.1:1")).await.unwrap_err();
+            assert_eq!(err, "cannot read the video: video input is only supported on user messages", "{role}");
+            // nested inside a tool_result on a non-user message is refused too
+            let nested = json!([{"type":"tool_result","content": [{"type":"video","video": {"url": "https://example.com/a.mp4"}}]}]);
+            let mut r = json!({"messages": [{"role": role, "content": nested}]});
+            let err = expand(&mut r, Some("127.0.0.1:1")).await.unwrap_err();
+            assert!(err.contains("only supported on user messages"), "{role}: {err}");
+        }
     }
 }

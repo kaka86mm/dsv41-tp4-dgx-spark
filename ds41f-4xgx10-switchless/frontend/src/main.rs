@@ -1,6 +1,10 @@
 use dsfront::tokenizer::Tokenizer;
+use std::future::Future;
 use std::io::BufRead;
-use std::time::Instant;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 const DEFAULT_TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json";
 
@@ -93,6 +97,123 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime")
 }
 
+const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct TimeoutListener {
+    inner: tokio::net::TcpListener,
+}
+
+impl TimeoutListener {
+    fn new(inner: tokio::net::TcpListener) -> Self {
+        TimeoutListener { inner }
+    }
+}
+
+impl axum::serve::Listener for TimeoutListener {
+    type Io = TimeoutStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => return (TimeoutStream::new(stream), addr),
+                Err(e) => {
+                    eprintln!("accept error: {e}; retrying");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// Wraps a TCP stream with a first-byte timeout (stops zero-byte Slowloris connections) and a
+/// write-progress timeout (stops a client that stops reading its SSE stream). A long non-streaming
+/// prefill writes nothing for minutes, and is never timed out: no read timeout applies after the
+/// first request byte has arrived.
+struct TimeoutStream {
+    inner: tokio::net::TcpStream,
+    write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    first_byte_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    saw_first_byte: bool,
+}
+
+impl TimeoutStream {
+    fn new(inner: tokio::net::TcpStream) -> Self {
+        let first_byte_sleep = Some(Box::pin(tokio::time::sleep_until(tokio::time::Instant::now() + FIRST_BYTE_TIMEOUT)));
+        TimeoutStream { inner, write_sleep: None, first_byte_sleep, saw_first_byte: false }
+    }
+}
+
+fn timed_out(msg: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, msg)
+}
+
+impl AsyncRead for TimeoutStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if !this.saw_first_byte {
+            if let Some(sleep) = this.first_byte_sleep.as_mut() {
+                if sleep.as_mut().poll(cx).is_ready() {
+                    this.first_byte_sleep = None;
+                    return Poll::Ready(Err(timed_out("no request bytes within 30s")));
+                }
+            }
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    this.saw_first_byte = true;
+                    this.first_byte_sleep = None;
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl AsyncWrite for TimeoutStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if this.write_sleep.is_none() {
+            this.write_sleep = Some(Box::pin(tokio::time::sleep_until(tokio::time::Instant::now() + WRITE_IDLE_TIMEOUT)));
+        }
+        if let Some(sleep) = this.write_sleep.as_mut() {
+            if sleep.as_mut().poll(cx).is_ready() {
+                this.write_sleep = None;
+                return Poll::Ready(Err(timed_out("write stalled for 60s")));
+            }
+        }
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.write_sleep = None;
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_sleep = None;
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 fn serve(args: &[String]) {
     use dsfront::server::{router, App, ServerConfig};
     let mut listen: Vec<std::net::SocketAddr> = opts(args, "--listen")
@@ -162,26 +283,36 @@ fn serve(args: &[String]) {
     runtime().block_on(async move {
         let engine = dsfront::engine::EngineClient::start(socket.into());
         let app = App::new(cfg, tok, engine);
-        if let Some(t) = &table {
-            eprintln!("{}", app.load_sessions(t, table_age_s));
-        }
         let saver = app.clone();
-        if let Some(path) = admin {
-            let (gate, engine) = (app.gate.clone(), app.engine.clone());
-            tokio::spawn(async move {
-                if let Err(e) = dsfront::gate::admin(gate, engine, path.clone().into()).await {
+        // Bind every TCP listener and the admin socket before loading the session table:
+        // load_sessions() consumes (deletes) front.table, so a later bind failure must not lose it.
+        let mut listeners = Vec::new();
+        for a in &listen {
+            let l = tokio::net::TcpListener::bind(a).await.unwrap_or_else(|e| {
+                eprintln!("cannot listen on {a}: {e}");
+                std::process::exit(1)
+            });
+            listeners.push(TimeoutListener::new(l));
+        }
+        let admin_listener = if let Some(path) = &admin {
+            match dsfront::gate::bind_admin(std::path::Path::new(path)) {
+                Ok(l) => Some(l),
+                Err(e) => {
                     eprintln!("admin socket {path}: {e}");
                     std::process::exit(1);
                 }
-            });
+            }
+        } else {
+            None
+        };
+        if let Some(t) = &table {
+            eprintln!("{}", app.load_sessions(t, table_age_s));
         }
-        // every address bound before any is served: one that cannot be bound stops the start
-        let mut listeners = Vec::new();
-        for a in &listen {
-            listeners.push(tokio::net::TcpListener::bind(a).await.unwrap_or_else(|e| {
-                eprintln!("cannot listen on {a}: {e}");
-                std::process::exit(1)
-            }));
+        if let Some(l) = admin_listener {
+            let (gate, engine) = (app.gate.clone(), app.engine.clone());
+            tokio::spawn(async move {
+                dsfront::gate::serve_admin(gate, engine, l).await;
+            });
         }
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let gate = app.gate.clone();
@@ -194,6 +325,11 @@ fn serve(args: &[String]) {
             eprintln!("shutting down");
             gate.close(); // requests waiting at the gate are answered now, not at the hold limit
             let _ = stop_tx.send(true);
+            // Keep handling SIGTERM so a second signal during save_sessions cannot kill the process
+            // in the middle of writing the table.
+            while term.recv().await.is_some() {
+                eprintln!("shutdown already in progress");
+            }
         });
         let routes = router(app);
         let mut servers = tokio::task::JoinSet::new();
@@ -205,8 +341,14 @@ fn serve(args: &[String]) {
             };
             servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, routes.clone()).with_graceful_shutdown(shutdown)));
         }
-        while let Some(r) = servers.join_next().await {
-            r.expect("server task").expect("server");
+        let drain = async {
+            while let Some(r) = servers.join_next().await {
+                r.expect("server task").expect("server");
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(10), drain).await.is_err() {
+            eprintln!("graceful drain timed out after 10s; aborting remaining connections before saving sessions");
+            servers.abort_all();
         }
         if let Some(t) = &table {
             eprintln!("{}", saver.save_sessions(t, table_age_s));

@@ -651,13 +651,27 @@ pub struct StreamDecoder {
 
 impl StreamDecoder {
     pub fn push(&mut self, tok: &Tokenizer, id: u32, out: &mut String) {
+        let _ = self.push_with_len(tok, id, out);
+    }
+
+    /// Push one token and return the number of UTF-8 bytes appended to `out`.
+    pub fn push_with_len(&mut self, tok: &Tokenizer, id: u32, out: &mut String) -> usize {
+        let before = out.len();
         self.pending.extend_from_slice(tok.token_bytes(id));
         self.drain(out, false);
+        out.len() - before
     }
 
     /// Flush whatever is left (an incomplete character becomes U+FFFD).
     pub fn finish(&mut self, out: &mut String) {
+        let _ = self.finish_with_len(out);
+    }
+
+    /// Flush whatever is left and return the number of UTF-8 bytes appended to `out`.
+    pub fn finish_with_len(&mut self, out: &mut String) -> usize {
+        let before = out.len();
         self.drain(out, true);
+        out.len() - before
     }
 
     fn drain(&mut self, out: &mut String, all: bool) {

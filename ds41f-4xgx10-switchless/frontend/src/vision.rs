@@ -11,6 +11,7 @@
 //! the rows are read.
 
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -43,19 +44,19 @@ pub fn rows_estimate(n_images: usize, max_rows: usize) -> usize {
 #[derive(Debug)]
 pub struct RowsInFlight {
     max: usize,
-    held: std::sync::Mutex<usize>,
+    held: AtomicUsize,
 }
 
 /// One request's share of the rows in flight; dropping it gives the rows back.
 #[derive(Debug)]
 pub struct RowsHeld {
     budget: std::sync::Arc<RowsInFlight>,
-    rows: std::sync::Mutex<usize>,
+    rows: AtomicUsize,
 }
 
 impl RowsInFlight {
     pub fn new(max: usize) -> std::sync::Arc<RowsInFlight> {
-        std::sync::Arc::new(RowsInFlight { max, held: std::sync::Mutex::new(0) })
+        std::sync::Arc::new(RowsInFlight { max, held: AtomicUsize::new(0) })
     }
 
     pub fn max(&self) -> usize {
@@ -63,40 +64,66 @@ impl RowsInFlight {
     }
 
     pub fn in_flight(&self) -> usize {
-        *self.held.lock().unwrap()
+        self.held.load(Ordering::Acquire)
     }
 
     /// Hold `rows` if they fit under the limit with what is held already; otherwise the rows in flight.
     pub fn reserve(self: &std::sync::Arc<Self>, rows: usize) -> Result<RowsHeld, usize> {
-        let mut held = self.held.lock().unwrap();
-        if *held + rows > self.max {
-            return Err(*held);
+        let mut cur = self.held.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(rows).filter(|&n| n <= self.max) else {
+                return Err(cur);
+            };
+            match self.held.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(RowsHeld { budget: self.clone(), rows: AtomicUsize::new(rows) }),
+                Err(observed) => cur = observed,
+            }
         }
-        *held += rows;
-        Ok(RowsHeld { budget: self.clone(), rows: std::sync::Mutex::new(rows) })
     }
 }
 
 impl RowsHeld {
     pub fn rows(&self) -> usize {
-        *self.rows.lock().unwrap()
+        self.rows.load(Ordering::Acquire)
     }
 
     /// Hold `rows` from now on, when that is less than what is held (it never grows: growing could
     /// pass the limit).
     pub fn shrink_to(&self, rows: usize) {
-        let mut mine = self.rows.lock().unwrap();
-        if rows < *mine {
-            *self.budget.held.lock().unwrap() -= *mine - rows;
-            *mine = rows;
+        let mut cur = self.rows.load(Ordering::Acquire);
+        while rows < cur {
+            match self.rows.compare_exchange_weak(cur, rows, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    let delta = cur - rows;
+                    let mut h = self.budget.held.load(Ordering::Acquire);
+                    loop {
+                        let next = h.saturating_sub(delta);
+                        match self.budget.held.compare_exchange_weak(h, next, Ordering::AcqRel, Ordering::Acquire) {
+                            Ok(_) => break,
+                            Err(observed) => h = observed,
+                        }
+                    }
+                    return;
+                }
+                Err(observed) => cur = observed,
+            }
         }
     }
 }
 
 impl Drop for RowsHeld {
     fn drop(&mut self) {
-        let mine = *self.rows.lock().unwrap();
-        *self.budget.held.lock().unwrap() -= mine;
+        let mine = self.rows.swap(0, Ordering::AcqRel);
+        if mine > 0 {
+            let mut h = self.budget.held.load(Ordering::Acquire);
+            loop {
+                let next = h.saturating_sub(mine);
+                match self.budget.held.compare_exchange_weak(h, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(observed) => h = observed,
+                }
+            }
+        }
     }
 }
 
@@ -239,8 +266,21 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
                 || v.is_multicast()
                 || v.is_unicast_link_local()
                 || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
                 || (s[0] == 0x2001 && s[1] == 0x0db8)
             {
+                return true;
+            }
+            // Deprecated/reserved IPv4-compatible ::/96 (also covers :: and ::1, and ::127.0.0.1 etc.)
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+                return true;
+            }
+            // SIIT IPv4-translated ::ffff:0:0:0/96: not globally routable (covers ::ffff:0:127.0.0.1)
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
+                return true;
+            }
+            // RFC 8215 local-use NAT64 64:ff9b:1::/48
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
                 return true;
             }
             if let Some(m) = v.to_ipv4_mapped() {
@@ -724,6 +764,10 @@ pub(crate) mod tests {
             "http://100.64.0.1/a.png",
             "http://[::ffff:127.0.0.1]/a.png",
             "http://[64:ff9b::10.0.0.1]/a.png",
+            "http://[fec0::1]/a.png",
+            "http://[::127.0.0.1]/a.png",
+            "http://[::ffff:0:127.0.0.1]/a.png",
+            "http://[64:ff9b:1::10.0.0.1]/a.png",
             "http://[2002:7f00:1::1]/a.png",
             "file:///etc/passwd",
             "ftp://example.com/a.png",

@@ -14,30 +14,69 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
-const HISTORY_CAP: usize = 2048;
-
-static RESPONSE_HISTORY: OnceLock<Mutex<VecDeque<(String, Vec<Value>)>>> = OnceLock::new();
-
-fn history_store() -> &'static Mutex<VecDeque<(String, Vec<Value>)>> {
-    RESPONSE_HISTORY.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn remember_response(id: String, messages: Vec<Value>) {
-    let mut store = history_store().lock().unwrap_or_else(|e| e.into_inner());
-    store.push_back((id, messages));
-    while store.len() > HISTORY_CAP {
-        store.pop_front();
+/// A stable, non-reversible key for response-history ownership. Raw credentials are never held in
+/// memory: only an FNV-1a digest of the credential header value (or the empty key when anonymous).
+fn owner_key(headers: &HeaderMap) -> String {
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+    let value = headers
+        .get("authorization")
+        .or_else(|| headers.get("x-api-key"))
+        .map(|v| v.as_bytes());
+    match value {
+        Some(bytes) => format!("{:016x}", fnv1a64(bytes)),
+        None => String::new(),
     }
 }
 
-fn recall_response(id: &str) -> Option<Vec<Value>> {
-    let store = history_store().lock().unwrap_or_else(|e| e.into_inner());
-    store.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone())
+const MAX_INPUT_FILE_BYTES: usize = 8 << 20;
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len().saturating_mul(3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut padded = false;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            padded = true;
+            continue;
+        }
+        if padded {
+            return Err("invalid base64 padding".into());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64 character".into()),
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            if out.len() > MAX_INPUT_FILE_BYTES {
+                return Err("input_file data exceeds the 8 MiB limit".into());
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn namespace_name(v: &Value) -> Option<String> {
@@ -58,15 +97,7 @@ fn full_tool_name(name: &str, ns: Option<&Value>) -> Option<String> {
 }
 
 fn is_custom_tool(name: &str, custom_tools: &HashSet<String>) -> bool {
-    if custom_tools.contains(name) {
-        return true;
-    }
-    if let Some((_, bare)) = name.split_once("::") {
-        if custom_tools.contains(bare) {
-            return true;
-        }
-    }
-    false
+    custom_tools.contains(name)
 }
 
 fn output_tool_name(
@@ -228,6 +259,47 @@ fn content_part(part: &Value) -> Result<Value, String> {
             };
             Ok(json!({"type": "text", "text": text}))
         }
+        "input_file" => {
+            if let Some(v) = o.get("file_data").filter(|v| !v.is_null()) {
+                let data = v.as_str().ok_or("input_file file_data must be a string")?;
+                let rest = data
+                    .strip_prefix("data:")
+                    .ok_or("input_file file_data must be a data: URL")?;
+                let (meta, payload) = rest
+                    .split_once(',')
+                    .ok_or("input_file file_data must be a data: URL with a comma")?;
+                let mut meta_parts = meta.split(';');
+                let mime = meta_parts.next().unwrap_or("").to_ascii_lowercase();
+                let is_base64 = meta_parts.any(|p| p.eq_ignore_ascii_case("base64"));
+                if !is_base64 {
+                    return Err("input_file data URL must be base64-encoded".into());
+                }
+                if !(mime.starts_with("text/") || mime == "application/json") {
+                    return Err(format!(
+                        "input_file media type '{mime}' is not supported; only text/... and application/json data URLs are accepted"
+                    ));
+                }
+                let max_b64_len = ((MAX_INPUT_FILE_BYTES + 2) / 3) * 4 + 1024;
+                if payload.len() > max_b64_len {
+                    return Err("input_file data exceeds the 8 MiB limit".into());
+                }
+                let bytes = decode_base64(payload).map_err(|e| format!("input_file: {e}"))?;
+                if bytes.len() > MAX_INPUT_FILE_BYTES {
+                    return Err("input_file data exceeds the 8 MiB limit".into());
+                }
+                let decoded = String::from_utf8(bytes)
+                    .map_err(|_| "input_file data is not valid UTF-8 text; binary files are not supported".to_string())?;
+                let text = match o.get("filename").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(name) => format!("File: {name}\n{decoded}"),
+                    None => decoded,
+                };
+                Ok(json!({"type": "text", "text": text}))
+            } else if o.get("file_id").filter(|v| !v.is_null()).is_some() {
+                Err("input_file with file_id is not supported; send inline file_data as a base64 text data URL".into())
+            } else {
+                Err("input_file needs file_data (a base64 data:text/... or data:application/json URL)".into())
+            }
+        }
         other => Err(format!("unsupported content part type '{other}'")),
     }
 }
@@ -239,12 +311,12 @@ fn convert_content(content: &Value) -> Result<Value, String> {
         Value::Array(parts) => {
             let mut out = Vec::with_capacity(parts.len());
             let mut all_text = true;
-            let mut text = String::new();
+            let mut texts: Vec<String> = Vec::new();
             for p in parts {
                 let c = content_part(p)?;
                 if c["type"] == "text" {
                     if let Some(s) = c["text"].as_str() {
-                        text.push_str(s);
+                        texts.push(s.to_string());
                     }
                 } else {
                     all_text = false;
@@ -252,7 +324,7 @@ fn convert_content(content: &Value) -> Result<Value, String> {
                 out.push(c);
             }
             if all_text {
-                Ok(Value::String(text))
+                Ok(Value::String(texts.join("\n\n")))
             } else {
                 Ok(Value::Array(out))
             }
@@ -271,6 +343,9 @@ struct ConvertedTools {
 fn function_tool_value(f: Map<String, Value>, ns: Option<&Value>, out: &mut ConvertedTools) -> Value {
     let name = f.get("name").and_then(Value::as_str).unwrap_or("");
     if let Some(ns) = ns {
+        if name.contains("::") {
+            out.plain_namespaced.insert(name.to_string());
+        }
         if let Some(full) = full_tool_name(name, Some(ns)) {
             out.explicit_namespaced.insert(full);
         }
@@ -286,23 +361,37 @@ fn function_tool_value(f: Map<String, Value>, ns: Option<&Value>, out: &mut Conv
     Value::Object(tool)
 }
 
-fn convert_tools(tools: &Value) -> Result<ConvertedTools, String> {
-    let arr = tools.as_array().ok_or("tools must be an array")?;
-    let mut out = ConvertedTools {
-        tools: Vec::with_capacity(arr.len()),
-        custom_tools: HashSet::new(),
-        plain_namespaced: HashSet::new(),
-        explicit_namespaced: HashSet::new(),
-    };
-    for t in arr {
+fn is_builtin_tool_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "web_search"
+            | "file_search"
+            | "code_interpreter"
+            | "image_generation"
+            | "computer"
+            | "mcp"
+            | "local_shell"
+            | "shell"
+            | "apply_patch"
+    ) || ty.starts_with("web_search_")
+        || ty.starts_with("computer_")
+}
+
+fn convert_tool_list(tools: &[Value], inherited_ns: Option<&Value>, out: &mut ConvertedTools) -> Result<(), String> {
+    for t in tools {
         let o = t.as_object().ok_or("each tool must be an object")?;
-        let ns = o.get("namespace").filter(|v| !v.is_null());
+        let ns_owned = o
+            .get("namespace")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .or_else(|| inherited_ns.cloned());
+        let ns = ns_owned.as_ref();
         let ty = o.get("type").and_then(Value::as_str);
         match ty {
             Some("function") => {
                 if let Some(f) = o.get("function").and_then(Value::as_object) {
                     // already nested (Chat Completions shape)
-                    let tool = function_tool_value(f.clone(), ns, &mut out);
+                    let tool = function_tool_value(f.clone(), ns, out);
                     out.tools.push(tool);
                     continue;
                 }
@@ -315,7 +404,7 @@ fn convert_tools(tools: &Value) -> Result<ConvertedTools, String> {
                         f.insert(k.into(), v.clone());
                     }
                 }
-                let tool = function_tool_value(f, ns, &mut out);
+                let tool = function_tool_value(f, ns, out);
                 out.tools.push(tool);
             }
             Some("custom") => {
@@ -351,12 +440,27 @@ fn convert_tools(tools: &Value) -> Result<ConvertedTools, String> {
                         "required": ["input"],
                     }),
                 );
-                let tool = function_tool_value(f, ns, &mut out);
-                out.custom_tools.insert(name.to_string());
-                if let Some(full) = full_tool_name(name, ns) {
-                    out.custom_tools.insert(full);
-                }
+                let effective = match ns.and_then(namespace_name) {
+                    Some(outer) => format!("{outer}::{name}"),
+                    None => name.to_string(),
+                };
+                let tool = function_tool_value(f, ns, out);
+                out.custom_tools.insert(effective);
                 out.tools.push(tool);
+            }
+            Some("namespace") => {
+                let outer_raw = o
+                    .get("name")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| o.get("namespace").filter(|v| !v.is_null()))
+                    .cloned()
+                    .ok_or("namespace tool needs a name")?;
+                let outer = namespace_name(&outer_raw).map(Value::String).unwrap_or(outer_raw);
+                let children = o
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .ok_or("namespace tool needs a tools array")?;
+                convert_tool_list(children, Some(&outer), out)?;
             }
             Some("tool_search") => {
                 // A server-side tool_search cannot be executed by this server; skip it cleanly. A
@@ -374,24 +478,11 @@ fn convert_tools(tools: &Value) -> Result<ConvertedTools, String> {
                         .cloned()
                         .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
                     f.insert("parameters".into(), params);
-                    let tool = function_tool_value(f, ns, &mut out);
+                    let tool = function_tool_value(f, ns, out);
                     out.tools.push(tool);
                 }
             }
-            Some(other)
-                if matches!(
-                    other,
-                    "web_search"
-                        | "web_search_preview"
-                        | "web_search_preview_2025_03_11"
-                        | "local_shell"
-                        | "code_interpreter"
-                        | "file_search"
-                        | "computer_use_preview"
-                        | "image_generation"
-                        | "mcp"
-                ) =>
-            {
+            Some(other) if is_builtin_tool_type(other) => {
                 // Server-only built-in tools that this front-end cannot execute: skip them cleanly
                 // instead of rejecting the whole request (matching anthropic.rs).
             }
@@ -400,7 +491,7 @@ fn convert_tools(tools: &Value) -> Result<ConvertedTools, String> {
             }
             None => {
                 if let Some(f) = o.get("function").and_then(Value::as_object) {
-                    let tool = function_tool_value(f.clone(), ns, &mut out);
+                    let tool = function_tool_value(f.clone(), ns, out);
                     out.tools.push(tool);
                 } else {
                     return Err("tool needs a type (only 'function' tools are supported)".into());
@@ -408,6 +499,18 @@ fn convert_tools(tools: &Value) -> Result<ConvertedTools, String> {
             }
         }
     }
+    Ok(())
+}
+
+fn convert_tools(tools: &Value) -> Result<ConvertedTools, String> {
+    let arr = tools.as_array().ok_or("tools must be an array")?;
+    let mut out = ConvertedTools {
+        tools: Vec::with_capacity(arr.len()),
+        custom_tools: HashSet::new(),
+        plain_namespaced: HashSet::new(),
+        explicit_namespaced: HashSet::new(),
+    };
+    convert_tool_list(arr, None, &mut out)?;
     Ok(out)
 }
 
@@ -506,6 +609,7 @@ fn append_tool_call(assistant: &mut Value, call: Value) {
 /// Translate an OpenAI Responses request into a Chat Completions request body.
 struct Translation {
     oai: Value,
+    history_base: Vec<Value>,
     custom_tools: HashSet<String>,
     plain_namespaced: HashSet<String>,
     explicit_namespaced: HashSet<String>,
@@ -517,50 +621,112 @@ pub(crate) fn responses_to_openai(req: &Value) -> Result<Value, String> {
 }
 
 fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
+    responses_to_openai_with_history(req, None)
+}
+
+fn flush_pending_reasoning(messages: &mut Vec<Value>, pending: &mut Option<String>, open_assistant: &mut bool) {
+    if let Some(r) = pending.take().filter(|s| !s.is_empty()) {
+        messages.push(json!({"role": "assistant", "content": "", "reasoning_content": r}));
+        *open_assistant = true;
+    }
+}
+
+fn input_call_namespace(item: &Map<String, Value>, name: &str, explicit: &HashSet<String>) -> Option<String> {
+    if let Some(ns) = item.get("namespace").filter(|v| !v.is_null()) {
+        return namespace_name(ns);
+    }
+    if explicit.contains(name) {
+        if let Some((ns, _)) = name.split_once("::") {
+            return Some(ns.to_string());
+        }
+    }
+    let suffix = format!("::{name}");
+    let mut found: Option<String> = None;
+    for full in explicit {
+        if let Some(ns) = full.strip_suffix(&suffix) {
+            if !ns.is_empty() {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(ns.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn responses_to_openai_with_history(req: &Value, recalled_history: Option<&[Value]>) -> Result<Translation, String> {
     let r = req.as_object().ok_or("the request body must be a JSON object")?;
-    let mut messages: Vec<Value> = Vec::new();
+
+    if let Some(v) = r.get("model") {
+        if !v.is_string() {
+            return Err("model must be a string".into());
+        }
+    }
+    if let Some(v) = r.get("reasoning").filter(|v| !v.is_null()) {
+        if !v.is_object() {
+            return Err("reasoning must be an object".into());
+        }
+    }
+    if let Some(v) = r.get("text").filter(|v| !v.is_null()) {
+        if !v.is_object() {
+            return Err("text must be an object".into());
+        }
+    }
 
     let prev_id = match r.get("previous_response_id").filter(|v| !v.is_null()) {
         None => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return Err("previous_response_id must be a string".into()),
     };
+    let has_prev = prev_id.is_some();
+    let mut history: Vec<Value> = Vec::new();
     if let Some(pid) = &prev_id {
-        match recall_response(pid) {
-            Some(history) => messages.extend(history),
+        match recalled_history {
+            Some(hist) => history.extend(hist.iter().cloned()),
             None => return Err(format!("previous_response_id '{pid}' not found")),
         }
     }
 
-    if let Some(instructions) = r.get("instructions").filter(|v| !v.is_null()) {
-        let s = instructions.as_str().ok_or("instructions must be a string")?;
-        let system = json!({"role": "system", "content": s});
-        if messages.first().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("system") {
-            messages[0] = system;
-        } else {
-            messages.insert(0, system);
-        }
-    }
+    let instructions = match r.get("instructions").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err("instructions must be a string".into()),
+    };
 
+    let mut converted_tools: Option<ConvertedTools> = None;
+    if let Some(tools) = r.get("tools").filter(|v| !v.is_null()) {
+        converted_tools = Some(convert_tools(tools)?);
+    }
+    let explicit_for_input: HashSet<String> = converted_tools
+        .as_ref()
+        .map(|ct| ct.explicit_namespaced.clone())
+        .unwrap_or_default();
+
+    let mut input_messages: Vec<Value> = Vec::new();
     let mut pending_reasoning: Option<String> = None;
     let mut open_assistant = false;
     let take_reasoning = |pending: &mut Option<String>| pending.take().filter(|s| !s.is_empty());
 
     match r.get("input") {
-        None | Some(Value::Null) => return Err("input is required".into()),
+        None | Some(Value::Null) => {
+            if !has_prev {
+                return Err("input is required".into());
+            }
+        }
         Some(Value::String(s)) => {
-            messages.push(json!({"role": "user", "content": s}));
+            input_messages.push(json!({"role": "user", "content": s}));
         }
         Some(Value::Array(items)) => {
-            if items.is_empty() {
+            if items.is_empty() && !has_prev {
                 return Err("input must contain at least one message".into());
             }
             for (i, item) in items.iter().enumerate() {
                 match item {
                     Value::String(s) => {
-                        messages.push(json!({"role": "user", "content": s}));
+                        flush_pending_reasoning(&mut input_messages, &mut pending_reasoning, &mut open_assistant);
+                        input_messages.push(json!({"role": "user", "content": s}));
                         open_assistant = false;
-                        pending_reasoning = None;
                     }
                     Value::Object(o) => {
                         let ty = o.get("type").and_then(Value::as_str);
@@ -603,14 +769,17 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
                                         Some(v) => v.to_string(),
                                     }
                                 };
-                                let call = json!({
+                                let mut call = json!({
                                     "id": call_id,
                                     "type": "function",
                                     "function": {"name": name, "arguments": args},
                                 });
+                                if let Some(ns) = input_call_namespace(o, name, &explicit_for_input) {
+                                    call["namespace"] = json!(ns);
+                                }
                                 let reasoning = take_reasoning(&mut pending_reasoning);
-                                if open_assistant && messages.last().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("assistant") {
-                                    let last = messages.last_mut().unwrap();
+                                if open_assistant && input_messages.last().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("assistant") {
+                                    let last = input_messages.last_mut().unwrap();
                                     append_tool_call(last, call);
                                     if let Some(obj) = last.as_object_mut() {
                                         merge_reasoning_content(obj, reasoning);
@@ -623,7 +792,7 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
                                         msg.insert("reasoning_content".into(), json!(r));
                                     }
                                     msg.insert("tool_calls".into(), Value::Array(vec![call]));
-                                    messages.push(Value::Object(msg));
+                                    input_messages.push(Value::Object(msg));
                                     open_assistant = true;
                                 }
                             }
@@ -641,9 +810,9 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
                                         .map_err(|e| format!("input[{i}]: {e}"))?,
                                     Some(v) => Value::String(v.to_string()),
                                 };
-                                messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": output}));
+                                flush_pending_reasoning(&mut input_messages, &mut pending_reasoning, &mut open_assistant);
+                                input_messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": output}));
                                 open_assistant = false;
-                                pending_reasoning = None;
                             }
                             Some("message") | None if o.get("role").and_then(Value::as_str).is_some() || ty == Some("message") => {
                                 let role_in = o.get("role").and_then(Value::as_str).ok_or_else(|| format!("input[{i}]: message needs role"))?;
@@ -656,8 +825,8 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
                                     .map_err(|e| format!("input[{i}]: {e}"))?;
                                 if role == "assistant" {
                                     let reasoning = take_reasoning(&mut pending_reasoning);
-                                    if open_assistant && messages.last().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("assistant") {
-                                        let last = messages.last_mut().unwrap();
+                                    if open_assistant && input_messages.last().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("assistant") {
+                                        let last = input_messages.last_mut().unwrap();
                                         if let Some(obj) = last.as_object_mut() {
                                             let old = obj.get("content").cloned().unwrap_or(Value::Null);
                                             obj.insert("content".into(), merge_assistant_content(old, content));
@@ -670,16 +839,16 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
                                         if let Some(r) = reasoning {
                                             msg.insert("reasoning_content".into(), json!(r));
                                         }
-                                        messages.push(Value::Object(msg));
+                                        input_messages.push(Value::Object(msg));
                                         open_assistant = true;
                                     }
                                 } else {
+                                    flush_pending_reasoning(&mut input_messages, &mut pending_reasoning, &mut open_assistant);
                                     let mut msg = Map::new();
                                     msg.insert("role".into(), json!(role));
                                     msg.insert("content".into(), content);
-                                    messages.push(Value::Object(msg));
+                                    input_messages.push(Value::Object(msg));
                                     open_assistant = false;
-                                    pending_reasoning = None;
                                 }
                             }
                             _ => {
@@ -693,20 +862,24 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
                     _ => return Err(format!("input[{i}] must be a string or an object")),
                 }
             }
+            flush_pending_reasoning(&mut input_messages, &mut pending_reasoning, &mut open_assistant);
         }
         Some(_) => return Err("input must be a string or an array of items".into()),
     }
+
+    let mut history_base = history;
+    history_base.extend(input_messages.iter().cloned());
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(instr) = instructions.filter(|s| !s.is_empty()) {
+        messages.push(json!({"role": "system", "content": instr}));
+    }
+    messages.extend(history_base.iter().cloned());
     if messages.is_empty() {
         return Err("input must contain at least one message".into());
     }
 
     let mut out = Map::new();
     out.insert("messages".into(), Value::Array(messages));
-
-    let mut converted_tools: Option<ConvertedTools> = None;
-    if let Some(tools) = r.get("tools").filter(|v| !v.is_null()) {
-        converted_tools = Some(convert_tools(tools)?);
-    }
 
     if let Some(tc) = r.get("tool_choice").filter(|v| !v.is_null()) {
         match tc {
@@ -715,42 +888,68 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
             }
             Value::Object(o) => match o.get("type").and_then(Value::as_str) {
                 Some("allowed_tools") => {
-                    let mode = match o.get("mode").and_then(Value::as_str) {
-                        Some("required") => "required",
-                        Some("none") => "none",
-                        _ => "auto",
+                    let mode = match o.get("mode") {
+                        None | Some(Value::Null) => "auto",
+                        Some(Value::String(s)) if s == "auto" => "auto",
+                        Some(Value::String(s)) if s == "required" => "required",
+                        Some(other) => {
+                            return Err(format!(
+                                "invalid tool_choice.allowed_tools mode {other}; expected 'auto' or 'required'"
+                            ))
+                        }
                     };
                     out.insert("tool_choice".into(), json!(mode));
-                    if let Some(Value::Array(allowed)) = o.get("tools") {
-                        let names: HashSet<String> = allowed
-                            .iter()
-                            .filter_map(|t| match t {
-                                Value::String(s) => Some(s.clone()),
-                                Value::Object(x) => x
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                                    .or_else(|| {
-                                        x.get("function")
-                                            .and_then(|f| f.get("name"))
-                                            .and_then(Value::as_str)
-                                            .map(str::to_string)
-                                    }),
-                                _ => None,
-                            })
-                            .collect();
+                    if let Some(allowed_val) = o.get("tools").filter(|v| !v.is_null()) {
+                        let allowed = allowed_val
+                            .as_array()
+                            .ok_or("tool_choice.allowed_tools.tools must be an array")?;
+                        let mut ids: HashSet<(Option<String>, String)> = HashSet::new();
+                        for t in allowed {
+                            match t {
+                                Value::String(s) => {
+                                    ids.insert((None, s.clone()));
+                                }
+                                Value::Object(x) => {
+                                    let nested = x.get("function").and_then(Value::as_object);
+                                    let name = x
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                        .or_else(|| {
+                                            nested
+                                                .and_then(|f| f.get("name"))
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string)
+                                        });
+                                    if let Some(name) = name {
+                                        let ns = x
+                                            .get("namespace")
+                                            .filter(|v| !v.is_null())
+                                            .and_then(namespace_name)
+                                            .or_else(|| {
+                                                nested
+                                                    .and_then(|f| f.get("namespace"))
+                                                    .filter(|v| !v.is_null())
+                                                    .and_then(namespace_name)
+                                            });
+                                        ids.insert((ns, name));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Some(ct) = converted_tools.as_mut() {
-                            if names.is_empty() {
+                            if ids.is_empty() {
                                 ct.tools.clear();
                             } else {
                                 ct.tools.retain(|t| {
-                                    let fname = t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
-                                    if names.contains(fname) {
-                                        return true;
-                                    }
-                                    t.get("namespace")
-                                        .and_then(namespace_name)
-                                        .map_or(false, |ns| names.contains(&format!("{ns}::{fname}")))
+                                    let fname = t
+                                        .get("function")
+                                        .and_then(|f| f.get("name"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let tns = t.get("namespace").and_then(namespace_name);
+                                    ids.contains(&(tns, fname.to_string()))
                                 });
                             }
                         }
@@ -834,7 +1033,7 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
             "text" => json!({"type": "text"}),
             "json_object" => json!({"type": "json_object"}),
             "json_schema" => {
-                let js = if let Some(Value::Object(j)) = o.get("json_schema") {
+                let mut js = if let Some(Value::Object(j)) = o.get("json_schema") {
                     // already nested
                     Value::Object(j.clone())
                 } else {
@@ -848,6 +1047,12 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
                     }
                     Value::Object(j)
                 };
+                if let (Some(j), Some(d)) = (
+                    js.as_object_mut(),
+                    o.get("description").filter(|v| !v.is_null()),
+                ) {
+                    j.entry("description").or_insert_with(|| d.clone());
+                }
                 json!({"type": "json_schema", "json_schema": js})
             }
             other => return Err(format!("unsupported text.format type '{other}'")),
@@ -857,6 +1062,7 @@ fn responses_to_openai_ex(req: &Value) -> Result<Translation, String> {
 
     Ok(Translation {
         oai: Value::Object(out),
+        history_base,
         custom_tools,
         plain_namespaced,
         explicit_namespaced,
@@ -874,7 +1080,11 @@ fn responses_usage(usage: &crate::server::Usage) -> Value {
 }
 
 async fn send_event(tx: &mpsc::Sender<Event>, name: &str, data: &Value) -> bool {
-    tx.send(Event::default().event(name).data(data.to_string())).await.is_ok()
+    let event = Event::default().event(name).data(data.to_string());
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(60), tx.send(event)).await,
+        Ok(Ok(()))
+    )
 }
 
 fn next_seq(seq: &mut u64) -> u64 {
@@ -883,11 +1093,11 @@ fn next_seq(seq: &mut u64) -> u64 {
     s
 }
 
-async fn send_error_event(tx: &mpsc::Sender<Event>, seq: &mut u64, msg: impl Into<String>) -> bool {
+async fn send_error_event(tx: &mpsc::Sender<Event>, seq: &mut u64, code: &str, msg: impl Into<String>) -> bool {
     let data = json!({
         "type": "error",
         "sequence_number": next_seq(seq),
-        "code": "server_error",
+        "code": code,
         "message": msg.into(),
         "param": Value::Null,
     });
@@ -899,8 +1109,66 @@ struct ResponseCtx {
     custom_tools: HashSet<String>,
     plain_namespaced: HashSet<String>,
     explicit_namespaced: HashSet<String>,
-    input_messages: Vec<Value>,
+    history_messages: Vec<Value>,
     store_history: bool,
+    owner: String,
+    is_glp: bool,
+}
+
+#[allow(dead_code)]
+pub(crate) async fn get_response(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(r) = check_auth(&app, &headers) {
+        return r;
+    }
+    let owner = owner_key(&headers);
+    let meta = app
+        .response_history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_meta(&id, &owner);
+    let Some((messages, glp, created_at)) = meta else {
+        return error(StatusCode::NOT_FOUND, "invalid_request_error", format!("response '{id}' not found"));
+    };
+    let model = if glp {
+        app.cfg.glp_model_name.clone().unwrap_or_else(|| app.cfg.model_name.clone())
+    } else {
+        app.cfg.model_name.clone()
+    };
+    let body = json!({
+        "id": id,
+        "object": "response",
+        "status": "completed",
+        "created_at": created_at,
+        "model": model,
+        "messages_count": messages.len(),
+    });
+    (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
+}
+
+#[allow(dead_code)]
+pub(crate) async fn delete_response(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(r) = check_auth(&app, &headers) {
+        return r;
+    }
+    let owner = owner_key(&headers);
+    let removed = app
+        .response_history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id, &owner);
+    if !removed {
+        return error(StatusCode::NOT_FOUND, "invalid_request_error", format!("response '{id}' not found"));
+    }
+    let body = json!({"id": id, "object": "response", "deleted": true});
+    (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
 pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -914,35 +1182,81 @@ pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid JSON: {e}")),
     };
     drop(body);
+    if let Some(m) = req.get("model") {
+        if !m.is_string() {
+            return error(StatusCode::BAD_REQUEST, "invalid_request_error", "model must be a string");
+        }
+    }
     let (resp_model, is_glp) = match resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str)) {
         Ok(v) => v,
         Err(e) => return e.response(),
     };
-    let tr = match responses_to_openai_ex(&req) {
+    let owner = owner_key(&headers);
+    let prev_id = match req.get("previous_response_id").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", "previous_response_id must be a string"),
+    };
+    let recalled = match &prev_id {
+        Some(pid) => {
+            let hit = app
+                .response_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recall(pid, is_glp, &owner);
+            match hit {
+                Some(hist) => Some(hist),
+                None => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        format!("previous_response_id '{pid}' not found"),
+                    )
+                }
+            }
+        }
+        None => None,
+    };
+    let tr = match responses_to_openai_with_history(&req, recalled.as_deref().map(|v| v.as_slice())) {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
+    let Translation {
+        oai,
+        history_base,
+        custom_tools,
+        plain_namespaced,
+        explicit_namespaced,
+    } = tr;
     let echo = EchoFields::from_req(&req);
     let store_history = req.get("store") != Some(&Value::Bool(false));
-    let input_messages: Vec<Value> = tr.oai.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut p = match prepare(&app.cfg, &tr.oai) {
+    let req_for_dump = if app.cfg.dump_dir.is_some() { req } else { drop(req); Value::Null };
+    let mut p = match prepare(&app.cfg, &oai) {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
+    drop(oai);
     p.model = resp_model;
     p.glp = is_glp;
     if let Err(resp) = hold_image_rows(&app.cfg, &app.image_rows, &mut p) {
         return resp;
     }
+    let history_messages = if store_history {
+        history_base
+    } else {
+        drop(history_base);
+        Vec::new()
+    };
     let ctx = ResponseCtx {
         echo,
-        custom_tools: tr.custom_tools,
-        plain_namespaced: tr.plain_namespaced,
-        explicit_namespaced: tr.explicit_namespaced,
-        input_messages,
+        custom_tools,
+        plain_namespaced,
+        explicit_namespaced,
+        history_messages,
         store_history,
+        owner,
+        is_glp,
     };
-    let req_for_dump = if app.cfg.dump_dir.is_some() { req } else { Value::Null };
 
     if p.stream && !app.gate.open(app.engine.info().is_some()) {
         return responses_stream(app, p, req_for_dump, None, ctx);
@@ -972,15 +1286,26 @@ pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
     let model = p.model.clone();
     let mut reasoning = String::new();
     let mut text = String::new();
+    let mut trailing_text = String::new();
     let mut calls: Vec<(String, String)> = Vec::new();
+    let mut saw_call_delta = false;
     let mut out = Vec::new();
     let (finish, usage) = loop {
         let end = gen.next(&mut out).await;
         for d in out.drain(..) {
             match d {
                 Delta::Reasoning(s) => reasoning.push_str(&s),
-                Delta::Content(s) => text.push_str(&s),
-                Delta::ToolCall(_, name, args) => calls.push((name, args)),
+                Delta::Content(s) => {
+                    if saw_call_delta {
+                        trailing_text.push_str(&s);
+                    } else {
+                        text.push_str(&s);
+                    }
+                }
+                Delta::ToolCall(_, name, args) => {
+                    saw_call_delta = true;
+                    calls.push((name, args));
+                }
             }
         }
         match end {
@@ -990,37 +1315,54 @@ pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
         }
     };
 
-    let incomplete = finish == Finish::Length;
+    let incomplete = finish == Finish::Length || gen.loop_aborted() || gen.had_incomplete_call();
+    let all_text = if trailing_text.is_empty() {
+        text.clone()
+    } else if text.is_empty() {
+        trailing_text.clone()
+    } else {
+        format!("{text}{trailing_text}")
+    };
     let mut output: Vec<Value> = Vec::new();
     if !reasoning.is_empty() {
+        let reasoning_status = if incomplete && calls.is_empty() && text.is_empty() {
+            "incomplete"
+        } else {
+            "completed"
+        };
         output.push(json!({
             "id": format!("rs_{}", app.random_hex(24)),
             "type": "reasoning",
-            "status": "completed",
+            "status": reasoning_status,
             "summary": [{"type": "summary_text", "text": reasoning}],
             "content": [{"type": "reasoning_text", "text": reasoning}],
         }));
     }
     if !text.is_empty() || (calls.is_empty() && reasoning.is_empty()) {
+        let message_status = if incomplete && calls.is_empty() && !text.is_empty() {
+            "incomplete"
+        } else {
+            "completed"
+        };
         output.push(json!({
             "id": format!("msg_{}", app.random_hex(24)),
             "type": "message",
-            "status": "completed",
+            "status": message_status,
             "role": "assistant",
             "content": [{"type": "output_text", "text": text, "annotations": []}],
         }));
     }
     let mut history_calls: Vec<(String, String, String)> = Vec::new();
-    let had_calls = !calls.is_empty();
     for (raw_name, args) in calls {
         let custom = is_custom_tool(&raw_name, &ctx.custom_tools);
-        let out_name = if custom {
-            raw_name.clone()
+        let out_name = output_tool_name(app.cfg.encoding, &raw_name, &ctx.plain_namespaced, &ctx.explicit_namespaced);
+        let namespace = if ctx.explicit_namespaced.contains(&raw_name) {
+            api_tool_name(app.cfg.encoding, &raw_name).0.map(str::to_string)
         } else {
-            output_tool_name(app.cfg.encoding, &raw_name, &ctx.plain_namespaced, &ctx.explicit_namespaced)
+            None
         };
         let call_id = format!("call_{}", app.random_hex(24));
-        let item = if custom {
+        let mut item = if custom {
             let input = custom_input_from_args(&args);
             json!({
                 "id": format!("ctc_{}", app.random_hex(24)),
@@ -1040,21 +1382,36 @@ pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
                 "arguments": args,
             })
         };
+        if let Some(ns) = namespace {
+            item["namespace"] = json!(ns);
+        }
         output.push(item);
         history_calls.push((call_id, raw_name, args));
     }
-    if incomplete && !had_calls {
-        if let Some(last) = output.last_mut() {
-            if let Some(o) = last.as_object_mut() {
-                o.insert("status".into(), json!("incomplete"));
-            }
-        }
+    if !trailing_text.is_empty() {
+        output.push(json!({
+            "id": format!("msg_{}", app.random_hex(24)),
+            "type": "message",
+            "status": if incomplete { "incomplete" } else { "completed" },
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": trailing_text, "annotations": []}],
+        }));
     }
     if ctx.store_history {
-        let mut hist = ctx.input_messages.clone();
-        hist.push(assistant_history_message(&reasoning, &text, &history_calls));
-        remember_response(id.clone(), hist);
+        let mut hist = ctx.history_messages.clone();
+        hist.push(assistant_history_message(&reasoning, &all_text, &history_calls));
+        app.response_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(id.clone(), hist, ctx.is_glp, ctx.owner.clone());
     }
+    let incomplete_reason = if finish == Finish::Length || gen.loop_aborted() {
+        "max_output_tokens"
+    } else if incomplete {
+        "incomplete_tool_call"
+    } else {
+        "content_filter"
+    };
     let body = response_object(
         &id,
         created,
@@ -1062,10 +1419,10 @@ pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
         if incomplete { "incomplete" } else { "completed" },
         &ctx.echo,
         output,
-        &text,
+        &all_text,
         responses_usage(&usage),
         Value::Null,
-        if incomplete { json!({"reason": "max_output_tokens"}) } else { Value::Null },
+        if incomplete { json!({"reason": incomplete_reason}) } else { Value::Null },
     );
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
@@ -1137,6 +1494,7 @@ async fn close_open_item(
                 "output_index": index,
                 "content_index": 0,
                 "text": text,
+                "logprobs": [],
             });
             if !send_event(tx, "response.output_text.done", &text_done).await {
                 return false;
@@ -1185,7 +1543,191 @@ struct ActiveCall {
     name: String,
     raw_name: String,
     custom: bool,
+    namespace: Option<String>,
     args: String,
+    input_scan_pos: usize,
+    in_input_string: bool,
+    input_closed: bool,
+    escape_state: u8,
+    unicode_buf: String,
+    pending_high: Option<u16>,
+    input_decoded: String,
+    emitted_input_len: usize,
+}
+
+impl ActiveCall {
+    fn flush_pending_high(&mut self) {
+        if self.pending_high.take().is_some() {
+            self.input_decoded.push('\u{FFFD}');
+        }
+    }
+
+    fn push_custom_codepoint(&mut self, code: u16) {
+        if let Some(high) = self.pending_high.take() {
+            if (0xDC00..=0xDFFF).contains(&code) {
+                let cp = 0x10000 + (((high as u32 - 0xD800) << 10) | (code as u32 - 0xDC00));
+                if let Some(c) = char::from_u32(cp) {
+                    self.input_decoded.push(c);
+                }
+                return;
+            }
+            self.input_decoded.push('\u{FFFD}');
+        }
+        if (0xD800..=0xDBFF).contains(&code) {
+            self.pending_high = Some(code);
+        } else if (0xDC00..=0xDFFF).contains(&code) {
+            self.input_decoded.push('\u{FFFD}');
+        } else if let Some(c) = char::from_u32(code as u32) {
+            self.input_decoded.push(c);
+        }
+    }
+
+    /// Incrementally decode the top-level `"input"` string field out of the streamed JSON
+    /// arguments and return only the newly decoded text.
+    fn drain_custom_input(&mut self) -> String {
+        if !self.custom {
+            return String::new();
+        }
+        let before = self.emitted_input_len;
+        loop {
+            if self.input_closed {
+                break;
+            }
+            if !self.in_input_string {
+                let len = self.args.len();
+                let Some(rest) = self.args.get(self.input_scan_pos..) else { break };
+                let Some(rel) = rest.find("\"input\"") else { break };
+                let key_end = self.input_scan_pos + rel + 7;
+                let mut i = key_end;
+                while i < len && self.args.as_bytes()[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= len {
+                    break;
+                }
+                if self.args.as_bytes()[i] != b':' {
+                    self.input_scan_pos = key_end;
+                    continue;
+                }
+                i += 1;
+                while i < len && self.args.as_bytes()[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= len {
+                    break;
+                }
+                if self.args.as_bytes()[i] == b'"' {
+                    self.in_input_string = true;
+                    self.input_scan_pos = i + 1;
+                    continue;
+                }
+                self.input_closed = true;
+                self.input_scan_pos = i + 1;
+                break;
+            }
+            let len = self.args.len();
+            let mut i = self.input_scan_pos;
+            while i < len {
+                let b = self.args.as_bytes()[i];
+                if self.escape_state == 2 {
+                    if b.is_ascii_hexdigit() {
+                        self.unicode_buf.push(b as char);
+                        i += 1;
+                        if self.unicode_buf.len() == 4 {
+                            let hex = std::mem::take(&mut self.unicode_buf);
+                            let code = u16::from_str_radix(&hex, 16).unwrap_or(0xFFFD);
+                            self.escape_state = 0;
+                            self.push_custom_codepoint(code);
+                        }
+                        continue;
+                    }
+                    self.escape_state = 0;
+                    self.unicode_buf.clear();
+                    self.flush_pending_high();
+                    self.push_custom_codepoint(0xFFFD);
+                }
+                if self.escape_state == 1 {
+                    self.escape_state = 0;
+                    match b {
+                        b'"' => {
+                            self.flush_pending_high();
+                            self.input_decoded.push('"');
+                        }
+                        b'\\' => {
+                            self.flush_pending_high();
+                            self.input_decoded.push('\\');
+                        }
+                        b'/' => {
+                            self.flush_pending_high();
+                            self.input_decoded.push('/');
+                        }
+                        b'b' => {
+                            self.flush_pending_high();
+                            self.input_decoded.push('\u{0008}');
+                        }
+                        b'f' => {
+                            self.flush_pending_high();
+                            self.input_decoded.push('\u{000c}');
+                        }
+                        b'n' => {
+                            self.flush_pending_high();
+                            self.input_decoded.push('\n');
+                        }
+                        b'r' => {
+                            self.flush_pending_high();
+                            self.input_decoded.push('\r');
+                        }
+                        b't' => {
+                            self.flush_pending_high();
+                            self.input_decoded.push('\t');
+                        }
+                        b'u' => {
+                            self.escape_state = 2;
+                            self.unicode_buf.clear();
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'\\' => {
+                        self.escape_state = 1;
+                        i += 1;
+                    }
+                    b'"' => {
+                        self.in_input_string = false;
+                        self.input_closed = true;
+                        i += 1;
+                        break;
+                    }
+                    _ => {
+                        let ch = self.args[i..].chars().next().unwrap();
+                        self.flush_pending_high();
+                        self.input_decoded.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            self.input_scan_pos = i;
+            if self.input_closed || i >= len {
+                break;
+            }
+        }
+        let start = before.min(self.input_decoded.len());
+        let start = if self.input_decoded.is_char_boundary(start) {
+            start
+        } else {
+            let mut s = start;
+            while s > 0 && !self.input_decoded.is_char_boundary(s) {
+                s -= 1;
+            }
+            s
+        };
+        let out = self.input_decoded[start..].to_string();
+        self.emitted_input_len = self.input_decoded.len();
+        out
+    }
 }
 
 async fn finish_active_call(
@@ -1197,19 +1739,43 @@ async fn finish_active_call(
     output: &mut Vec<Value>,
     completed_calls: &mut Vec<(String, String, String)>,
 ) -> bool {
-    let ActiveCall { output_index, item_id, call_id, name, raw_name, custom, .. } = call;
+    let mut call = call;
+    let output_index = call.output_index;
+    let item_id = call.item_id.clone();
+    let call_id = call.call_id.clone();
+    let name = call.name.clone();
+    let raw_name = call.raw_name.clone();
+    let custom = call.custom;
+    let namespace = call.namespace.clone();
     if custom {
-        let input = custom_input_from_args(&final_args);
-        if !input.is_empty() {
+        let extra = call.drain_custom_input();
+        if !extra.is_empty() {
             let delta = json!({
                 "type": "response.custom_tool_call_input.delta",
                 "sequence_number": next_seq(seq),
                 "item_id": item_id,
                 "output_index": output_index,
-                "delta": input,
+                "delta": extra,
             });
             if !send_event(tx, "response.custom_tool_call_input.delta", &delta).await {
                 return false;
+            }
+        }
+        let input = custom_input_from_args(&final_args);
+        let already = call.emitted_input_len.min(input.len());
+        if already < input.len() && input.is_char_boundary(already) {
+            let suffix = &input[already..];
+            if !suffix.is_empty() {
+                let delta = json!({
+                    "type": "response.custom_tool_call_input.delta",
+                    "sequence_number": next_seq(seq),
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "delta": suffix,
+                });
+                if !send_event(tx, "response.custom_tool_call_input.delta", &delta).await {
+                    return false;
+                }
             }
         }
         let done = json!({
@@ -1222,7 +1788,7 @@ async fn finish_active_call(
         if !send_event(tx, "response.custom_tool_call_input.done", &done).await {
             return false;
         }
-        let item = json!({
+        let mut item = json!({
             "id": item_id,
             "type": "custom_tool_call",
             "status": status,
@@ -1230,6 +1796,9 @@ async fn finish_active_call(
             "name": name,
             "input": input,
         });
+        if let Some(ns) = namespace {
+            item["namespace"] = json!(ns);
+        }
         let item_done = json!({
             "type": "response.output_item.done",
             "sequence_number": next_seq(seq),
@@ -1247,12 +1816,13 @@ async fn finish_active_call(
             "sequence_number": next_seq(seq),
             "item_id": item_id,
             "output_index": output_index,
+            "name": name,
             "arguments": final_args,
         });
         if !send_event(tx, "response.function_call_arguments.done", &args_done).await {
             return false;
         }
-        let item = json!({
+        let mut item = json!({
             "id": item_id,
             "type": "function_call",
             "status": status,
@@ -1260,6 +1830,9 @@ async fn finish_active_call(
             "name": name,
             "arguments": final_args,
         });
+        if let Some(ns) = namespace {
+            item["namespace"] = json!(ns);
+        }
         let item_done = json!({
             "type": "response.output_item.done",
             "sequence_number": next_seq(seq),
@@ -1316,7 +1889,8 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                             Ok(pass) => pass,
                             Err(r) => {
                                 let e = refused(r);
-                                send_error_event(&tx, &mut seq, e.2).await;
+                                let code = e.responses_code();
+                                send_error_event(&tx, &mut seq, code, e.2).await;
                                 return;
                             }
                         },
@@ -1329,7 +1903,8 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                     r = start_mut(&app, &mut p, pass) => match r {
                         Ok(g) => g,
                         Err(e) => {
-                            send_error_event(&tx, &mut seq, e.2).await;
+                            let code = e.responses_code();
+                            send_error_event(&tx, &mut seq, code, e.2).await;
                             return;
                         }
                     },
@@ -1366,6 +1941,7 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
         let mut reasoning_text = String::new();
         let mut completed_calls: Vec<(String, String, String)> = Vec::new();
         let mut active_calls: HashMap<usize, ActiveCall> = HashMap::new();
+        let mut saw_incomplete_call = false;
         let mut out: Vec<StreamDelta> = Vec::new();
         loop {
             let end = tokio::select! {
@@ -1479,6 +2055,7 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                                 "output_index": index,
                                 "content_index": 0,
                                 "delta": s,
+                                "logprobs": [],
                             });
                             if !send_event(&tx, "response.output_text.delta", &delta).await {
                                 return;
@@ -1492,10 +2069,11 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                         let output_index = next_index;
                         next_index += 1;
                         let custom = is_custom_tool(&name, &ctx.custom_tools);
-                        let out_name = if custom {
-                            name.clone()
+                        let out_name = output_tool_name(app.cfg.encoding, &name, &ctx.plain_namespaced, &ctx.explicit_namespaced);
+                        let namespace = if ctx.explicit_namespaced.contains(&name) {
+                            api_tool_name(app.cfg.encoding, &name).0.map(str::to_string)
                         } else {
-                            output_tool_name(app.cfg.encoding, &name, &ctx.plain_namespaced, &ctx.explicit_namespaced)
+                            None
                         };
                         let item_id = if custom {
                             format!("ctc_{}", app.random_hex(24))
@@ -1503,7 +2081,7 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                             format!("fc_{}", app.random_hex(24))
                         };
                         let call_id = format!("call_{}", app.random_hex(24));
-                        let added_item = if custom {
+                        let mut added_item = if custom {
                             json!({
                                 "id": item_id,
                                 "type": "custom_tool_call",
@@ -1522,6 +2100,9 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                                 "arguments": "",
                             })
                         };
+                        if let Some(ns) = &namespace {
+                            added_item["namespace"] = json!(ns);
+                        }
                         let added = json!({
                             "type": "response.output_item.added",
                             "sequence_number": next_seq(&mut seq),
@@ -1540,7 +2121,16 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                                 name: out_name,
                                 raw_name: name,
                                 custom,
+                                namespace,
                                 args: String::new(),
+                                input_scan_pos: 0,
+                                in_input_string: false,
+                                input_closed: false,
+                                escape_state: 0,
+                                unicode_buf: String::new(),
+                                pending_high: None,
+                                input_decoded: String::new(),
+                                emitted_input_len: 0,
                             },
                         );
                     }
@@ -1548,22 +2138,42 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                         if delta.is_empty() {
                             continue;
                         }
-                        let Some(call) = active_calls.get_mut(&index) else { continue };
-                        call.args.push_str(&delta);
-                        if !call.custom {
-                            let event = json!({
-                                "type": "response.function_call_arguments.delta",
-                                "sequence_number": next_seq(&mut seq),
-                                "item_id": call.item_id,
-                                "output_index": call.output_index,
-                                "delta": delta,
-                            });
-                            if !send_event(&tx, "response.function_call_arguments.delta", &event).await {
+                        let mut sendable: Option<(&'static str, Value)> = None;
+                        if let Some(call) = active_calls.get_mut(&index) {
+                            call.args.push_str(&delta);
+                            if call.custom {
+                                let chunk = call.drain_custom_input();
+                                if !chunk.is_empty() {
+                                    let event = json!({
+                                        "type": "response.custom_tool_call_input.delta",
+                                        "sequence_number": next_seq(&mut seq),
+                                        "item_id": call.item_id,
+                                        "output_index": call.output_index,
+                                        "delta": chunk,
+                                    });
+                                    sendable = Some(("response.custom_tool_call_input.delta", event));
+                                }
+                            } else {
+                                let event = json!({
+                                    "type": "response.function_call_arguments.delta",
+                                    "sequence_number": next_seq(&mut seq),
+                                    "item_id": call.item_id,
+                                    "output_index": call.output_index,
+                                    "delta": delta,
+                                });
+                                sendable = Some(("response.function_call_arguments.delta", event));
+                            }
+                        }
+                        if let Some((event_name, event)) = sendable {
+                            if !send_event(&tx, event_name, &event).await {
                                 return;
                             }
                         }
                     }
                     StreamDelta::ToolCallDone { index, name: _, args, incomplete: call_incomplete } => {
+                        if call_incomplete {
+                            saw_incomplete_call = true;
+                        }
                         let Some(mut call) = active_calls.remove(&index) else { continue };
                         let final_args = if args.is_empty() { std::mem::take(&mut call.args) } else { args };
                         let item_status = if call_incomplete { "incomplete" } else { "completed" };
@@ -1576,16 +2186,29 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
             match end {
                 Ok(None) => continue,
                 Ok(Some((finish, usage))) => {
-                    let incomplete = finish == Finish::Length;
+                    let incomplete = finish == Finish::Length
+                        || gen.loop_aborted()
+                        || saw_incomplete_call
+                        || gen.had_incomplete_call();
                     let final_status = if incomplete { "incomplete" } else { "completed" };
                     if !close_open_item(&tx, &mut seq, &mut open, &mut output, &mut active_calls, &mut completed_calls, final_status).await {
                         return;
                     }
-                    if ctx.store_history {
-                        let mut hist = ctx.input_messages.clone();
+                    if ctx.store_history && !saw_incomplete_call {
+                        let mut hist = ctx.history_messages.clone();
                         hist.push(assistant_history_message(&reasoning_text, &content_text, &completed_calls));
-                        remember_response(id.clone(), hist);
+                        app.response_history
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remember(id.clone(), hist, ctx.is_glp, ctx.owner.clone());
                     }
+                    let incomplete_reason = if finish == Finish::Length || gen.loop_aborted() {
+                        "max_output_tokens"
+                    } else if saw_incomplete_call || gen.had_incomplete_call() {
+                        "incomplete_tool_call"
+                    } else {
+                        "content_filter"
+                    };
                     let status = if incomplete { "incomplete" } else { "completed" };
                     let response = response_object(
                         &id,
@@ -1597,7 +2220,7 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                         &content_text,
                         responses_usage(&usage),
                         Value::Null,
-                        if incomplete { json!({"reason": "max_output_tokens"}) } else { Value::Null },
+                        if incomplete { json!({"reason": incomplete_reason}) } else { Value::Null },
                     );
                     let event = if incomplete { "response.incomplete" } else { "response.completed" };
                     let data = json!({"type": event, "sequence_number": next_seq(&mut seq), "response": response});
@@ -1605,7 +2228,8 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                     break;
                 }
                 Err(e) => {
-                    let _ = send_error_event(&tx, &mut seq, e.clone()).await;
+                    let _ = close_open_item(&tx, &mut seq, &mut open, &mut output, &mut active_calls, &mut completed_calls, "incomplete").await;
+                    let _ = send_error_event(&tx, &mut seq, "server_error", e.clone()).await;
                     let response = response_object(
                         &id,
                         created,
@@ -2069,33 +2693,64 @@ mod tests {
 
     #[test]
     fn previous_response_history_is_prepended_and_bounded() {
-        remember_response(
-            "resp_unit_history_1".into(),
-            vec![json!({"role": "user", "content": "old"}), json!({"role": "assistant", "content": "reply"})],
-        );
-        let oai = responses_to_openai(&json!({"input": "new", "previous_response_id": "resp_unit_history_1"})).unwrap();
+        let hist = vec![json!({"role": "user", "content": "old"}), json!({"role": "assistant", "content": "reply"})];
+        let tr = responses_to_openai_with_history(
+            &json!({"input": "new", "previous_response_id": "resp_unit_history_1"}),
+            Some(&hist),
+        )
+        .unwrap();
         assert_eq!(
-            oai["messages"],
+            tr.oai["messages"],
             json!([
                 {"role": "user", "content": "old"},
                 {"role": "assistant", "content": "reply"},
                 {"role": "user", "content": "new"},
             ])
         );
-        let oai = responses_to_openai(&json!({
-            "instructions": "fresh",
-            "input": "new",
-            "previous_response_id": "resp_unit_history_1",
-        }))
+        let expected_history: Vec<Value> = hist
+            .iter()
+            .cloned()
+            .chain([json!({"role": "user", "content": "new"})])
+            .collect();
+        assert_eq!(tr.history_base, expected_history);
+        let tr = responses_to_openai_with_history(
+            &json!({
+                "instructions": "fresh",
+                "input": "new",
+                "previous_response_id": "resp_unit_history_1",
+            }),
+            Some(&hist),
+        )
         .unwrap();
-        assert_eq!(oai["messages"][0], json!({"role": "system", "content": "fresh"}));
-        assert_eq!(oai["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(tr.oai["messages"][0], json!({"role": "system", "content": "fresh"}));
+        assert_eq!(tr.oai["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(tr.history_base.len(), 3, "instructions must not enter stored history");
 
-        for i in 0..(HISTORY_CAP + 3) {
-            remember_response(format!("resp_unit_cap_{i}"), vec![json!({"role": "user", "content": "x"})]);
+        let tr = responses_to_openai_with_history(
+            &json!({"previous_response_id": "resp_unit_history_1"}),
+            Some(&hist),
+        )
+        .unwrap();
+        assert_eq!(tr.oai["messages"], json!(hist));
+        let tr = responses_to_openai_with_history(
+            &json!({"input": [], "previous_response_id": "resp_unit_history_1"}),
+            Some(&hist),
+        )
+        .unwrap();
+        assert_eq!(tr.oai["messages"], json!(hist));
+
+        let e = responses_to_openai(&json!({"input": "new", "previous_response_id": "missing"}))
+            .err()
+            .unwrap();
+        assert!(e.contains("previous_response_id 'missing' not found"), "{e}");
+
+        let mut store = crate::server::ResponseHistory::default();
+        let cap = crate::server::ResponseHistory::MAX_ENTRIES;
+        for i in 0..(cap + 3) {
+            store.remember(format!("resp_unit_cap_{i}"), vec![json!({"role": "user", "content": "x"})], false, "o".into());
         }
-        assert!(recall_response("resp_unit_cap_0").is_none());
-        assert!(recall_response(&format!("resp_unit_cap_{}", HISTORY_CAP + 2)).is_some());
+        assert!(store.recall("resp_unit_cap_0", false, "o").is_none());
+        assert!(store.recall(&format!("resp_unit_cap_{}", cap + 2), false, "o").is_some());
     }
 
     async fn spawn_script_engine(
@@ -2229,11 +2884,14 @@ mod tests {
             .expect("custom_tool_call added");
         assert_eq!(added.1["item"]["input"], "");
         assert_eq!(added.1["item"]["name"], "apply_patch");
-        let delta = events
+        let deltas: Vec<&Value> = events
             .iter()
-            .find(|(n, _)| n == "response.custom_tool_call_input.delta")
-            .expect("custom_tool_call_input.delta");
-        assert_eq!(delta.1["delta"], "PATCH_BODY");
+            .filter(|(n, _)| n == "response.custom_tool_call_input.delta")
+            .map(|(_, v)| v)
+            .collect();
+        assert!(!deltas.is_empty(), "custom_tool_call_input.delta");
+        let streamed: String = deltas.iter().map(|v| v["delta"].as_str().unwrap()).collect();
+        assert_eq!(streamed, "PATCH_BODY");
         let done = events
             .iter()
             .find(|(n, _)| n == "response.custom_tool_call_input.done")
@@ -2452,7 +3110,6 @@ mod tests {
     }
     #[test]
     fn previous_response_history_preserves_reasoning_and_uses_large_cap() {
-        assert_eq!(HISTORY_CAP, 2048);
         let msg = assistant_history_message(
             "let me think",
             "calling tool",
@@ -2466,19 +3123,19 @@ mod tests {
         let msg2 = assistant_history_message("", "hi", &[]);
         assert!(msg2.get("reasoning_content").is_none());
 
-        remember_response(
-            "resp_unit_reasoning_history".into(),
-            vec![
-                json!({"role": "user", "content": "q"}),
-                assistant_history_message("thought", "answer", &[]),
-            ],
-        );
-        let oai = responses_to_openai(&json!({
-            "input": "next",
-            "previous_response_id": "resp_unit_reasoning_history",
-        }))
+        let hist = vec![
+            json!({"role": "user", "content": "q"}),
+            assistant_history_message("thought", "answer", &[]),
+        ];
+        let tr = responses_to_openai_with_history(
+            &json!({
+                "input": "next",
+                "previous_response_id": "resp_unit_reasoning_history",
+            }),
+            Some(&hist),
+        )
         .unwrap();
-        let msgs = oai["messages"].as_array().unwrap();
+        let msgs = tr.oai["messages"].as_array().unwrap();
         assert_eq!(msgs[1]["reasoning_content"], "thought");
         assert_eq!(msgs[1]["content"], "answer");
     }
@@ -2618,6 +3275,559 @@ mod tests {
         assert_eq!(custom_input_from_args(r#"{"input":"patch"}"#), "patch");
         let msg = assistant_history_message("", "", &[("c1".into(), "web::search".into(), r#"{"q":"x"}"#.into())]);
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "web::search");
+    }
+
+
+    #[test]
+    fn prepare_accepts_function_call_output_input_image_with_vision() {
+        let mut c = cfg();
+        c.vision_addr = Some("127.0.0.1:18950".into());
+        let tr = responses_to_openai_ex(&json!({
+            "input": [
+                {"role": "user", "content": "look"},
+                {"type": "function_call", "call_id": "call_1", "name": "snapshot", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "here"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                ]},
+            ],
+            "tools": [{"type": "function", "name": "snapshot", "parameters": {"type": "object"}}],
+        }))
+        .unwrap();
+        let p = prepare(&c, &tr.oai).expect("prepare must accept tool outputs carrying input_image when vision is configured");
+        assert!(!p.images.is_empty());
+    }
+
+    #[test]
+    fn translation_builtins_namespace_input_file_dropped_fields_and_reasoning() {
+        let tr = responses_to_openai_ex(&json!({
+            "input": [
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "part one"},
+                    {"type": "input_text", "text": "part two"},
+                    {"type": "input_file", "file_data": "data:text/plain;base64,aGVsbG8gZmlsZQo=", "filename": "notes.txt"},
+                ]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "orphan thought"}]},
+            ],
+            "tools": [
+                {"type": "web_search_2025_08_26"},
+                {"type": "shell"},
+                {"type": "apply_patch"},
+                {"type": "namespace", "name": "codex", "tools": [
+                    {"type": "custom", "name": "apply_patch", "description": "patch"},
+                    {"type": "function", "name": "run", "parameters": {"type": "object"}},
+                ]},
+            ],
+            "text": {"format": {
+                "type": "json_schema",
+                "name": "answer",
+                "description": "answer description",
+                "schema": {"type": "object"},
+                "strict": true,
+            }},
+        }))
+        .unwrap();
+        let msgs = tr.oai["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs[0]["content"],
+            "part one\n\npart two\n\nFile: notes.txt\nhello file\n"
+        );
+        assert_eq!(msgs[1], json!({"role": "assistant", "content": "", "reasoning_content": "orphan thought"}));
+
+        let tools = tr.oai["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "{tools:?}");
+        assert_eq!(tools[0]["namespace"], "codex");
+        assert_eq!(tools[0]["function"]["name"], "apply_patch");
+        assert_eq!(tools[1]["namespace"], "codex");
+        assert_eq!(tools[1]["function"]["name"], "run");
+        assert!(tr.custom_tools.contains("codex::apply_patch"));
+        assert!(tr.explicit_namespaced.contains("codex::apply_patch"));
+        assert!(tr.explicit_namespaced.contains("codex::run"));
+        assert_eq!(
+            tr.oai["response_format"]["json_schema"]["description"],
+            "answer description"
+        );
+
+        for bad in [
+            json!({"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="}),
+            json!({"type": "input_file", "file_id": "file_123"}),
+        ] {
+            let e = responses_to_openai(&json!({"input": [{"role": "user", "content": [bad]}]}))
+                .err()
+                .unwrap();
+            assert!(e.contains("input_file"), "{e}");
+        }
+
+        let oai = responses_to_openai(&json!({
+            "input": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "before"}]},
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "one"},
+                    {"type": "input_text", "text": "two"},
+                ]},
+            ],
+        }))
+        .unwrap();
+        let msgs = oai["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert_eq!(msgs[0], json!({"role": "assistant", "content": "", "reasoning_content": "before"}));
+        assert_eq!(msgs[1], json!({"role": "user", "content": "one\n\ntwo"}));
+
+        let oai = responses_to_openai(&json!({
+            "input": "hi",
+            "text": {"format": {"type": "json_object"}},
+            "reasoning": {"summary": "auto"},
+        }))
+        .unwrap();
+        assert_eq!(oai["response_format"], json!({"type": "json_object"}));
+
+        let apply_patch_json = responses_to_openai(&json!({
+            "input": [{"role": "user", "content": [
+                {"type": "input_file", "file_data": "data:application/json;base64,eyJvayI6dHJ1ZX0="}
+            ]}],
+        }))
+        .unwrap();
+        assert_eq!(apply_patch_json["messages"][0]["content"], "{\"ok\":true}");
+    }
+
+    #[test]
+    fn allowed_tools_validates_mode_and_matches_namespace_pair() {
+        let tr = responses_to_openai_ex(&json!({
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "run", "namespace": "a", "parameters": {"type": "object"}},
+                {"type": "function", "name": "run", "namespace": "b", "parameters": {"type": "object"}},
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [{"type": "function", "name": "run", "namespace": "b"}],
+            },
+        }))
+        .unwrap();
+        let tools = tr.oai["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "{tools:?}");
+        assert_eq!(tools[0]["namespace"], "b");
+        assert_eq!(tr.oai["tool_choice"], "auto");
+
+        let tr = responses_to_openai_ex(&json!({
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "run", "namespace": "a", "parameters": {"type": "object"}},
+                {"type": "function", "name": "run", "namespace": "b", "parameters": {"type": "object"}},
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [{"type": "function", "name": "run"}],
+            },
+        }))
+        .unwrap();
+        assert!(tr.oai["tools"].as_array().unwrap().is_empty());
+
+        let e = responses_to_openai(&json!({
+            "input": "hi",
+            "tool_choice": {"type": "allowed_tools", "mode": "none", "tools": []},
+        }))
+        .err()
+        .unwrap();
+        assert!(e.contains("allowed_tools mode"), "{e}");
+    }
+
+    #[test]
+    fn custom_tool_namespace_collision_and_stateless_roundtrip() {
+        let tr = responses_to_openai_ex(&json!({
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "b::run", "arguments": "{}"},
+                {"type": "custom_tool_call", "call_id": "c2", "name": "a::run", "input": "x"},
+                {"type": "function_call", "call_id": "c3", "name": "run", "arguments": "{}"},
+                {"type": "custom_tool_call", "call_id": "c4", "name": "apply_patch", "input": "PATCH"},
+                {"type": "function_call", "call_id": "c5", "name": "plain", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c6", "name": "x", "namespace": "explicit", "arguments": "{}"},
+            ],
+            "tools": [
+                {"type": "custom", "name": "run", "namespace": "a"},
+                {"type": "function", "name": "run", "namespace": "b", "parameters": {"type": "object"}},
+                {"type": "custom", "name": "apply_patch", "namespace": "codex"},
+            ],
+        }))
+        .unwrap();
+        assert!(tr.custom_tools.contains("a::run"));
+        assert!(tr.custom_tools.contains("codex::apply_patch"));
+        assert!(!tr.custom_tools.contains("run"));
+        assert!(is_custom_tool("a::run", &tr.custom_tools));
+        assert!(!is_custom_tool("b::run", &tr.custom_tools));
+
+        let msgs = tr.oai["messages"].as_array().unwrap();
+        let calls = msgs[0]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 6, "{msgs:?}");
+        assert_eq!(calls[0]["function"]["name"], "b::run");
+        assert_eq!(calls[0]["namespace"], "b");
+        let custom_args: Value =
+            serde_json::from_str(calls[1]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(custom_args, json!({"input": "x"}));
+        assert_eq!(calls[1]["namespace"], "a");
+        assert!(calls[2].get("namespace").is_none(), "ambiguous bare name must not guess a namespace");
+        let apply_args: Value =
+            serde_json::from_str(calls[3]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(apply_args, json!({"input": "PATCH"}));
+        assert_eq!(calls[3]["namespace"], "codex");
+        assert_eq!(calls[3]["function"]["name"], "apply_patch");
+        assert!(calls[4].get("namespace").is_none());
+        assert_eq!(calls[5]["namespace"], "explicit");
+    }
+
+    #[tokio::test]
+    async fn app_response_history_isolates_glp_owner_and_instructions() {
+        let tok = synthetic_tokenizer();
+        let (sock, mock_handle) = spawn_mock(tok.clone()).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(std::time::Duration::from_secs(5)).await.is_some());
+        let mut c = cfg();
+        c.glp_model_name = Some("m-glp".into());
+        let app = App::new(c, tok, engine);
+        let srv = serve_app(app.clone()).await;
+        let auth_a = [("Content-Type", "application/json"), ("Authorization", "Bearer owner-a")];
+        let auth_b = [("Content-Type", "application/json"), ("Authorization", "Bearer owner-b")];
+
+        let body1 = json!({
+            "model": "m",
+            "instructions": "sys one",
+            "store": true,
+            "input": [
+                {"type": "message", "role": "developer", "content": "dev rule"},
+                {"role": "user", "content": "first"},
+            ],
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &auth_a, Some(&body1)).await;
+        assert_eq!(st, 200, "{resp}");
+        let v1: Value = serde_json::from_str(&resp).unwrap();
+        let id1 = v1["id"].as_str().unwrap().to_string();
+
+        let mut h_a = HeaderMap::new();
+        h_a.insert("authorization", "Bearer owner-a".parse().unwrap());
+        let mut h_b = HeaderMap::new();
+        h_b.insert("authorization", "Bearer owner-b".parse().unwrap());
+        let owner_a = owner_key(&h_a);
+        let hist = app
+            .response_history
+            .lock()
+            .unwrap()
+            .recall(&id1, false, &owner_a)
+            .expect("turn 1 history stored for owner a");
+        assert_eq!(hist.len(), 3, "{hist:?}");
+        assert_eq!(hist[0], json!({"role": "system", "content": "dev rule"}));
+        assert_eq!(hist[1], json!({"role": "user", "content": "first"}));
+        assert!(
+            !hist.iter().any(|m| m.get("content").and_then(Value::as_str) == Some("sys one")),
+            "instructions must not be baked into stored history: {hist:?}"
+        );
+
+        let body2 = json!({
+            "model": "m",
+            "previous_response_id": id1,
+            "instructions": "sys two",
+            "input": "second",
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &auth_b, Some(&body2)).await;
+        assert_eq!(st, 400, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert!(v["error"]["message"].as_str().unwrap().contains("not found"));
+
+        let body_glp = json!({
+            "model": "m-glp",
+            "previous_response_id": id1,
+            "input": "second",
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &auth_a, Some(&body_glp)).await;
+        assert_eq!(st, 400, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert!(v["error"]["message"].as_str().unwrap().contains("not found"));
+
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &auth_a, Some(&body2)).await;
+        assert_eq!(st, 200, "{resp}");
+
+        let tr = responses_to_openai_with_history(
+            &serde_json::from_str::<Value>(&body2).unwrap(),
+            Some(&hist),
+        )
+        .unwrap();
+        let msgs = tr.oai["messages"].as_array().unwrap();
+        assert_eq!(msgs[0], json!({"role": "system", "content": "sys two"}));
+        assert_eq!(msgs[1], json!({"role": "system", "content": "dev rule"}));
+        assert_eq!(msgs[2], json!({"role": "user", "content": "first"}));
+        assert_eq!(msgs[4], json!({"role": "user", "content": "second"}));
+        assert!(
+            !msgs.iter().any(|m| m.get("content").and_then(Value::as_str) == Some("sys one")),
+            "turn 2 must not leak turn 1 instructions: {msgs:?}"
+        );
+
+        for body_ok in [
+            json!({"model": "m", "previous_response_id": id1}),
+            json!({"model": "m", "previous_response_id": id1, "input": []}),
+        ] {
+            let body = body_ok.to_string();
+            let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &auth_a, Some(&body)).await;
+            assert_eq!(st, 200, "{resp}");
+        }
+
+        let body_nostore = json!({"model": "m", "store": false, "input": "ephemeral"}).to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &auth_a, Some(&body_nostore)).await;
+        assert_eq!(st, 200, "{resp}");
+        let v_ns: Value = serde_json::from_str(&resp).unwrap();
+        let id_ns = v_ns["id"].as_str().unwrap().to_string();
+        assert!(app.response_history.lock().unwrap().recall(&id_ns, false, &owner_a).is_none());
+        let body_follow = json!({"model": "m", "previous_response_id": id_ns, "input": "again"}).to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &auth_a, Some(&body_follow)).await;
+        assert_eq!(st, 400, "{resp}");
+
+        mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn mock_engine_namespace_tools_outputs_and_invalid_allowed_mode() {
+        let tok = synthetic_tokenizer();
+        let (sock, mock_handle) = spawn_mock(tok.clone()).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(std::time::Duration::from_secs(5)).await.is_some());
+        let mut c = cfg();
+        c.encoding = Encoding::V41_1017;
+        let app = App::new(c, tok, engine);
+        let srv = serve_app(app).await;
+        let json_hdr = [("Content-Type", "application/json")];
+        let tools = json!([
+            {"type": "custom", "name": "run", "namespace": "a", "description": "run a"},
+            {"type": "function", "name": "run", "namespace": "b", "parameters": {"type": "object"}},
+            {"type": "custom", "name": "apply_patch", "namespace": "codex", "description": "patch"},
+            {"type": "web_search_2025_08_26"},
+        ]);
+
+        let body = json!({
+            "input": "MOCK_TOOL codex::apply_patch {\"input\":\"hello\"}",
+            "tools": tools,
+            "max_output_tokens": 256,
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &json_hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        let out = v["output"].as_array().unwrap();
+        let item = out
+            .iter()
+            .find(|o| o["type"] == "custom_tool_call")
+            .expect("custom_tool_call for codex::apply_patch");
+        assert_eq!(item["name"], "apply_patch");
+        assert_eq!(item["namespace"], "codex");
+        assert_eq!(item["input"], "hello");
+
+        let body = json!({
+            "input": "MOCK_TOOL b::run {\"x\":1}",
+            "tools": tools,
+            "max_output_tokens": 256,
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &json_hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        let out = v["output"].as_array().unwrap();
+        assert!(
+            !out.iter().any(|o| o["type"] == "custom_tool_call"),
+            "b::run must stay a function_call: {out:?}"
+        );
+        let fc = out.iter().find(|o| o["type"] == "function_call").expect("function_call for b::run");
+        assert_eq!(fc["name"], "run");
+        assert_eq!(fc["namespace"], "b");
+        assert_eq!(serde_json::from_str::<Value>(fc["arguments"].as_str().unwrap()).unwrap(), json!({"x": 1}));
+
+        let body = json!({
+            "input": "hi",
+            "tools": tools,
+            "tool_choice": {"type": "allowed_tools", "mode": "none", "tools": []},
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &json_hdr, Some(&body)).await;
+        assert_eq!(st, 400, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v["error"]["message"].as_str().unwrap().contains("allowed_tools mode"));
+
+        mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn stream_custom_tool_call_input_delta_incremental_before_done() {
+        let tok = synthetic_tokenizer();
+        let patch = "*** Begin Patch\n*** Add File: a.txt\n+hello \"world\" \\ slash\n";
+        let complete = format!(
+            "Calling.{}",
+            crate::encoding::render_tool_calls(&[(json!("apply_patch"), json!({"input": patch}))])
+        );
+        let ids = tok.encode(&complete);
+        let (sock, handle) = spawn_script_engine(
+            tok.clone(),
+            8192,
+            ids,
+            crate::protocol::DoneReason::Stop,
+            "",
+        )
+        .await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(std::time::Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let body = json!({
+            "input": "edit",
+            "tools": [{"type": "custom", "name": "apply_patch", "description": "edit files"}],
+            "stream": true,
+            "max_output_tokens": 1000,
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &[("Content-Type", "application/json")], Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let events: Vec<Value> = resp
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .collect();
+        let deltas: Vec<&Value> = events
+            .iter()
+            .filter(|v| v["type"] == "response.custom_tool_call_input.delta")
+            .collect();
+        assert!(deltas.len() >= 2, "expected multiple live deltas, got {}", deltas.len());
+        let streamed: String = deltas.iter().map(|v| v["delta"].as_str().unwrap()).collect();
+        assert_eq!(streamed, patch);
+        let done_pos = events
+            .iter()
+            .position(|v| v["type"] == "response.custom_tool_call_input.done")
+            .expect("custom_tool_call_input.done");
+        let last_delta_pos = events
+            .iter()
+            .rposition(|v| v["type"] == "response.custom_tool_call_input.delta")
+            .unwrap();
+        assert!(last_delta_pos < done_pos, "deltas must precede done");
+        assert_eq!(events[done_pos]["input"], patch);
+        assert!(events.iter().any(|v| v["type"] == "response.output_item.done"
+            && v["item"]["type"] == "custom_tool_call"
+            && v["item"]["input"] == patch));
+        assert!(!events
+            .iter()
+            .any(|v| v["type"].as_str().unwrap_or("").starts_with("response.function_call_arguments")));
+        assert!(events.iter().any(|v| v["type"] == "response.completed"));
+        handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn stream_incomplete_tool_call_on_premature_eos_emits_incomplete_and_skips_history() {
+        let tok = synthetic_tokenizer();
+        let complete = format!(
+            "Calling.{}",
+            crate::encoding::render_tool_calls(&[(json!("f"), json!({"x": "hello_world"}))])
+        );
+        let cut = complete.find("hello_world").expect("argument value") + 3;
+        let ids = tok.encode(&complete[..cut]);
+        let (sock, handle) = spawn_script_engine(
+            tok.clone(),
+            8192,
+            ids,
+            crate::protocol::DoneReason::Stop,
+            "",
+        )
+        .await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(std::time::Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app.clone()).await;
+        let body = json!({
+            "input": "call f",
+            "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+            "stream": true,
+            "store": true,
+            "max_output_tokens": 1000,
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &[("Content-Type", "application/json")], Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let events: Vec<Value> = resp
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .collect();
+        assert!(
+            !events.iter().any(|v| v["type"] == "response.completed"),
+            "incomplete tool call must never emit response.completed"
+        );
+        let inc = events
+            .iter()
+            .find(|v| v["type"] == "response.incomplete")
+            .expect("response.incomplete");
+        assert_eq!(inc["response"]["status"], "incomplete");
+        assert_eq!(inc["response"]["incomplete_details"]["reason"], "incomplete_tool_call");
+        let id = inc["response"]["id"].as_str().unwrap().to_string();
+        assert!(
+            app.response_history.lock().unwrap().recall(&id, false, "").is_none(),
+            "incomplete tool call must not pollute response history"
+        );
+        let follow = json!({"input": "next", "previous_response_id": id}).to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &[("Content-Type", "application/json")], Some(&follow)).await;
+        assert_eq!(st, 400, "{resp}");
+        handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn get_and_delete_response_enforce_owner_and_remove() {
+        let tok = synthetic_tokenizer();
+        let (sock, mock_handle) = spawn_mock(tok.clone()).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(std::time::Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let mut h_a = HeaderMap::new();
+        h_a.insert("authorization", "Bearer owner-a".parse().unwrap());
+        let mut h_b = HeaderMap::new();
+        h_b.insert("authorization", "Bearer owner-b".parse().unwrap());
+        let id = "resp_owner_test".to_string();
+        app.response_history.lock().unwrap().remember(
+            id.clone(),
+            vec![json!({"role": "user", "content": "hi"})],
+            false,
+            owner_key(&h_a),
+        );
+
+        let resp = get_response(State(app.clone()), h_a.clone(), axum::extract::Path(id.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["id"], id);
+        assert_eq!(v["object"], "response");
+        assert_eq!(v["status"], "completed");
+        assert_eq!(v["model"], app.cfg.model_name);
+        assert_eq!(v["messages_count"], 1);
+        assert!(v["created_at"].as_u64().unwrap() > 0);
+
+        let resp = get_response(State(app.clone()), h_b.clone(), axum::extract::Path(id.clone())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = delete_response(State(app.clone()), h_b.clone(), axum::extract::Path(id.clone())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let resp = delete_response(State(app.clone()), h_a.clone(), axum::extract::Path(id.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v, json!({"id": id, "object": "response", "deleted": true}));
+
+        let resp = get_response(State(app.clone()), h_a.clone(), axum::extract::Path(id.clone())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = delete_response(State(app.clone()), h_a.clone(), axum::extract::Path(id.clone())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
     }
 
 }

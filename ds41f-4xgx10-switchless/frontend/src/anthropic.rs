@@ -109,20 +109,119 @@ fn text_blocks_value(v: &Value) -> Option<String> {
     }
 }
 
+const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let chars: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if chars.len() % 4 != 0 {
+        return Err("invalid base64: length must be a multiple of 4".into());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let total = chars.len() / 4;
+    let mut out = Vec::with_capacity(total * 3);
+    for (ci, chunk) in chars.chunks_exact(4).enumerate() {
+        let last = ci + 1 == total;
+        let pad = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return Err("invalid base64 padding".into());
+        }
+        let data_len = 4 - pad;
+        if chunk[..data_len].iter().any(|&b| val(b).is_none()) {
+            return Err("invalid base64 character".into());
+        }
+        let mut acc: u32 = 0;
+        for i in 0..4 {
+            let v = if i < data_len { val(chunk[i]).unwrap() as u32 } else { 0 };
+            acc = (acc << 6) | v;
+        }
+        let take = 3 - pad;
+        if out.len() + take > MAX_DOCUMENT_BYTES {
+            return Err("document exceeds the 8 MiB base64 limit".into());
+        }
+        let decoded = [(acc >> 16) as u8, (acc >> 8) as u8, acc as u8];
+        out.extend_from_slice(&decoded[..take]);
+    }
+    Ok(out)
+}
+
+fn document_content_text(v: &Value) -> Result<String, String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(blocks) => {
+            let mut texts = Vec::new();
+            for part in blocks {
+                match part {
+                    Value::String(s) => texts.push(s.clone()),
+                    Value::Object(_) => match part.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                texts.push(t.to_string());
+                            }
+                        }
+                        Some("image") => texts.push("[image omitted in document content]".into()),
+                        Some("document") => texts.push(document_block_text(part)?),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            Ok(texts.join("\n\n"))
+        }
+        _ => Err("document source of type content needs content".into()),
+    }
+}
+
 fn document_block_text(b: &Value) -> Result<String, String> {
     let src = b.get("source").ok_or("document content block needs a source")?;
-    match src.get("type").and_then(Value::as_str) {
+    let body = match src.get("type").and_then(Value::as_str) {
         Some("text") => src
             .get("data")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| "document source of type text needs string data".into()),
-        Some("content") => src
-            .get("content")
-            .and_then(text_blocks_value)
-            .ok_or_else(|| "document source of type content needs content".into()),
-        other => Err(format!("unsupported document source type {other:?}")),
+            .ok_or_else(|| "document source of type text needs string data".to_string())?,
+        Some("content") => {
+            let content = src
+                .get("content")
+                .ok_or_else(|| "document source of type content needs content".to_string())?;
+            document_content_text(content)?
+        }
+        Some("base64") => {
+            let media_type = src.get("media_type").and_then(Value::as_str).unwrap_or("");
+            let data = src
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "document source of type base64 needs string data".to_string())?;
+            let is_text = media_type.starts_with("text/")
+                || matches!(media_type, "application/json" | "application/xml");
+            if !is_text {
+                return Err(format!(
+                    "unsupported binary document media_type '{media_type}'; pass extracted text or rendered page images"
+                ));
+            }
+            let bytes = decode_base64(data)?;
+            String::from_utf8(bytes).map_err(|_| "document base64 data is not valid UTF-8".to_string())?
+        }
+        other => return Err(format!("unsupported document source type {other:?}")),
+    };
+    let mut out = String::new();
+    if let Some(title) = b.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("[Document: {title}]\n"));
     }
+    if let Some(context) = b.get("context").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.push_str(context);
+        out.push_str("\n\n");
+    }
+    out.push_str(&body);
+    Ok(out)
 }
 
 /// Convert an Anthropic content block array for a user message into either a plain string (when all
@@ -130,18 +229,18 @@ fn document_block_text(b: &Value) -> Result<String, String> {
 fn anthropic_user_content(blocks: &[Value]) -> Result<Value, String> {
     let mut parts = Vec::new();
     let mut all_text = true;
-    let mut text_only = String::new();
+    let mut text_parts: Vec<String> = Vec::new();
     for b in blocks {
         let ty = b.get("type").and_then(Value::as_str).unwrap_or("");
         match ty {
             "text" => {
                 let Some(t) = b.get("text").and_then(Value::as_str) else { return Err("text content block needs a string text".into()) };
-                text_only.push_str(t);
+                text_parts.push(t.to_string());
                 parts.push(json!({"type": "text", "text": t}));
             }
             "document" => {
                 let t = document_block_text(b)?;
-                text_only.push_str(&t);
+                text_parts.push(t.clone());
                 parts.push(json!({"type": "text", "text": t}));
             }
             "content" => {
@@ -150,7 +249,7 @@ fn anthropic_user_content(blocks: &[Value]) -> Result<Value, String> {
                     .and_then(text_blocks_value)
                     .or_else(|| b.get("text").and_then(Value::as_str).map(str::to_string))
                     .ok_or("content block needs text or content")?;
-                text_only.push_str(&t);
+                text_parts.push(t.clone());
                 parts.push(json!({"type": "text", "text": t}));
             }
             "image" => {
@@ -164,7 +263,7 @@ fn anthropic_user_content(blocks: &[Value]) -> Result<Value, String> {
         }
     }
     if all_text {
-        Ok(Value::String(text_only))
+        Ok(Value::String(text_parts.join("\n\n")))
     } else {
         Ok(Value::Array(parts))
     }
@@ -194,6 +293,9 @@ fn tool_result_content(content: Option<&Value>, is_error: bool) -> Result<Value,
                             let src = o.get("source").ok_or("image content block needs a source")?;
                             let url = image_source_url(src, "tool_result image block")?;
                             parts.push(ToolResultPart::Image(url));
+                        }
+                        Some("document") => {
+                            parts.push(ToolResultPart::Text(document_block_text(part)?));
                         }
                         _ => {}
                     },
@@ -239,15 +341,15 @@ fn convert_tool(t: &Value) -> Result<Option<Value>, String> {
         return Ok(Some(t.clone()));
     }
     let name = o.get("name").and_then(Value::as_str).ok_or("each tool needs a string name")?;
-    if o.get("defer_loading").and_then(Value::as_bool) == Some(true) {
-        return Ok(None);
-    }
     let ty = o.get("type").and_then(Value::as_str);
     let has_schema = o.get("input_schema").filter(|v| !v.is_null()).is_some()
         || o.get("parameters").filter(|v| !v.is_null()).is_some();
-    let server_only = ty.is_some_and(|t| t.starts_with("web_search") || t.starts_with("code_execution"))
-        || name.starts_with("web_search")
-        || name.starts_with("code_execution");
+    let server_prefix = |s: &str| {
+        ["web_search", "code_execution", "web_fetch", "tool_search_tool"]
+            .iter()
+            .any(|p| s.starts_with(p))
+    };
+    let server_only = ty.is_some_and(server_prefix) || server_prefix(name);
     if !has_schema && server_only {
         return Ok(None);
     }
@@ -260,12 +362,23 @@ fn convert_tool(t: &Value) -> Result<Option<Value>, String> {
     }
     if !f.contains_key("parameters") {
         let schema = if ty.is_some_and(|t| t.starts_with("bash")) || name.starts_with("bash") {
-            json!({"type": "object", "properties": {"command": {"type": "string"}}})
+            json!({"type": "object", "properties": {
+                "command": {"type": "string"},
+                "restart": {"type": "boolean"}
+            }})
         } else if ty.is_some_and(|t| t.starts_with("text_editor") || t.starts_with("str_replace"))
             || name.starts_with("text_editor")
             || name.starts_with("str_replace")
         {
-            json!({"type": "object", "properties": {"command": {"type": "string"}, "path": {"type": "string"}}})
+            json!({"type": "object", "properties": {
+                "command": {"type": "string"},
+                "path": {"type": "string"},
+                "old_str": {"type": "string"},
+                "new_str": {"type": "string"},
+                "file_text": {"type": "string"},
+                "insert_line": {"type": "integer"},
+                "view_range": {"type": "array", "items": {"type": "integer"}}
+            }})
         } else {
             json!({"type": "object", "properties": {}})
         };
@@ -275,7 +388,12 @@ fn convert_tool(t: &Value) -> Result<Option<Value>, String> {
 }
 
 /// Translate an Anthropic Messages request into an OpenAI chat-completions request body.
+#[cfg(test)]
 pub(crate) fn anthropic_to_openai(req: &Value) -> Result<Value, String> {
+    anthropic_to_openai_with_default(req, false)
+}
+
+fn anthropic_to_openai_with_default(req: &Value, default_thinking: bool) -> Result<Value, String> {
     let r = req.as_object().ok_or("the request body must be a JSON object")?;
     let mut messages: Vec<Value> = Vec::new();
 
@@ -431,6 +549,7 @@ pub(crate) fn anthropic_to_openai(req: &Value) -> Result<Value, String> {
         out.insert("parallel_tool_calls".into(), json!(false));
     }
 
+    let has_thinking = r.get("thinking").filter(|v| !v.is_null()).is_some();
     let output_config = match r.get("output_config").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => Some(v.as_object().ok_or("output_config must be an object")?),
@@ -440,51 +559,57 @@ pub(crate) fn anthropic_to_openai(req: &Value) -> Result<Value, String> {
     if let Some(oc) = output_config {
         if let Some(v) = oc.get("effort").filter(|v| !v.is_null()) {
             let effort = v.as_str().ok_or("output_config.effort must be a string")?;
-            out.insert("reasoning_effort".into(), json!(effort));
             effort_given = true;
-            effort_none = effort.eq_ignore_ascii_case("none");
+            effort_none = effort.trim().eq_ignore_ascii_case("none");
+            if has_thinking || effort_none || default_thinking {
+                out.insert("reasoning_effort".into(), json!(effort));
+            }
         }
-        if let Some(fmt) = oc.get("format").filter(|v| !v.is_null()) {
-            let fo = fmt.as_object().ok_or("output_config.format must be an object")?;
-            let kind = fo
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or("output_config.format needs a string type")?;
-            let rf = match kind {
-                "text" => json!({"type": "text"}),
-                "json_object" => json!({"type": "json_object"}),
-                "json_schema" => {
-                    if let Some(schema) = fo.get("schema").filter(|v| !v.is_null()) {
-                        let schema_obj = schema
-                            .as_object()
-                            .ok_or("output_config.format json_schema schema must be an object")?;
-                        let mut js = Map::new();
-                        js.insert("name".into(), json!(fo.get("name").and_then(Value::as_str).unwrap_or("output")));
-                        if let Some(d) = fo.get("description").filter(|v| !v.is_null()) {
-                            js.insert("description".into(), d.clone());
-                        }
-                        js.insert("schema".into(), Value::Object(schema_obj.clone()));
-                        json!({"type": "json_schema", "json_schema": Value::Object(js)})
-                    } else if let Some(js) = fo.get("json_schema").and_then(Value::as_object) {
-                        let schema = js
-                            .get("schema")
-                            .and_then(Value::as_object)
-                            .ok_or("output_config.format json_schema needs a schema object")?;
-                        let mut out_js = Map::new();
-                        out_js.insert("name".into(), json!(js.get("name").and_then(Value::as_str).unwrap_or("output")));
-                        if let Some(d) = js.get("description").filter(|v| !v.is_null()) {
-                            out_js.insert("description".into(), d.clone());
-                        }
-                        out_js.insert("schema".into(), Value::Object(schema.clone()));
-                        json!({"type": "json_schema", "json_schema": Value::Object(out_js)})
-                    } else {
-                        return Err("output_config.format json_schema needs a schema object".into());
+    }
+    let fmt = output_config
+        .and_then(|oc| oc.get("format"))
+        .filter(|v| !v.is_null())
+        .or_else(|| r.get("output_format").filter(|v| !v.is_null()));
+    if let Some(fmt) = fmt {
+        let fo = fmt.as_object().ok_or("output_config.format must be an object")?;
+        let kind = fo
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or("output_config.format needs a string type")?;
+        let rf = match kind {
+            "text" => json!({"type": "text"}),
+            "json_object" => json!({"type": "json_object"}),
+            "json_schema" => {
+                if let Some(schema) = fo.get("schema").filter(|v| !v.is_null()) {
+                    let schema_obj = schema
+                        .as_object()
+                        .ok_or("output_config.format json_schema schema must be an object")?;
+                    let mut js = Map::new();
+                    js.insert("name".into(), json!(fo.get("name").and_then(Value::as_str).unwrap_or("output")));
+                    if let Some(d) = fo.get("description").filter(|v| !v.is_null()) {
+                        js.insert("description".into(), d.clone());
                     }
+                    js.insert("schema".into(), Value::Object(schema_obj.clone()));
+                    json!({"type": "json_schema", "json_schema": Value::Object(js)})
+                } else if let Some(js) = fo.get("json_schema").and_then(Value::as_object) {
+                    let schema = js
+                        .get("schema")
+                        .and_then(Value::as_object)
+                        .ok_or("output_config.format json_schema needs a schema object")?;
+                    let mut out_js = Map::new();
+                    out_js.insert("name".into(), json!(js.get("name").and_then(Value::as_str).unwrap_or("output")));
+                    if let Some(d) = js.get("description").filter(|v| !v.is_null()) {
+                        out_js.insert("description".into(), d.clone());
+                    }
+                    out_js.insert("schema".into(), Value::Object(schema.clone()));
+                    json!({"type": "json_schema", "json_schema": Value::Object(out_js)})
+                } else {
+                    return Err("output_config.format json_schema needs a schema object".into());
                 }
-                other => return Err(format!("unsupported output_config.format type '{other}'")),
-            };
-            out.insert("response_format".into(), rf);
-        }
+            }
+            other => return Err(format!("unsupported output_config.format type '{other}'")),
+        };
+        out.insert("response_format".into(), rf);
     }
 
     let mut thinking = match r.get("thinking").filter(|v| !v.is_null()) {
@@ -494,16 +619,20 @@ pub(crate) fn anthropic_to_openai(req: &Value) -> Result<Value, String> {
             match o.get("type").and_then(Value::as_str) {
                 Some("adaptive") => Some(json!({"type": "enabled"})),
                 Some("enabled") => {
-                    if !effort_given {
-                        if let Some(budget) = o.get("budget_tokens").and_then(num_i64) {
+                    if let Some(bv) = o.get("budget_tokens").filter(|v| !v.is_null()) {
+                        let budget = num_i64(bv).ok_or("thinking.budget_tokens must be an integer")?;
+                        if budget < 1 {
+                            return Err("thinking.budget_tokens must be >= 1".into());
+                        }
+                        if !effort_given {
                             let effort = if budget <= 2048 {
-                                "low"
+                                25
                             } else if budget <= 8192 {
-                                "medium"
+                                50
                             } else if budget <= 16384 {
-                                "high"
+                                75
                             } else {
-                                "max"
+                                100
                             };
                             out.insert("reasoning_effort".into(), json!(effort));
                         }
@@ -520,6 +649,9 @@ pub(crate) fn anthropic_to_openai(req: &Value) -> Result<Value, String> {
         } else if thinking.is_none() {
             thinking = Some(json!({"type": "disabled"}));
         }
+    }
+    if effort_none && !has_thinking {
+        out.insert("chat_template_kwargs".into(), json!({"thinking": false}));
     }
     if let Some(v) = thinking {
         out.insert("thinking".into(), v);
@@ -571,7 +703,8 @@ fn parse_tool_input(args: &str) -> Value {
 }
 
 async fn send_event(tx: &mpsc::Sender<Event>, name: &str, data: &Value) -> bool {
-    tx.send(Event::default().event(name).data(data.to_string())).await.is_ok()
+    let event = Event::default().event(name).data(data.to_string());
+    matches!(tokio::time::timeout(std::time::Duration::from_secs(60), tx.send(event)).await, Ok(Ok(())))
 }
 
 async fn send_error_event(tx: &mpsc::Sender<Event>, status: StatusCode, msg: impl Into<String>) {
@@ -606,6 +739,14 @@ async fn close_block(tx: &mpsc::Sender<Event>, active: &mut ActiveBlock) -> bool
     }
 }
 
+fn request_model(req: &Value) -> Result<Option<&str>, String> {
+    match req.get("model") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err("model must be a string".into()),
+    }
+}
+
 pub(crate) async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(r) = check_anthropic_auth(&app, &headers) {
         return r;
@@ -615,11 +756,15 @@ pub(crate) async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, bo
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid JSON: {e}")),
     };
     drop(body);
-    let (resp_model, is_glp) = match resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str)) {
+    let model = match request_model(&req) {
+        Ok(m) => m,
+        Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    };
+    let (resp_model, is_glp) = match resolve_model_glp(&app.cfg, model) {
         Ok(v) => v,
         Err(e) => return anthropic_error(e.0, &anthropic_error_type(e.0), e.2),
     };
-    let oai = match anthropic_to_openai(&req) {
+    let oai = match anthropic_to_openai_with_default(&req, app.cfg.default_thinking) {
         Ok(v) => v,
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
@@ -691,7 +836,11 @@ pub(crate) async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, bo
             "input": input,
         }));
     }
-    let (stop, stop_seq) = stop_reason(finish, gen.matched_stop.as_deref());
+    let (stop, stop_seq) = if gen.loop_aborted() {
+        ("max_tokens", None)
+    } else {
+        stop_reason(finish, gen.matched_stop.as_deref())
+    };
     let body = json!({
         "id": id,
         "type": "message",
@@ -779,6 +928,7 @@ fn messages_stream(app: Arc<App>, mut p: crate::server::Prepared, req: Value, st
         }
         let mut active = ActiveBlock::None;
         let mut next_index = 0usize;
+        let mut saw_incomplete_call = false;
         let mut out = Vec::new();
         loop {
             let end = tokio::select! {
@@ -882,7 +1032,10 @@ fn messages_stream(app: Arc<App>, mut p: crate::server::Prepared, req: Value, st
                             }
                         }
                     }
-                    StreamDelta::ToolCallDone { .. } => {
+                    StreamDelta::ToolCallDone { incomplete, .. } => {
+                        if incomplete {
+                            saw_incomplete_call = true;
+                        }
                         if matches!(&active, ActiveBlock::ToolUse(_)) {
                             if !close_block(&tx, &mut active).await {
                                 return;
@@ -897,7 +1050,19 @@ fn messages_stream(app: Arc<App>, mut p: crate::server::Prepared, req: Value, st
                     if !close_block(&tx, &mut active).await {
                         return;
                     }
-                    let (stop, stop_seq) = stop_reason(finish, gen.matched_stop.as_deref());
+                    let (stop, stop_seq) = if gen.loop_aborted() || matches!(finish, Finish::Length) {
+                        ("max_tokens", None)
+                    } else if saw_incomplete_call && gen.matched_stop.is_none() {
+                        send_error_event(
+                            &tx,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "tool call generation ended before completion",
+                        )
+                        .await;
+                        return;
+                    } else {
+                        stop_reason(finish, gen.matched_stop.as_deref())
+                    };
                     let delta = json!({
                         "type": "message_delta",
                         "delta": {"stop_reason": stop, "stop_sequence": stop_seq.map(|s| json!(s)).unwrap_or(Value::Null)},
@@ -941,10 +1106,14 @@ pub(crate) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid JSON: {e}")),
     };
     drop(body);
-    if let Err(e) = resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str)) {
+    let model = match request_model(&req) {
+        Ok(m) => m,
+        Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    };
+    if let Err(e) = resolve_model_glp(&app.cfg, model) {
         return anthropic_api_error(e);
     }
-    let oai = match anthropic_to_openai(&req) {
+    let oai = match anthropic_to_openai_with_default(&req, app.cfg.default_thinking) {
         Ok(v) => v,
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
@@ -952,14 +1121,19 @@ pub(crate) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap
         Ok(p) => p,
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
     };
-    let image_tokens = p.images.len().saturating_mul(512);
+    let n_images = p.images.len();
     let ep = EncodedPrompt { text: p.prompt, special_spans: p.special_spans };
     let (tok, threads) = (app.tok.clone(), app.cfg.tokenize_threads);
+    let _permit = match app.tokenize_sem.acquire().await {
+        Ok(p) => p,
+        Err(e) => return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()),
+    };
     let ids = match tokio::task::spawn_blocking(move || tok.encode_prompt(&ep, threads)).await {
         Ok(ids) => ids,
         Err(e) => return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e.to_string()),
     };
-    let body = json!({"input_tokens": ids.len() + image_tokens});
+    let input_tokens = ids.len().saturating_sub(n_images) + n_images.saturating_mul(512);
+    let body = json!({"input_tokens": input_tokens});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
@@ -1364,13 +1538,13 @@ mod tests {
         assert_eq!(oai["reasoning_effort"], "none");
 
         for (budget, want) in [
-            (1024, "low"),
-            (2048, "low"),
-            (2049, "medium"),
-            (8192, "medium"),
-            (8193, "high"),
-            (16384, "high"),
-            (16385, "max"),
+            (1024, 25),
+            (2048, 25),
+            (2049, 50),
+            (8192, 50),
+            (8193, 75),
+            (16384, 75),
+            (16385, 100),
         ] {
             let oai = anthropic_to_openai(&base(json!({
                 "thinking": {"type": "enabled", "budget_tokens": budget},
@@ -1497,7 +1671,7 @@ mod tests {
             ]}],
         }))
         .unwrap();
-        assert_eq!(oai["messages"][0]["content"], "document bodycontent sourcecontent block");
+        assert_eq!(oai["messages"][0]["content"], "document body\n\ncontent source\n\ncontent block");
 
         let oai = anthropic_to_openai(&json!({
             "max_tokens": 32,
@@ -1533,22 +1707,32 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            vec!["bash", "str_replace_based_edit_tool", "str_replace_editor", "web_search_with_schema", "mcp::read_file"]
-        );
-        assert_eq!(tools[0]["function"]["parameters"], json!({"type": "object", "properties": {"command": {"type": "string"}}}));
-        assert_eq!(
-            tools[1]["function"]["parameters"],
-            json!({"type": "object", "properties": {"command": {"type": "string"}, "path": {"type": "string"}}})
+            vec!["bash", "str_replace_based_edit_tool", "str_replace_editor", "web_search_with_schema", "deferred", "mcp::read_file"]
         );
         assert_eq!(
-            tools[2]["function"]["parameters"],
-            json!({"type": "object", "properties": {"command": {"type": "string"}, "path": {"type": "string"}}})
+            tools[0]["function"]["parameters"],
+            json!({"type": "object", "properties": {"command": {"type": "string"}, "restart": {"type": "boolean"}}})
         );
+        let editor_schema = json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "path": {"type": "string"},
+                "old_str": {"type": "string"},
+                "new_str": {"type": "string"},
+                "file_text": {"type": "string"},
+                "insert_line": {"type": "integer"},
+                "view_range": {"type": "array", "items": {"type": "integer"}}
+            }
+        });
+        assert_eq!(tools[1]["function"]["parameters"], editor_schema);
+        assert_eq!(tools[2]["function"]["parameters"], editor_schema);
         assert_eq!(
             tools[3]["function"]["parameters"],
             json!({"type": "object", "properties": {"query": {"type": "string"}}})
         );
-        assert_eq!(tools[4]["function"]["name"], "mcp::read_file");
+        assert_eq!(tools[4]["function"]["name"], "deferred");
+        assert_eq!(tools[5]["function"]["name"], "mcp::read_file");
         let p = prepare(&cfg(), &oai).unwrap();
         assert!(p.tools && p.prompt.contains("mcp::read_file"), "{}", p.prompt);
     }
@@ -1835,6 +2019,307 @@ mod tests {
             assert_eq!(v["error"]["type"], "not_found_error", "{path}: {resp}");
         }
         mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn prepare_tool_result_base64_image_with_vision_succeeds() {
+        let oai = anthropic_to_openai(&json!({
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_img", "content": [
+                    {"type": "text", "text": "see this"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
+                ]},
+            ]}],
+        }))
+        .unwrap();
+        let mut c = cfg();
+        c.vision_addr = Some("127.0.0.1:18950".into());
+        let p = prepare(&c, &oai).unwrap();
+        assert_eq!(p.images.len(), 1);
+        let err = prepare(&cfg(), &oai).err().expect("tool image without vision must fail");
+        assert!(err.contains("not supported"), "{err}");
+    }
+
+    #[test]
+    fn base64_text_documents_in_user_and_tool_result() {
+        let oai = anthropic_to_openai(&json!({
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [
+                {
+                    "type": "document",
+                    "title": "Notes",
+                    "context": "Extra context",
+                    "source": {"type": "base64", "media_type": "text/plain", "data": "aGVsbG8="},
+                },
+                {"type": "document", "source": {"type": "content", "content": [
+                    {"type": "text", "text": "see"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
+                ]}},
+            ]}],
+        }))
+        .unwrap();
+        assert_eq!(
+            oai["messages"][0]["content"],
+            "[Document: Notes]\nExtra context\n\nhello\n\nsee\n\n[image omitted in document content]"
+        );
+
+        let oai = anthropic_to_openai(&json!({
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_doc", "content": [
+                    {
+                        "type": "document",
+                        "title": "ToolDoc",
+                        "context": "Tool ctx",
+                        "source": {"type": "base64", "media_type": "text/plain", "data": "aGVsbG8="},
+                    },
+                    {"type": "document", "source": {"type": "base64", "media_type": "application/json", "data": "eyJhIjoxfQ=="}},
+                ]},
+            ]}],
+        }))
+        .unwrap();
+        assert_eq!(
+            oai["messages"][0],
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_doc",
+                "content": "[Document: ToolDoc]\nTool ctx\n\nhello\n{\"a\":1}"
+            })
+        );
+
+        let err = anthropic_to_openai(&json!({
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "aGVsbG8="}},
+            ]}],
+        }))
+        .unwrap_err();
+        assert!(err.contains("unsupported binary document media_type 'application/pdf'"), "{err}");
+        assert!(err.contains("pass extracted text or rendered page images"), "{err}");
+
+        for data in ["aGVsbG8", "aGVsbG8!", "/w=="] {
+            let r = json!({
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": [
+                    {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": data}},
+                ]}],
+            });
+            assert!(anthropic_to_openai(&r).is_err(), "data {data:?}");
+        }
+    }
+
+    #[test]
+    fn deferred_web_fetch_and_tool_search_tools() {
+        let oai = anthropic_to_openai(&json!({
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"name": "mcp_deferred", "defer_loading": true, "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}},
+                {"type": "web_fetch_20250910", "name": "web_fetch"},
+                {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+                {"type": "text_editor_20250429", "name": "text_editor"},
+            ],
+        }))
+        .unwrap();
+        let tools = oai["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["mcp_deferred", "text_editor"]);
+        let props = tools[1]["function"]["parameters"]["properties"].as_object().unwrap();
+        assert!(props.contains_key("old_str") && props.contains_key("new_str"), "{}", tools[1]);
+    }
+
+    #[test]
+    fn effort_without_thinking_respects_default_and_budget_tiers() {
+        let base = |extra: Value| {
+            let mut r = json!({"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]});
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        let oai = anthropic_to_openai(&base(json!({"output_config": {"effort": "high"}}))).unwrap();
+        assert!(oai.get("reasoning_effort").is_none(), "{oai}");
+        assert!(oai.get("thinking").is_none(), "{oai}");
+        assert_eq!(prepare(&cfg(), &oai).unwrap().mode, ThinkingMode::Chat);
+
+        let oai = anthropic_to_openai_with_default(&base(json!({"output_config": {"effort": "high"}})), true).unwrap();
+        assert_eq!(oai["reasoning_effort"], "high");
+        let mut c = cfg();
+        c.default_thinking = true;
+        assert_eq!(prepare(&c, &oai).unwrap().mode, ThinkingMode::Thinking);
+
+        let oai = anthropic_to_openai(&base(json!({"output_config": {"effort": "none"}}))).unwrap();
+        assert_eq!(oai["chat_template_kwargs"], json!({"thinking": false}));
+        assert_eq!(oai["thinking"], json!({"type": "disabled"}));
+        assert_eq!(prepare(&c, &oai).unwrap().mode, ThinkingMode::Chat);
+
+        for (budget, want) in [(1, 25), (2048, 25), (2049, 50), (8192, 50), (8193, 75), (16384, 75), (16385, 100)] {
+            let oai = anthropic_to_openai(&base(json!({"thinking": {"type": "enabled", "budget_tokens": budget}}))).unwrap();
+            assert_eq!(oai["reasoning_effort"], json!(want), "budget {budget}");
+        }
+        let err = anthropic_to_openai(&base(json!({"thinking": {"type": "enabled", "budget_tokens": 0}}))).unwrap_err();
+        assert_eq!(err, "thinking.budget_tokens must be >= 1");
+
+        let schema = json!({"type": "object", "properties": {"answer": {"type": "string"}}});
+        let oai = anthropic_to_openai(&base(json!({"output_format": {"type": "json_schema", "schema": schema.clone()}}))).unwrap();
+        assert_eq!(
+            oai["response_format"],
+            json!({"type": "json_schema", "json_schema": {"name": "output", "schema": schema}})
+        );
+        let p = prepare(&cfg(), &oai).unwrap();
+        assert!(p.prompt.contains("## Response Format:"), "{}", p.prompt);
+    }
+
+    #[test]
+    fn text_and_document_blocks_join_with_blank_line() {
+        let oai = anthropic_to_openai(&json!({
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "first"},
+                {"type": "text", "text": "second"},
+                {"type": "document", "title": "Doc", "context": "Ctx", "source": {"type": "text", "data": "third"}},
+            ]}],
+        }))
+        .unwrap();
+        assert_eq!(oai["messages"][0]["content"], "first\n\nsecond\n\n[Document: Doc]\nCtx\n\nthird");
+    }
+
+    #[tokio::test]
+    async fn http_validation_model_and_budget_tokens() {
+        let tok = synthetic_tokenizer();
+        let path = std::env::temp_dir().join(format!("dsfront-ant-validate-{}-{}.sock", std::process::id(), now_secs()));
+        let _ = std::fs::remove_file(&path);
+        let app = App::new(cfg(), tok, crate::engine::EngineClient::start(path));
+        let srv = serve_app(app).await;
+        let json_hdr = [("Content-Type", "application/json")];
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            for model in [json!(123), json!({})] {
+                let body = json!({
+                    "model": model,
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}],
+                })
+                .to_string();
+                let (st, _, resp) = http_req(srv.addr, "POST", path, &json_hdr, Some(&body)).await;
+                assert_eq!(st, 400, "{path}: {resp}");
+                let v: Value = serde_json::from_str(&resp).unwrap();
+                assert_eq!(v["error"]["type"], "invalid_request_error");
+                assert_eq!(v["error"]["message"], "model must be a string");
+            }
+        }
+        let body = json!({
+            "model": "m",
+            "max_tokens": 16,
+            "thinking": {"type": "enabled", "budget_tokens": 0},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/messages", &json_hdr, Some(&body)).await;
+        assert_eq!(st, 400, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["message"], "thinking.budget_tokens must be >= 1");
+
+        let body = json!({
+            "model": "m",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "aGVsbG8="}},
+            ]}],
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/messages", &json_hdr, Some(&body)).await;
+        assert_eq!(st, 400, "{resp}");
+        assert!(resp.contains("unsupported binary document media_type 'application/pdf'"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn streaming_mid_tool_call_premature_eos_emits_error_event() {
+        use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Tokens, VERSION};
+        let tok = synthetic_tokenizer();
+        let sock = std::env::temp_dir().join(format!("dsfront-ant-incomplete-{}-{}.sock", std::process::id(), now_secs()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let tool_tok = tok.clone();
+        let fake = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let Ok((stream, _)) = listener.accept().await else { return };
+            let (mut rd, mut wr) = stream.into_split();
+            let hello = HelloEngine {
+                version: VERSION,
+                max_context: 8192,
+                vocab_size: tool_tok.vocab_size() as u32,
+                eos_id: 1,
+                max_sessions: 64,
+                name: "fake".into(),
+            };
+            if wr.write_all(&Frame::HelloEngine(hello).encode()).await.is_err() {
+                return;
+            }
+            let submit = loop {
+                match read_frame(&mut rd).await {
+                    Ok(Some((ty, p))) => match Frame::decode(ty, &p, |_| 0) {
+                        Ok(Frame::Hello { .. }) => continue,
+                        Ok(Frame::Submit(s)) => break s,
+                        _ => return,
+                    },
+                    _ => return,
+                }
+            };
+            let text = "\n\n<\u{ff5c}DSML\u{ff5c} calls>\n<\u{ff5c}DSML\u{ff5c} invoke name=\"edit\">\n<\u{ff5c}DSML\u{ff5c} parameter name=\"path\" string=\"true\">/tmp/x";
+            let ids = tool_tok.encode(text);
+            let _ = wr
+                .write_all(&Frame::Tokens(Tokens { req_id: submit.req_id, ids, logprobs: None, top: None }).encode())
+                .await;
+            let done = Done {
+                req_id: submit.req_id,
+                reason: DoneReason::Stop,
+                prompt_tokens: submit.prompt.len() as u32,
+                cached_tokens: 0,
+                completion_tokens: 1,
+                queue_us: 0,
+                prefill_us: 0,
+                decode_us: 0,
+                error: String::new(),
+            };
+            let _ = wr.write_all(&Frame::Done(done).encode()).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(std::time::Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let json_hdr = [("Content-Type", "application/json")];
+        let body = json!({
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [{"name": "edit", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+            "messages": [{"role": "user", "content": "edit please"}],
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/messages", &json_hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let vals: Vec<Value> = resp
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .collect();
+        let tool_idx = vals
+            .iter()
+            .position(|v| v["type"] == "content_block_start" && v["content_block"]["type"] == "tool_use")
+            .unwrap_or_else(|| panic!("missing tool_use start: {resp}"));
+        let err_idx = vals
+            .iter()
+            .position(|v| v["type"] == "error")
+            .unwrap_or_else(|| panic!("missing SSE error event: {resp}"));
+        assert!(err_idx > tool_idx);
+        assert_eq!(vals[err_idx]["error"]["type"], "api_error");
+        assert_eq!(vals[err_idx]["error"]["message"], "tool call generation ended before completion");
+        assert!(vals.iter().any(|v| v["type"] == "content_block_stop"), "{resp}");
+        assert!(!vals.iter().any(|v| {
+            v["type"] == "message_delta"
+                && matches!(v["delta"]["stop_reason"].as_str(), Some("end_turn" | "tool_use"))
+        }));
+        fake.abort();
         let _ = std::fs::remove_file(&sock);
     }
 }

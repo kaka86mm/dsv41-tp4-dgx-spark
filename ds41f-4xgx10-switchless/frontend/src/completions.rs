@@ -7,8 +7,8 @@
 use crate::encoding::{Delta, ThinkingMode};
 use crate::gate::RETRY_AFTER_S;
 use crate::server::{
-    bad_request, check_auth, dump, error, field_or_extra, now_secs, refused, resolve_model_glp, start_mut, App, Gen,
-    Prepared, TokenLogprob, KEEP_ALIVE,
+    bad_request, check_auth, dump, error, field_or_extra, now_secs, parse_strict_bool, refused, resolve_model_glp,
+    sse_send, start_mut, stream_include_usage, App, Gen, Prepared, TokenLogprob, KEEP_ALIVE,
 };
 use axum::body::Bytes;
 use axum::extract::State;
@@ -48,7 +48,7 @@ fn legacy_logprobs(lps: &[TokenLogprob], base_offset: usize) -> Value {
         }
         top_logprobs.push(Value::Object(m));
         text_offset.push(off);
-        off += lp.token.chars().count();
+        off += lp.char_count;
     }
     json!({
         "tokens": tokens,
@@ -122,6 +122,28 @@ pub(crate) async fn completions(State(app): State<Arc<App>>, headers: HeaderMap,
                     ids.push(n as u32);
                 }
                 token_ids = Some(ids);
+            } else if a.iter().all(Value::is_array) {
+                if a.len() > 1 {
+                    return bad_request("batched prompt arrays (len > 1) are not supported; send one prompt per request");
+                }
+                let inner = a[0].as_array().unwrap();
+                if inner.is_empty() {
+                    return bad_request("prompt must not be empty");
+                }
+                let mut ids = Vec::with_capacity(inner.len());
+                for v in inner {
+                    let Some(n) = num_i64(v) else {
+                        return bad_request("prompt token IDs must be non-negative integers");
+                    };
+                    if !(0..=u32::MAX as i64).contains(&n) {
+                        return bad_request("prompt token IDs must be non-negative integers");
+                    }
+                    if n >= vocab {
+                        return bad_request(format!("prompt token ID {n} is out of range: the vocabulary has {vocab} tokens (0 to {})", vocab - 1));
+                    }
+                    ids.push(n as u32);
+                }
+                token_ids = Some(ids);
             } else if a.iter().any(Value::is_string) {
                 return bad_request("batched prompt arrays (len > 1) are not supported; send one prompt per request");
             } else {
@@ -136,23 +158,52 @@ pub(crate) async fn completions(State(app): State<Arc<App>>, headers: HeaderMap,
         Some(Value::Bool(b)) => *b,
         Some(_) => return bad_request("add_special_tokens must be a boolean"),
     };
-    let (echo_prompt, mut ids) = if let Some(text) = prompt_text {
-        let (tok, threads, text2) = (app.tok.clone(), app.cfg.tokenize_threads, text.clone());
-        let ids = match tokio::task::spawn_blocking(move || tok.encode_parallel(&text2, threads)).await {
-            Ok(ids) => ids,
-            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+    let had_text_prompt = prompt_text.is_some();
+    let (mut echo_prompt, mut ids) = if let Some(text) = prompt_text {
+        let ids = {
+            let (tok, threads, text2) = (app.tok.clone(), app.cfg.tokenize_threads, text.clone());
+            let _permit = match app.tokenize_sem.acquire().await {
+                Ok(p) => p,
+                Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+            };
+            match tokio::task::spawn_blocking(move || tok.encode_parallel(&text2, threads)).await {
+                Ok(ids) => ids,
+                Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+            }
         };
         (text, ids)
     } else {
-        let ids = token_ids.unwrap();
-        let text = app.tok.decode(&ids);
-        (text, ids)
+        (String::new(), token_ids.unwrap())
     };
     let bos = app.tok.token_id(crate::encoding::BOS).unwrap_or(0);
-    if add_special_tokens && ids.first() != Some(&bos) {
+    let inserted_bos = add_special_tokens && ids.first() != Some(&bos);
+    if inserted_bos {
         ids.insert(0, bos);
     }
-    let prompt_text_for_session = app.tok.decode(&ids);
+    if ids.is_empty() {
+        return bad_request("prompt must not be empty");
+    }
+    // Decode the final prompt ids once (for session matching, and for echo of raw token-id prompts).
+    let decoded = {
+        let (tok, ids_for_decode) = (app.tok.clone(), ids.clone());
+        let _permit = match app.tokenize_sem.acquire().await {
+            Ok(p) => p,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+        };
+        match tokio::task::spawn_blocking(move || tok.decode(&ids_for_decode)).await {
+            Ok(text) => text,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+        }
+    };
+    if !had_text_prompt {
+        let bos_text = String::from_utf8_lossy(app.tok.token_bytes(bos));
+        echo_prompt = if inserted_bos && decoded.starts_with(bos_text.as_ref()) {
+            decoded[bos_text.len()..].to_string()
+        } else {
+            decoded.clone()
+        };
+    }
+    let prompt_text_for_session = decoded;
 
     let max_tokens = match r.get("max_tokens").filter(|v| !v.is_null()) {
         None => app.cfg.default_max_tokens.min(app.cfg.max_tokens_cap),
@@ -201,15 +252,50 @@ pub(crate) async fn completions(State(app): State<Arc<App>>, headers: HeaderMap,
         },
         _ => return bad_request("stop must be a string or a list of strings"),
     };
-    let stop_ids: Vec<u32> = match field_or_extra(r, extra, "stop_token_ids") {
-        Some(Value::Array(a)) => a.iter().filter_map(|v| num_i64(v).map(|x| x as u32)).collect(),
-        _ => Vec::new(),
+    if stops.len() > 16 {
+        return bad_request("at most 16 stop sequences are supported");
+    }
+    for st in &stops {
+        if st.len() > 256 {
+            return bad_request("each stop sequence must be at most 256 bytes");
+        }
+    }
+    let ignore_eos = match parse_strict_bool(field_or_extra(r, extra, "ignore_eos"), "ignore_eos") {
+        Ok(b) => b,
+        Err(e) => return bad_request(e),
     };
-    let ignore_eos = crate::pyjson::truthy(field_or_extra(r, extra, "ignore_eos"));
-    let echo = match r.get("echo").filter(|v| !v.is_null()) {
-        None => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return bad_request("echo must be a boolean"),
+    let stop_ids: Vec<u32> = match field_or_extra(r, extra, "stop_token_ids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => {
+            let mut ids = Vec::with_capacity(a.len());
+            for v in a {
+                let Some(n) = num_i64(v) else {
+                    return bad_request("stop_token_ids must be an array of non-negative integers");
+                };
+                if !(0..=u32::MAX as i64).contains(&n) {
+                    return bad_request("stop_token_ids must be an array of non-negative integers");
+                }
+                if n >= vocab {
+                    return bad_request(format!(
+                        "stop_token_id {n} is out of range: the vocabulary has {vocab} tokens (0 to {})",
+                        vocab - 1
+                    ));
+                }
+                ids.push(n as u32);
+            }
+            ids
+        }
+        Some(_) => return bad_request("stop_token_ids must be an array of non-negative integers"),
+    };
+    let max_stop_ids = 32 - usize::from(!ignore_eos);
+    if stop_ids.len() > max_stop_ids {
+        return bad_request(format!(
+            "too many stop_token_ids: at most {max_stop_ids} are allowed (the engine accepts 32 stop ids including EOS)"
+        ));
+    }
+    let echo = match parse_strict_bool(r.get("echo"), "echo") {
+        Ok(b) => b,
+        Err(e) => return bad_request(e),
     };
     let suffix = match r.get("suffix").filter(|v| !v.is_null()) {
         None => None,
@@ -230,10 +316,17 @@ pub(crate) async fn completions(State(app): State<Arc<App>>, headers: HeaderMap,
             _ => return bad_request("logprobs must be a boolean or an integer from 0 to 5"),
         },
     };
-    let stream = crate::pyjson::truthy(r.get("stream"));
-    let include_usage = crate::pyjson::truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
+    let stream = match parse_strict_bool(r.get("stream"), "stream") {
+        Ok(b) => b,
+        Err(e) => return bad_request(e),
+    };
+    let include_usage = match stream_include_usage(r) {
+        Ok(b) => b,
+        Err(e) => return bad_request(e),
+    };
 
     let p = Prepared {
+        exact: false,
         prompt: prompt_text_for_session,
         special_spans: None,
         mode: ThinkingMode::Chat,
@@ -332,8 +425,8 @@ fn completions_stream(app: Arc<App>, p: Prepared, req: Value, started: Option<Ge
         let last = |e: crate::server::ApiError| {
             let tx = tx.clone();
             async move {
-                let _ = tx.send(Event::default().data(e.json().to_string())).await;
-                let _ = tx.send(Event::default().data("[DONE]")).await;
+                let _ = sse_send(&tx, Event::default().data(e.json().to_string())).await;
+                let _ = sse_send(&tx, Event::default().data("[DONE]")).await;
             }
         };
         let mut gen = match started {
@@ -342,7 +435,7 @@ fn completions_stream(app: Arc<App>, p: Prepared, req: Value, started: Option<Ge
                 let pass = {
                     let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
                     let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
-                    if tx.send(Event::default().comment(note)).await.is_err() {
+                    if !sse_send(&tx, Event::default().comment(note)).await {
                         return;
                     }
                     tokio::select! {
@@ -371,9 +464,9 @@ fn completions_stream(app: Arc<App>, p: Prepared, req: Value, started: Option<Ge
             json!({"id": id, "object": "text_completion", "created": created, "model": model,
                    "choices": [{"index": 0, "text": text, "logprobs": logprobs, "finish_reason": finish}]})
         };
-        let send = |v: Value| tx.send(Event::default().data(v.to_string()));
+        let send = |v: Value| sse_send(&tx, Event::default().data(v.to_string()));
         let mut offset = if echo { echo_prompt.chars().count() } else { 0 };
-        if echo && send(chunk(echo_prompt, Value::Null, None)).await.is_err() {
+        if echo && !send(chunk(echo_prompt, Value::Null, None)).await {
             return;
         }
         let mut out = Vec::new();
@@ -385,25 +478,40 @@ fn completions_stream(app: Arc<App>, p: Prepared, req: Value, started: Option<Ge
                 r = gen.next(&mut out) => r,
             };
             pending_lps.extend(gen.take_logprobs());
+            // Coalesce consecutive raw content deltas from a speculative batch into one chunk.
+            let mut text = String::new();
             for d in out.drain(..) {
-                let Delta::Content(s) = d else { continue };
+                if let Delta::Content(s) = d {
+                    text.push_str(&s);
+                }
+            }
+            if !text.is_empty() {
                 let lp = if p.logprobs && !pending_lps.is_empty() {
                     let used = std::mem::take(&mut pending_lps);
                     let v = legacy_logprobs(&used, offset);
-                    offset += used.iter().map(|x| x.token.chars().count()).sum::<usize>();
+                    offset += used.iter().map(|x| x.char_count).sum::<usize>();
                     v
                 } else {
                     Value::Null
                 };
-                if send(chunk(s, lp, None)).await.is_err() {
+                if !send(chunk(text, lp, None)).await {
                     return;
                 }
             }
             match end {
                 None => continue,
                 Some(Ok((finish, usage))) => {
+                    if p.logprobs && !pending_lps.is_empty() {
+                        let used = std::mem::take(&mut pending_lps);
+                        let v = legacy_logprobs(&used, offset);
+                        if !send(chunk(String::new(), v, None)).await {
+                            return;
+                        }
+                    }
                     if let Some(suf) = suffix.as_ref().filter(|s| !s.is_empty()) {
-                        let _ = send(chunk(suf.clone(), Value::Null, None)).await;
+                        if !send(chunk(suf.clone(), Value::Null, None)).await {
+                            return;
+                        }
                     }
                     let _ = send(chunk(String::new(), Value::Null, Some(finish.as_str()))).await;
                     if p.include_usage {
@@ -419,7 +527,7 @@ fn completions_stream(app: Arc<App>, p: Prepared, req: Value, started: Option<Ge
                 }
             }
         }
-        let _ = tx.send(Event::default().data("[DONE]")).await;
+        let _ = sse_send(&tx, Event::default().data("[DONE]")).await;
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let stream = futures_util::StreamExt::map(stream, Ok::<_, Infallible>);
@@ -429,6 +537,55 @@ fn completions_stream(app: Arc<App>, p: Prepared, req: Value, started: Option<Ge
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::tests::{cfg, http_req, serve_app, spawn_mock, synthetic_tokenizer};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn completions_rejects_bad_stop_stop_ids_and_strict_booleans() {
+        let tok = synthetic_tokenizer();
+        let (sock, mock_handle) = spawn_mock(tok.clone()).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let hdr = [("Content-Type", "application/json")];
+        for extra in [
+            json!({"stop": (vec!["x"; 17])}),
+            json!({"stop": "x".repeat(257)}),
+            json!({"stop_token_ids": (vec![0u32; 32])}),
+            json!({"stop_token_ids": [-1]}),
+            json!({"stop_token_ids": [999999]}),
+            json!({"stream": "false"}),
+            json!({"echo": "false"}),
+            json!({"ignore_eos": "false"}),
+            json!({"stream_options": {"include_usage": "false"}}),
+        ] {
+            let mut body = json!({"prompt": "hi"});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (st, _, resp) = http_req(srv.addr, "POST", "/v1/completions", &hdr, Some(&body.to_string())).await;
+            assert_eq!(st, 400, "{extra}: {resp}");
+        }
+        let (st, _, resp) = http_req(
+            srv.addr,
+            "POST",
+            "/v1/completions",
+            &hdr,
+            Some(&json!({"prompt": "", "add_special_tokens": false}).to_string()),
+        )
+        .await;
+        assert_eq!(st, 400, "empty prompt: {resp}");
+        let (st, _, resp) = http_req(
+            srv.addr,
+            "POST",
+            "/v1/completions",
+            &hdr,
+            Some(&json!({"prompt": [[10, 11]], "max_tokens": 4}).to_string()),
+        )
+        .await;
+        assert_eq!(st, 200, "nested single prompt: {resp}");
+        mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
 
     #[test]
     fn legacy_logprobs_text_offset_counts_unicode_scalars() {
@@ -437,6 +594,7 @@ mod tests {
             logprob: -0.5,
             bytes: token.as_bytes().to_vec(),
             top_logprobs: Vec::new(),
+            char_count: token.chars().count(),
         };
         let lps = vec![lp("你"), lp("好"), lp("!")];
         let v = legacy_logprobs(&lps, 2);

@@ -380,11 +380,11 @@ stop_front() {
   local i
   if [ -n "$FE" ] && kill -0 "$FE" 2> /dev/null; then
     kill -TERM "$FE"
-    for ((i = 0; i < 20; i++)); do
+    for ((i = 0; i < 60; i++)); do
       kill -0 "$FE" 2> /dev/null || break
       sleep 0.5
     done
-    kill -0 "$FE" 2> /dev/null && log "front-end still running 10 s after SIGTERM: kill -9" && kill -9 "$FE"
+    kill -0 "$FE" 2> /dev/null && log "front-end still running 30 s after SIGTERM: kill -9" && kill -9 "$FE"
   fi
   [ -n "$FE" ] && wait "$FE" 2> /dev/null
   FE=

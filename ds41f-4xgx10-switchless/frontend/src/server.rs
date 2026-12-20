@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,6 +96,236 @@ static TTFT_COUNT: AtomicU64 = AtomicU64::new(0);
 static PREFILL_US_SUM: AtomicU64 = AtomicU64::new(0);
 static PREFILL_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// A stored response's messages and metadata, bounded by byte size and TTL.
+#[allow(dead_code)]
+pub(crate) struct StoredResponse {
+    pub messages: Arc<Vec<Value>>,
+    pub glp: bool,
+    pub owner: String,
+    pub bytes: usize,
+    pub created_at: u64,
+}
+
+/// Per-server bounded store of previous response histories (for `previous_response_id`).
+/// Entries are isolated by GLP variant and owner, expire after a TTL, and are evicted oldest-first
+/// when the entry count or total byte budget is exceeded.
+#[allow(dead_code)]
+pub(crate) struct ResponseHistory {
+    map: HashMap<String, StoredResponse>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+#[allow(dead_code)]
+impl ResponseHistory {
+    pub(crate) const MAX_ENTRIES: usize = 2048;
+    pub(crate) const MAX_BYTES: usize = 64 << 20;
+    pub(crate) const MAX_ENTRY_BYTES: usize = 8 << 20;
+    pub(crate) const TTL_SECS: u64 = 3600;
+
+    fn evict_expired(&mut self, now: u64) {
+        let expired: Vec<String> = self
+            .map
+            .iter()
+            .filter(|(_, e)| now.saturating_sub(e.created_at) > Self::TTL_SECS)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for id in &expired {
+            if let Some(e) = self.map.remove(id) {
+                self.total_bytes = self.total_bytes.saturating_sub(e.bytes);
+            }
+        }
+        self.order.retain(|id| self.map.contains_key(id));
+    }
+
+    fn evict_one(&mut self) {
+        while let Some(id) = self.order.pop_front() {
+            if let Some(e) = self.map.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(e.bytes);
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn remember(&mut self, id: String, messages: Vec<Value>, glp: bool, owner: String) {
+        let bytes = estimate_messages_bytes(&messages)
+            .saturating_add(id.len())
+            .saturating_add(owner.len())
+            .saturating_add(32);
+        if bytes > Self::MAX_ENTRY_BYTES {
+            return;
+        }
+        let now = now_secs();
+        self.evict_expired(now);
+        if let Some(old) = self.map.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            self.order.retain(|x| x != &id);
+        }
+        while !self.map.is_empty()
+            && (self.map.len() >= Self::MAX_ENTRIES || self.total_bytes.saturating_add(bytes) > Self::MAX_BYTES)
+        {
+            self.evict_one();
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.order.push_back(id.clone());
+        self.map.insert(
+            id,
+            StoredResponse { messages: Arc::new(messages), glp, owner, bytes, created_at: now },
+        );
+    }
+
+    pub(crate) fn recall(&mut self, id: &str, glp: bool, owner: &str) -> Option<Arc<Vec<Value>>> {
+        let now = now_secs();
+        let state = match self.map.get(id) {
+            None => return None,
+            Some(e) if now.saturating_sub(e.created_at) > Self::TTL_SECS => 0,
+            Some(e) if e.glp == glp && e.owner == owner => 1,
+            Some(_) => 2,
+        };
+        match state {
+            0 => {
+                if let Some(e) = self.map.remove(id) {
+                    self.total_bytes = self.total_bytes.saturating_sub(e.bytes);
+                    self.order.retain(|x| x != id);
+                }
+                None
+            }
+            1 => self.map.get(id).map(|e| Arc::clone(&e.messages)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: &str, owner: &str) -> bool {
+        let matches = self.map.get(id).is_some_and(|e| e.owner == owner);
+        if !matches {
+            return false;
+        }
+        if let Some(e) = self.map.remove(id) {
+            self.total_bytes = self.total_bytes.saturating_sub(e.bytes);
+            self.order.retain(|x| x != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn get_meta(&mut self, id: &str, owner: &str) -> Option<(Arc<Vec<Value>>, bool, u64)> {
+        let now = now_secs();
+        let expired = match self.map.get(id) {
+            None => return None,
+            Some(e) => now.saturating_sub(e.created_at) > Self::TTL_SECS,
+        };
+        if expired {
+            if let Some(e) = self.map.remove(id) {
+                self.total_bytes = self.total_bytes.saturating_sub(e.bytes);
+                self.order.retain(|x| x != id);
+            }
+            return None;
+        }
+        let e = self.map.get(id)?;
+        (e.owner == owner).then(|| (Arc::clone(&e.messages), e.glp, e.created_at))
+    }
+}
+
+#[allow(dead_code)]
+impl Default for ResponseHistory {
+    fn default() -> Self {
+        ResponseHistory { map: HashMap::new(), order: VecDeque::new(), total_bytes: 0 }
+    }
+}
+
+fn estimate_json_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i < 0 {
+                    1 + decimal_len(i.unsigned_abs())
+                } else {
+                    decimal_len(i as u64)
+                }
+            } else if let Some(u) = n.as_u64() {
+                decimal_len(u)
+            } else {
+                8
+            }
+        }
+        Value::String(s) => {
+            let mut n = 2usize;
+            for &b in s.as_bytes() {
+                n = n.saturating_add(if b == b'"' || b == b'\\' {
+                    2
+                } else if b < 0x20 {
+                    6
+                } else {
+                    1
+                });
+            }
+            n
+        }
+        Value::Array(a) => {
+            let mut n = 2usize;
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    n = n.saturating_add(1);
+                }
+                n = n.saturating_add(estimate_json_bytes(x));
+            }
+            n
+        }
+        Value::Object(o) => {
+            let mut n = 2usize;
+            for (i, (k, x)) in o.iter().enumerate() {
+                if i > 0 {
+                    n = n.saturating_add(1);
+                }
+                n = n.saturating_add(2).saturating_add(estimate_json_string_bytes(k)).saturating_add(1);
+                n = n.saturating_add(estimate_json_bytes(x));
+            }
+            n
+        }
+    }
+}
+
+fn estimate_json_string_bytes(s: &str) -> usize {
+    let mut n = 0usize;
+    for &b in s.as_bytes() {
+        n = n.saturating_add(if b == b'"' || b == b'\\' {
+            2
+        } else if b < 0x20 {
+            6
+        } else {
+            1
+        });
+    }
+    n
+}
+
+fn decimal_len(mut n: u64) -> usize {
+    let mut len = 1usize;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+fn estimate_messages_bytes(messages: &[Value]) -> usize {
+    let mut n = 2usize;
+    for (i, m) in messages.iter().enumerate() {
+        if i > 0 {
+            n = n.saturating_add(1);
+        }
+        n = n.saturating_add(estimate_json_bytes(m));
+    }
+    n
+}
+
 pub struct App {
     pub cfg: ServerConfig,
     pub tok: Arc<Tokenizer>,
@@ -104,6 +334,11 @@ pub struct App {
     /// vision: the rows held by the image requests in flight (text requests never touch it)
     pub image_rows: Arc<crate::vision::RowsInFlight>,
     pub(crate) sessions: Mutex<SessionTable>,
+    /// Concurrency limit for blocking tokenize/decode work.
+    pub(crate) tokenize_sem: Arc<tokio::sync::Semaphore>,
+    /// Bounded per-server response history for previous_response_id.
+    #[allow(dead_code)]
+    pub(crate) response_history: Mutex<ResponseHistory>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
     pub(crate) created_at: u64,
@@ -125,6 +360,8 @@ impl App {
             gate,
             image_rows,
             sessions,
+            tokenize_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+            response_history: Mutex::new(ResponseHistory::default()),
             think_end_id,
             counter: AtomicU64::new(0),
             created_at,
@@ -134,11 +371,12 @@ impl App {
 
     /// After an engine restart (a new HELLO handshake epoch), rank 0's image sessions are gone:
     /// clear our stale table entries so no request forks from a session the engine no longer holds.
-    pub(crate) fn sync_engine_epoch(&self) {
+    pub(crate) fn sync_engine_epoch(&self) -> u64 {
         let epoch = self.engine.epoch();
         if self.last_engine_epoch.fetch_max(epoch, Ordering::AcqRel) < epoch {
             self.sessions.lock().unwrap_or_else(|e| e.into_inner()).clear_images();
         }
+        epoch
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
@@ -160,7 +398,25 @@ impl App {
     }
 
     pub(crate) fn random_hex(&self, n: usize) -> String {
-        // splitmix64 over time and a counter: ids only need to be unique
+        use std::io::Read;
+        if n == 0 {
+            return String::new();
+        }
+        let need = (n + 1) / 2;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut buf = vec![0u8; need];
+            if f.read_exact(&mut buf).is_ok() {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut s = String::with_capacity(need * 2);
+                for &b in &buf {
+                    s.push(HEX[(b >> 4) as usize] as char);
+                    s.push(HEX[(b & 0x0f) as usize] as char);
+                }
+                s.truncate(n);
+                return s;
+            }
+        }
+        // fallback only if /dev/urandom is unavailable: splitmix64 over time and a counter
         let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
             ^ self.counter.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E3779B97F4A7C15);
         let mut s = String::new();
@@ -192,6 +448,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/messages", post(crate::anthropic::messages))
         .route("/v1/messages/count_tokens", post(crate::anthropic::count_tokens))
         .route("/v1/responses", post(crate::responses::responses))
+        .route("/v1/responses/{id}", get(crate::responses::get_response).delete(crate::responses::delete_response))
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize));
     body_limit(routes, max_body)
@@ -269,7 +526,7 @@ async fn cors(req: Request, next: Next) -> Response {
 fn add_cors_headers(resp: &mut Response, requested_headers: Option<&str>) {
     let h = resp.headers_mut();
     h.insert("access-control-allow-origin", HeaderValue::from_static("*"));
-    h.insert("access-control-allow-methods", HeaderValue::from_static("GET, POST, OPTIONS"));
+    h.insert("access-control-allow-methods", HeaderValue::from_static("GET, POST, DELETE, OPTIONS"));
     let allow = requested_headers
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| HeaderValue::from_bytes(s.as_bytes()).ok())
@@ -297,18 +554,47 @@ pub(crate) fn error(status: StatusCode, kind: &str, msg: impl Into<String>) -> R
 pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String, pub(crate) String);
 
 impl ApiError {
-    pub(crate) fn json(&self) -> Value {
-        let code = match self.0 {
+    pub(crate) fn context_length_exceeded(msg: String) -> ApiError {
+        ApiError(StatusCode::BAD_REQUEST, "context_length_exceeded".into(), msg)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn error_code(&self) -> &'static str {
+        match self.0 {
             StatusCode::UNAUTHORIZED => "invalid_api_key",
             StatusCode::NOT_FOUND => "model_not_found",
             StatusCode::TOO_MANY_REQUESTS => "rate_limit_exceeded",
-            StatusCode::BAD_REQUEST if self.2.to_ascii_lowercase().contains("context") => "context_length_exceeded",
+            StatusCode::BAD_REQUEST if self.1 == "context_length_exceeded" => "context_length_exceeded",
+            StatusCode::BAD_REQUEST => "invalid_request_error",
             StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
             StatusCode::INTERNAL_SERVER_ERROR => "server_error",
-            _ => "",
+            _ => "invalid_request_error",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn responses_code(&self) -> &'static str {
+        match self.0 {
+            StatusCode::BAD_REQUEST if self.1 == "context_length_exceeded" => "context_length_exceeded",
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_exceeded",
+            StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+            StatusCode::INTERNAL_SERVER_ERROR => "server_error",
+            _ => "invalid_request_error",
+        }
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        let code = match self.0 {
+            StatusCode::UNAUTHORIZED => Value::from("invalid_api_key"),
+            StatusCode::NOT_FOUND => Value::from("model_not_found"),
+            StatusCode::TOO_MANY_REQUESTS => Value::from("rate_limit_exceeded"),
+            StatusCode::BAD_REQUEST if self.1 == "context_length_exceeded" => Value::from("context_length_exceeded"),
+            StatusCode::SERVICE_UNAVAILABLE => Value::from("service_unavailable"),
+            StatusCode::INTERNAL_SERVER_ERROR => Value::from("server_error"),
+            _ => Value::Null,
         };
-        let code = if code.is_empty() { Value::Null } else { json!(code) };
-        json!({"error": {"message": self.2, "type": self.1, "param": null, "code": code}})
+        let kind = if self.1 == "context_length_exceeded" { "invalid_request_error" } else { &self.1 };
+        json!({"error": {"message": self.2, "type": kind, "param": null, "code": code}})
     }
     pub(crate) fn response(&self) -> Response {
         let mut resp = (self.0, [("content-type", "application/json")], self.json().to_string()).into_response();
@@ -578,6 +864,10 @@ async fn tokenize(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) 
         };
         let ep = EncodedPrompt { text: p.prompt, special_spans: p.special_spans };
         let (tok, threads) = (app.tok.clone(), app.cfg.tokenize_threads);
+        let _permit = match app.tokenize_sem.acquire().await {
+            Ok(p) => p,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+        };
         match tokio::task::spawn_blocking(move || tok.encode_prompt(&ep, threads)).await {
             Ok(ids) => ids,
             Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
@@ -592,6 +882,10 @@ async fn tokenize(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) 
             Some(_) => return bad_request("add_special_tokens must be a boolean"),
         };
         let (tok, threads, text) = (app.tok.clone(), app.cfg.tokenize_threads, prompt.to_string());
+        let _permit = match app.tokenize_sem.acquire().await {
+            Ok(p) => p,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+        };
         let mut ids = match tokio::task::spawn_blocking(move || tok.encode_parallel(&text, threads)).await {
             Ok(ids) => ids,
             Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
@@ -626,31 +920,35 @@ async fn detokenize(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         }
         ids.push(n as u32);
     }
-    let mut dec = StreamDecoder::default();
-    let mut text = String::new();
-    for id in ids {
-        dec.push(&app.tok, id, &mut text);
-    }
-    dec.finish(&mut text);
+    let _permit = match app.tokenize_sem.acquire().await {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+    };
+    let (tok, ids) = (app.tok.clone(), ids);
+    let text = match tokio::task::spawn_blocking(move || {
+        let mut dec = StreamDecoder::default();
+        let mut text = String::new();
+        for id in ids {
+            dec.push(&tok, id, &mut text);
+        }
+        dec.finish(&mut text);
+        text
+    })
+    .await
+    {
+        Ok(text) => text,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+    };
     let body = json!({"prompt": text});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
 // ------------------------------------------------------------------ request → prompt
 
-/// The exact-output flag of a Prepared request (FLAG_EXACT). Kept out of Prepared's struct
-/// literal so the completions request constructor (which cannot be edited here) stays unchanged.
-pub(crate) struct PreparedExact {
-    pub exact: bool,
-}
-
-static PREPARED_EXACT_FALSE: PreparedExact = PreparedExact { exact: false };
-static PREPARED_EXACT_TRUE: PreparedExact = PreparedExact { exact: true };
-/// The encoder's marker for a leading system message carrying response_format (encoding.rs).
-const RESPONSE_FORMAT_MARKER: &str = "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n";
-
 /// What the request asks for, with the prompt rendered.
 pub(crate) struct Prepared {
+    /// structured response_format (`json_object` / `json_schema`): pass FLAG_EXACT
+    pub exact: bool,
     pub prompt: String,
     pub special_spans: Option<Vec<(usize, usize)>>,
     pub mode: ThinkingMode,
@@ -684,18 +982,6 @@ pub(crate) struct Prepared {
     pub model: String,
     /// whether the request selected the GLP variant (FLAG_GLP + isolated session table)
     pub glp: bool,
-}
-
-impl std::ops::Deref for Prepared {
-    type Target = PreparedExact;
-
-    fn deref(&self) -> &PreparedExact {
-        if self.prompt.contains(RESPONSE_FORMAT_MARKER) {
-            &PREPARED_EXACT_TRUE
-        } else {
-            &PREPARED_EXACT_FALSE
-        }
-    }
 }
 
 /// The request's `prediction` as texts: `{"type": "content", "content": "text"}` or `"content": [{"type":
@@ -845,6 +1131,53 @@ pub(crate) fn tool_call_json(_enc: Encoding, index: Option<usize>, id_hex: Strin
     call
 }
 
+pub(crate) fn parse_strict_bool(v: Option<&Value>, name: &str) -> Result<bool, String> {
+    match v {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{name} must be a boolean")),
+    }
+}
+
+pub(crate) fn stream_include_usage(r: &Map<String, Value>) -> Result<bool, String> {
+    match r.get("stream_options") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Object(o)) => parse_strict_bool(o.get("include_usage"), "stream_options.include_usage"),
+        Some(_) => Err("stream_options must be an object".into()),
+    }
+}
+
+fn validate_content_parts(parts: &[Value], role: &str, vision: bool, i: usize) -> Result<(), String> {
+    for p in parts {
+        match p.get("type").and_then(Value::as_str) {
+            Some("image_url" | "image" | "input_image") => {
+                if !vision {
+                    return Err("image, audio and video input are not supported".into());
+                }
+                if !matches!(role, "user" | "tool") {
+                    return Err(format!(
+                        "messages[{i}]: image input is not supported on {role} messages; images are only supported on user and tool messages"
+                    ));
+                }
+            }
+            Some("video_url" | "input_audio" | "audio_url") => {
+                if vision {
+                    return Err("audio and video input are not supported; images go in image_url parts".into());
+                } else {
+                    return Err("image, audio and video input are not supported".into());
+                }
+            }
+            Some("tool_result") => {
+                if let Some(Value::Array(inner)) = p.get("content") {
+                    validate_content_parts(inner, role, vision, i)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Messages for the encoder: OpenAI fields only, developer → system, null content → "".
 fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> {
     let mut out = Vec::with_capacity(msgs.len());
@@ -861,21 +1194,7 @@ fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> 
         let content = match o.get("content") {
             None | Some(Value::Null) => json!(""),
             Some(Value::Array(parts)) => {
-                for p in parts {
-                    match p.get("type").and_then(Value::as_str) {
-                        Some("image_url" | "image" | "input_image") if role != "user" => {
-                            return Err(format!("messages[{i}]: image input is not supported on {role} messages; images are only supported on user messages"))
-                        }
-                        Some("image_url" | "image") if vision => {}
-                        Some("input_image" | "video_url" | "input_audio" | "audio_url") if vision => {
-                            return Err("audio and video input are not supported; images go in image_url parts".into())
-                        }
-                        Some("image_url" | "image" | "input_image" | "video_url" | "input_audio" | "audio_url") => {
-                            return Err("image, audio and video input are not supported".into())
-                        }
-                        _ => {}
-                    }
-                }
+                validate_content_parts(parts, role, vision, i)?;
                 Value::Array(parts.clone())
             }
             Some(c) => c.clone(),
@@ -988,9 +1307,20 @@ pub(crate) fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, Strin
         raw_tools.iter().map(tool_payload).collect::<Result<_, _>>()?
     };
     let mut directive = String::new();
+    let mut suppress_tools_directive = false;
     let tools: Vec<Value> = match tc {
         ToolChoice::Auto => all_tools,
-        ToolChoice::None => Vec::new(),
+        ToolChoice::None => {
+            suppress_tools_directive = messages.iter().any(|m| {
+                m.get("role").and_then(Value::as_str) == Some("tool")
+                    || m.get("tool_calls").is_some_and(|v| match v {
+                        Value::Array(a) => !a.is_empty(),
+                        Value::Null => false,
+                        _ => true,
+                    })
+            });
+            Vec::new()
+        }
         ToolChoice::Required => {
             if all_tools.is_empty() {
                 return Err("tool_choice 'required' needs at least one tool".into());
@@ -1015,9 +1345,13 @@ pub(crate) fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, Strin
                 Some(t) => {
                     let bare = t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
                     let ns = tool_ns(t);
-                    let shown = match ns {
-                        Some(ns) if cfg.encoding.is_1017_plus() => format!("{ns}::{bare}"),
-                        _ => want.clone(),
+                    let shown = if cfg.encoding.is_1017_plus() {
+                        match ns {
+                            Some(ns) => format!("{ns}::{bare}"),
+                            None => want.clone(),
+                        }
+                    } else {
+                        bare.to_string()
                     };
                     directive.push_str(&format!("\n\nYou MUST call the tool `{shown}` in your response."));
                     vec![t.clone()]
@@ -1033,21 +1367,27 @@ pub(crate) fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, Strin
     if r.get("parallel_tool_calls") == Some(&Value::Bool(false)) && !tools.is_empty() {
         directive.push_str("\n\nCall at most one tool in this turn (do not make parallel tool calls).");
     }
+    if suppress_tools_directive {
+        directive.push_str("\n\nDo not call any tools.");
+    }
     if !directive.is_empty() {
         append_system_text(&mut messages, &directive);
     }
 
     // response_format: rendered by the encoder on the leading system message.
+    let mut exact = false;
     if let Some(rf) = r.get("response_format").filter(|v| !v.is_null()) {
         let Some(o) = rf.as_object() else { return Err("response_format must be an object with a type".into()) };
         let Some(kind) = o.get("type").and_then(Value::as_str) else { return Err("response_format must have a string type".into()) };
         match kind {
             "text" => {}
             "json_object" => {
+                exact = true;
                 ensure_system(&mut messages);
                 messages[0].as_object_mut().unwrap().insert("response_format".into(), json!({"type": "object"}));
             }
             "json_schema" => {
+                exact = true;
                 let j = o
                     .get("json_schema")
                     .and_then(Value::as_object)
@@ -1166,14 +1506,40 @@ pub(crate) fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, Strin
         Some(Value::Array(a)) => a.iter().map(|s| s.as_str().map(str::to_string).ok_or("stop must be strings")).collect::<Result<_, _>>()?,
         _ => return Err("stop must be a string or a list of strings".into()),
     };
+    if stops.len() > 16 {
+        return Err("at most 16 stop sequences are supported".into());
+    }
+    for st in &stops {
+        if st.len() > 256 {
+            return Err("each stop sequence must be at most 256 bytes".into());
+        }
+    }
+    let ignore_eos = parse_strict_bool(field_or_extra(r, extra, "ignore_eos"), "ignore_eos")?;
     let stop_ids: Vec<u32> = match field_or_extra(r, extra, "stop_token_ids") {
-        Some(Value::Array(a)) => a.iter().filter_map(|v| num_i64(v).map(|x| x as u32)).collect(),
-        _ => Vec::new(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => {
+            let mut ids = Vec::with_capacity(a.len());
+            for v in a {
+                let Some(n) = num_i64(v) else {
+                    return Err("stop_token_ids must be an array of non-negative integers".into());
+                };
+                if !(0..=u32::MAX as i64).contains(&n) {
+                    return Err("stop_token_ids must be an array of non-negative integers".into());
+                }
+                ids.push(n as u32);
+            }
+            ids
+        }
+        Some(_) => return Err("stop_token_ids must be an array of non-negative integers".into()),
     };
-    let ignore_eos = truthy(field_or_extra(r, extra, "ignore_eos"));
-    let stream = truthy(r.get("stream"));
-    let include_usage = truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
+    let max_stop_ids = 32 - usize::from(!ignore_eos);
+    if stop_ids.len() > max_stop_ids {
+        return Err(format!("too many stop_token_ids: at most {max_stop_ids} are allowed (the engine accepts 32 stop ids including EOS)"));
+    }
+    let stream = parse_strict_bool(r.get("stream"), "stream")?;
+    let include_usage = stream_include_usage(r)?;
     Ok(Prepared {
+        exact,
         prompt,
         special_spans,
         mode,
@@ -1208,6 +1574,8 @@ pub(crate) struct TokenLogprob {
     pub logprob: f32,
     pub bytes: Vec<u8>,
     pub top_logprobs: Vec<(String, f32, Vec<u8>)>,
+    /// decoded Unicode scalar count appended by this token (from StreamDecoder::push_with_len)
+    pub char_count: usize,
 }
 
 impl TokenLogprob {
@@ -1261,6 +1629,10 @@ trait DeltaSink {
     fn raw_content(&mut self, s: String);
     fn parser_push(&mut self, parser: &mut StreamParser, s: &str);
     fn parser_finish(&mut self, parser: &mut StreamParser);
+    fn content_bytes(&self) -> usize;
+    fn tool_delta_count(&self) -> usize;
+    fn in_reasoning(&self, parser: &StreamParser) -> bool;
+    fn in_content(&self, parser: &StreamParser) -> bool;
 }
 
 impl DeltaSink for Vec<Delta> {
@@ -1276,6 +1648,18 @@ impl DeltaSink for Vec<Delta> {
     fn parser_finish(&mut self, parser: &mut StreamParser) {
         parser.finish(self);
     }
+    fn content_bytes(&self) -> usize {
+        self.iter().map(|d| match d { Delta::Content(s) => s.len(), _ => 0 }).sum()
+    }
+    fn tool_delta_count(&self) -> usize {
+        self.iter().filter(|d| matches!(d, Delta::ToolCall(..))).count()
+    }
+    fn in_reasoning(&self, parser: &StreamParser) -> bool {
+        parser.in_reasoning_classic()
+    }
+    fn in_content(&self, parser: &StreamParser) -> bool {
+        parser.in_content_classic()
+    }
 }
 
 impl DeltaSink for Vec<StreamDelta> {
@@ -1290,6 +1674,20 @@ impl DeltaSink for Vec<StreamDelta> {
     }
     fn parser_finish(&mut self, parser: &mut StreamParser) {
         parser.finish_stream(self);
+    }
+    fn content_bytes(&self) -> usize {
+        self.iter().map(|d| match d { StreamDelta::Content(s) => s.len(), _ => 0 }).sum()
+    }
+    fn tool_delta_count(&self) -> usize {
+        self.iter()
+            .filter(|d| matches!(d, StreamDelta::ToolCallStart { .. } | StreamDelta::ToolCallArgs { .. } | StreamDelta::ToolCallDone { .. }))
+            .count()
+    }
+    fn in_reasoning(&self, parser: &StreamParser) -> bool {
+        parser.in_reasoning_stream()
+    }
+    fn in_content(&self, parser: &StreamParser) -> bool {
+        parser.in_content_stream()
     }
 }
 
@@ -1307,7 +1705,7 @@ pub(crate) struct Gen {
     pub(crate) prompt_ids: Vec<u32>,
     special_spans: Option<Vec<(usize, usize)>>,
     img_spans: Option<Vec<crate::session::ImageSpanKey>>,
-    rx: mpsc::UnboundedReceiver<EngineEvent>,
+    rx: mpsc::Receiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
     parser: StreamParser,
@@ -1320,6 +1718,7 @@ pub(crate) struct Gen {
     gen_ends: Vec<usize>,
     stopped: Option<Finish>,
     user_stopped: bool,
+    loop_aborted: bool,
     done: bool,
     eos_id: u32,
     t0: Instant,
@@ -1328,7 +1727,8 @@ pub(crate) struct Gen {
     want_logprobs: bool,
     n_top_logprobs: u32,
     logprobs_pending: Vec<TokenLogprob>,
-    logprobs_queue: VecDeque<TokenLogprob>,
+    /// queued token logprobs paired with the exact decoded UTF-8 byte length appended by that token
+    logprobs_queue: VecDeque<(TokenLogprob, usize)>,
     lp_passed_bytes: usize,
     /// vision: rows held for this request's images; freed on the first engine token (prefill done).
     rows_held: Option<crate::vision::RowsHeld>,
@@ -1391,6 +1791,8 @@ impl Gen {
                             self.stopped = Some(Finish::Stop);
                             continue;
                         }
+                        let mut text = String::new();
+                        let decoded_bytes = self.dec.push_with_len(&self.app.tok, id, &mut text);
                         if self.want_logprobs {
                             let lp = t.logprobs.as_ref().and_then(|v| v.get(idx).copied()).unwrap_or(0.0);
                             let mut top_logprobs = Vec::new();
@@ -1407,25 +1809,19 @@ impl Gen {
                                     }
                                 }
                             }
-                            self.logprobs_queue.push_back(TokenLogprob {
-                                token: String::from_utf8_lossy(tb).into_owned(),
-                                logprob: lp,
-                                bytes: tb.to_vec(),
-                                top_logprobs,
-                            });
+                            self.logprobs_queue.push_back((
+                                TokenLogprob {
+                                    token: String::from_utf8_lossy(tb).into_owned(),
+                                    logprob: lp,
+                                    bytes: tb.to_vec(),
+                                    top_logprobs,
+                                    char_count: text.chars().count(),
+                                },
+                                decoded_bytes,
+                            ));
                         }
-                        let mut text = String::new();
-                        self.dec.push(&self.app.tok, id, &mut text);
                         let (pass, hit) = self.stopper.push(&text);
-                        let pass_len = pass.len();
-                        if self.raw {
-                            if !pass.is_empty() {
-                                out.raw_content(pass);
-                            }
-                        } else {
-                            out.parser_push(&mut self.parser, &pass);
-                        }
-                        self.release_logprobs(pass_len, hit);
+                        self.emit_pass(out, pass, hit);
                         if hit {
                             self.matched_stop = self.stopper.matched().map(str::to_string);
                             self.user_stopped = true;
@@ -1441,8 +1837,8 @@ impl Gen {
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
                             if let Some(keep) = g.check(out_ids, &tail) {
                                 eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
-                                self.user_stopped = true;
-                                self.stopped = Some(Finish::Stop);
+                                self.loop_aborted = true;
+                                self.stopped = Some(Finish::Length);
                                 self.flush(out);
                                 self.app.engine.cancel(self.req_id);
                             }
@@ -1463,11 +1859,21 @@ impl Gen {
                     if self.stopped.is_none() {
                         self.flush(out);
                     }
+                    let cb_before_finish = if self.raw { 0 } else { out.content_bytes() };
                     if !self.raw {
                         out.parser_finish(&mut self.parser);
                     }
-                    self.finish_logprobs(self.matched_stop.is_some());
-                    let finish = if self.stopped.is_none() && matches!(d.reason, DoneReason::Length | DoneReason::Context) {
+                    let cb_after_finish = if self.raw { 0 } else { out.content_bytes() };
+                    self.finish_logprobs(self.matched_stop.is_some(), cb_after_finish > cb_before_finish);
+                    let finish = if !self.raw && self.had_incomplete_call() {
+                        if self.loop_aborted || matches!(d.reason, DoneReason::Length | DoneReason::Context) {
+                            Finish::Length
+                        } else {
+                            Finish::Stop
+                        }
+                    } else if self.loop_aborted {
+                        Finish::Length
+                    } else if self.stopped.is_none() && matches!(d.reason, DoneReason::Length | DoneReason::Context) {
                         Finish::Length
                     } else if self.user_stopped {
                         self.stopped.unwrap_or(Finish::Stop)
@@ -1548,35 +1954,133 @@ impl Gen {
         }
     }
 
-    fn release_logprobs(&mut self, passed_bytes: usize, stop_hit: bool) {
+    fn release_logprobs(&mut self, passed_bytes: usize, stop_hit: bool) -> Vec<(TokenLogprob, usize)> {
+        let mut released = Vec::new();
         if !self.want_logprobs {
-            return;
+            return released;
         }
         self.lp_passed_bytes += passed_bytes;
-        while let Some(front) = self.logprobs_queue.front() {
-            if front.bytes.len() <= self.lp_passed_bytes {
-                self.lp_passed_bytes -= front.bytes.len();
-                let lp = self.logprobs_queue.pop_front().unwrap();
-                self.logprobs_pending.push(lp);
+        loop {
+            let (front_len, front_pos) = match self.logprobs_queue.front() {
+                None => break,
+                Some((_, bytes)) if *bytes == 0 => {
+                    match self.logprobs_queue.iter().position(|(_, b)| *b > 0) {
+                        None => break,
+                        Some(pos) => (self.logprobs_queue[pos].1, pos),
+                    }
+                }
+                Some((_, bytes)) => (*bytes, 0),
+            };
+            if front_len <= self.lp_passed_bytes {
+                for _ in 0..=front_pos {
+                    let (lp, bytes) = self.logprobs_queue.pop_front().unwrap();
+                    self.lp_passed_bytes = self.lp_passed_bytes.saturating_sub(bytes);
+                    released.push((lp, bytes));
+                }
             } else {
                 break;
             }
         }
         if stop_hit {
+            if self.lp_passed_bytes > 0 {
+                while self.logprobs_queue.front().is_some_and(|(_, b)| *b == 0) {
+                    released.push(self.logprobs_queue.pop_front().unwrap());
+                }
+                if self.logprobs_queue.front().is_some_and(|(_, b)| *b > 0) {
+                    released.push(self.logprobs_queue.pop_front().unwrap());
+                }
+            }
             self.logprobs_queue.clear();
             self.lp_passed_bytes = 0;
         }
+        released
     }
 
-    fn finish_logprobs(&mut self, stop_hit: bool) {
+    fn publish_released(
+        &mut self,
+        mut released: Vec<(TokenLogprob, usize)>,
+        pass_len: usize,
+        cb_delta: usize,
+        was_reasoning: bool,
+        now_reasoning: bool,
+        now_content: bool,
+        entered_tool: bool,
+    ) {
+        if released.is_empty() {
+            return;
+        }
+        if self.raw {
+            for (lp, _) in released {
+                self.logprobs_pending.push(lp);
+            }
+            return;
+        }
+        if was_reasoning && !now_reasoning {
+            let drop_bytes = pass_len.saturating_sub(cb_delta);
+            let mut cum = 0usize;
+            let mut keep_from = released.len();
+            for (i, (_, bytes)) in released.iter().enumerate() {
+                cum = cum.saturating_add(*bytes);
+                if cum > drop_bytes {
+                    keep_from = i;
+                    break;
+                }
+            }
+            released.drain(..keep_from);
+            if cb_delta == 0 {
+                released.clear();
+            }
+        } else if cb_delta == 0 {
+            let released_bytes: usize = released.iter().map(|(_, b)| *b).sum();
+            let keep = now_content && !entered_tool && !now_reasoning && released_bytes > pass_len;
+            if !keep {
+                released.clear();
+            }
+        }
+        for (lp, _) in released {
+            self.logprobs_pending.push(lp);
+        }
+    }
+
+    fn emit_pass<O: DeltaSink>(&mut self, out: &mut O, pass: String, hit: bool) {
+        let pass_len = pass.len();
+        let was_reasoning = !self.raw && out.in_reasoning(&self.parser);
+        let cb0 = if self.raw { 0 } else { out.content_bytes() };
+        let td0 = if self.raw { 0 } else { out.tool_delta_count() };
+        if self.raw {
+            if !pass.is_empty() {
+                out.raw_content(pass);
+            }
+        } else {
+            out.parser_push(&mut self.parser, &pass);
+        }
+        let cb1 = if self.raw { 0 } else { out.content_bytes() };
+        let td1 = if self.raw { 0 } else { out.tool_delta_count() };
+        let now_reasoning = !self.raw && out.in_reasoning(&self.parser);
+        let now_content = !self.raw && out.in_content(&self.parser);
+        let released = self.release_logprobs(pass_len, hit);
+        self.publish_released(
+            released,
+            pass_len,
+            cb1.saturating_sub(cb0),
+            was_reasoning,
+            now_reasoning,
+            now_content,
+            td1 > td0,
+        );
+    }
+
+    fn finish_logprobs(&mut self, stop_hit: bool, keep_leftover: bool) {
         if !self.want_logprobs {
             return;
         }
         if stop_hit {
             self.logprobs_queue.clear();
         } else {
-            while let Some(lp) = self.logprobs_queue.pop_front() {
-                self.logprobs_pending.push(lp);
+            while let Some((lp, _)) = self.logprobs_queue.pop_front() {
+                if self.raw || keep_leftover {
+                    self.logprobs_pending.push(lp);
+                }
             }
         }
         self.lp_passed_bytes = 0;
@@ -1585,37 +2089,39 @@ impl Gen {
     /// Pass on the text still held by the decoder and the stop matcher.
     fn flush<O: DeltaSink>(&mut self, out: &mut O) {
         let mut rest = String::new();
-        self.dec.finish(&mut rest);
-        let (pass, hit) = self.stopper.push(&rest);
-        let pass_len = pass.len();
-        if self.raw {
-            if !pass.is_empty() {
-                out.raw_content(pass);
+        let fin_bytes = self.dec.finish_with_len(&mut rest);
+        let fin_chars = rest.chars().count();
+        if fin_bytes > 0 || fin_chars > 0 {
+            if let Some((lp, bytes)) = self.logprobs_queue.back_mut() {
+                *bytes += fin_bytes;
+                lp.char_count += fin_chars;
+            } else if let Some(lp) = self.logprobs_pending.last_mut() {
+                lp.char_count += fin_chars;
             }
-        } else {
-            out.parser_push(&mut self.parser, &pass);
         }
-        self.release_logprobs(pass_len, hit);
+        let (pass, hit) = self.stopper.push(&rest);
+        self.emit_pass(out, pass, hit);
         if hit && self.matched_stop.is_none() {
             self.matched_stop = self.stopper.matched().map(str::to_string);
             self.user_stopped = true;
         }
         if !hit {
             let tail = self.stopper.finish();
-            let tail_len = tail.len();
-            if self.raw {
-                if !tail.is_empty() {
-                    out.raw_content(tail);
-                }
-            } else {
-                out.parser_push(&mut self.parser, &tail);
-            }
-            self.release_logprobs(tail_len, false);
+            self.emit_pass(out, tail, false);
         }
     }
 
     pub(crate) fn take_logprobs(&mut self) -> Vec<TokenLogprob> {
         std::mem::take(&mut self.logprobs_pending)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn loop_aborted(&self) -> bool {
+        self.loop_aborted
+    }
+
+    pub(crate) fn had_incomplete_call(&self) -> bool {
+        self.parser.had_incomplete_call()
     }
 
     fn parser_was_thinking(&self) -> bool {
@@ -1720,9 +2226,38 @@ pub(crate) async fn start_mut(app: &Arc<App>, p: &mut Prepared, pass: Pass) -> R
 async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass: Pass) -> Result<Gen, ApiError> {
     app.sync_engine_epoch();
     let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
+    let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
+    let max_stop_ids = 32 - usize::from(!p.ignore_eos);
+    if p.stop_ids.len() > max_stop_ids {
+        return Err(bad(format!(
+            "too many stop_token_ids: at most {max_stop_ids} are allowed (the engine accepts 32 stop ids including EOS)"
+        )));
+    }
+    if let Some(&bad_id) = p.stop_ids.iter().find(|&&id| id >= info.vocab_size) {
+        let vocab = info.vocab_size;
+        return Err(bad(format!(
+            "stop_token_ids entry {bad_id} is out of range: the vocabulary has {vocab} tokens (0 to {})",
+            vocab.saturating_sub(1)
+        )));
+    }
+    let ctx = info.max_context as usize;
+    if let Some(ids) = p.prompt_ids.as_ref() {
+        if ids.len() >= ctx {
+            return Err(ApiError::context_length_exceeded(format!(
+                "the prompt is {} tokens; the context window is {ctx}",
+                ids.len()
+            )));
+        }
+    }
+    if p.prompt.len() > ctx.saturating_mul(8) {
+        return Err(ApiError::context_length_exceeded(format!(
+            "the prompt is {} bytes; the context window is {ctx} tokens",
+            p.prompt.len()
+        )));
+    }
     if images.len() > 0 {
         return start_images(app, p, images, pass, info).await;
     }
@@ -1749,11 +2284,16 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
                 pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
             }
             pred.truncate(app2.cfg.prediction_max);
-            let pending = {
+            let mut pending = {
                 let mut t = app2.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 t.plan_begin(&text, special_spans.as_deref(), &app2.tok, glp)
             };
             let guard = PlanGuard::new(app2.clone(), pending.session_id, false);
+            // Release evicted sessions immediately, even if the client drops while tokenizing.
+            for s in &pending.released {
+                app2.engine.release(*s);
+            }
+            pending.released.clear();
             let (plan, released) = SessionTable::encode_pending_suffix(
                 pending,
                 &text,
@@ -1769,13 +2309,14 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
     for s in released {
         app.engine.release(s);
     }
-    let ctx = info.max_context as usize;
+    if plan.ids.is_empty() {
+        return Err(bad("prompt must not be empty".into()));
+    }
     if plan.ids.len() >= ctx {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error".into(),
-            format!("the prompt is {} tokens; the context window is {ctx}", plan.ids.len()),
-        ));
+        return Err(ApiError::context_length_exceeded(format!(
+            "the prompt is {} tokens; the context window is {ctx}",
+            plan.ids.len()
+        )));
     }
     let max_new = (p.max_tokens as usize).min(ctx - plan.ids.len()) as u32;
     let mut stop_ids = p.stop_ids.clone();
@@ -1833,6 +2374,7 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
         gen_ends: Vec::new(),
         stopped: None,
         user_stopped: false,
+        loop_aborted: false,
         done: false,
         eos_id: info.eos_id,
         t0: Instant::now(),
@@ -1877,8 +2419,14 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         held.shrink_to(n_rows as usize);
     }
     let ctx = info.max_context as usize;
+    if ids.is_empty() {
+        return Err(bad("prompt must not be empty".into()));
+    }
     if ids.len() >= ctx {
-        return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len())));
+        return Err(ApiError::context_length_exceeded(format!(
+            "the prompt is {} tokens with its images; the context window is {ctx}",
+            ids.len()
+        )));
     }
     let max_new = (p.max_tokens as usize).min(ctx - ids.len()) as u32;
     let mut stop_ids = p.stop_ids.clone();
@@ -1891,6 +2439,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         .zip(&enc.hashes)
         .map(|((&start, &rows), &hash)| crate::session::ImageSpanKey { start, rows, hash })
         .collect();
+    let epoch = app.sync_engine_epoch();
     let (plan, released) = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).plan_images(ids, &img_spans, p.glp);
     let mut guard = PlanGuard::new(app.clone(), plan.session_id, true);
     for id in released {
@@ -1917,7 +2466,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
         prediction: Vec::new(),
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
+    let (req_id, rx) = match app.engine.submit_for_epoch(submit, Some(epoch)) {
         Ok(v) => v,
         Err(e) => return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e)),
     };
@@ -1955,6 +2504,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         gen_ends: Vec::new(),
         stopped: None,
         user_stopped: false,
+        loop_aborted: false,
         done: false,
         eos_id: info.eos_id,
         t0: Instant::now(),
@@ -2084,6 +2634,12 @@ enum StreamStart {
     Ready(Gen),
 }
 
+/// Send an SSE event with a 60 s write timeout. A client that stops reading must not hold the
+/// request (and its engine session) forever; false means the caller should return and drop Gen.
+pub(crate) async fn sse_send(tx: &mpsc::Sender<Event>, ev: Event) -> bool {
+    matches!(tokio::time::timeout(Duration::from_secs(60), tx.send(ev)).await, Ok(Ok(())))
+}
+
 /// A streamed answer. Without a start it waits at the gate first: the stream starts at once with a
 /// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
 /// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
@@ -2093,8 +2649,8 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
         let last = |e: ApiError| {
             let tx = tx.clone();
             async move {
-                let _ = tx.send(Event::default().data(e.json().to_string())).await;
-                let _ = tx.send(Event::default().data("[DONE]")).await;
+                let _ = sse_send(&tx, Event::default().data(e.json().to_string())).await;
+                let _ = sse_send(&tx, Event::default().data("[DONE]")).await;
             }
         };
         let mut gen = match start {
@@ -2103,7 +2659,7 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
                 let pass = {
                     let why = if app.gate.held() { "the ring is lent to a development job" } else { "the engine is not connected" };
                     let note = format!("waiting for the engine ({why}), up to {} s", app.gate.hold_limit().as_secs());
-                    if tx.send(Event::default().comment(note)).await.is_err() {
+                    if !sse_send(&tx, Event::default().comment(note)).await {
                         return;
                     }
                     tokio::select! {
@@ -2132,15 +2688,12 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
             json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                    "choices": [{"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish}]})
         };
-        let send = |v: Value| tx.send(Event::default().data(v.to_string()));
-        if send(chunk(json!({"role": "assistant", "content": ""}), Value::Null, None)).await.is_err() {
+        let send = |v: Value| sse_send(&tx, Event::default().data(v.to_string()));
+        if !send(chunk(json!({"role": "assistant", "content": ""}), Value::Null, None)).await {
             return;
         }
         let mut out = Vec::new();
         let mut pending_lps: Vec<TokenLogprob> = Vec::new();
-        let think_end_bytes = app.think_end_id.map(|id| app.tok.token_bytes(id).to_vec());
-        let eos_bytes = app.tok.token_bytes(gen.eos_id).to_vec();
-        let mut in_reasoning = p.prompt.ends_with(crate::encoding::THINK_START) && think_end_bytes.is_some();
         loop {
             let end = tokio::select! {
                 biased;
@@ -2148,76 +2701,64 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
                 r = gen.next_stream(&mut out) => r,
             };
             pending_lps.extend(gen.take_logprobs());
-            if p.logprobs && in_reasoning {
-                if let Some(te) = think_end_bytes.as_deref() {
-                    if let Some(pos) = pending_lps.iter().position(|t| t.bytes == te) {
-                        pending_lps.drain(..=pos);
-                        in_reasoning = false;
-                    } else {
-                        pending_lps.clear();
-                    }
-                } else {
-                    pending_lps.clear();
-                }
-            }
-            if p.logprobs && !eos_bytes.is_empty() {
-                while pending_lps.last().map_or(false, |t| t.bytes == eos_bytes) {
-                    pending_lps.pop();
-                }
-            }
-            let batch_has_tool = out.iter().any(|d| {
-                matches!(d, StreamDelta::ToolCallStart { .. } | StreamDelta::ToolCallArgs { .. } | StreamDelta::ToolCallDone { .. })
-            });
-            if batch_has_tool {
-                pending_lps.clear();
-            }
+            // Coalesce adjacent content deltas from speculative multi-token batches so one chunk
+            // carries the batch's complete content and its exact logprobs.
+            let mut coalesced: Vec<StreamDelta> = Vec::with_capacity(out.len());
             for d in out.drain(..) {
                 match d {
+                    StreamDelta::Content(s) => {
+                        if let Some(StreamDelta::Content(prev)) = coalesced.last_mut() {
+                            prev.push_str(&s);
+                        } else {
+                            coalesced.push(StreamDelta::Content(s));
+                        }
+                    }
+                    other => coalesced.push(other),
+                }
+            }
+            for d in coalesced {
+                match d {
                     StreamDelta::Reasoning(s) => {
-                        if send(chunk(json!({"reasoning_content": s}), Value::Null, None)).await.is_err() {
+                        if !send(chunk(json!({"reasoning_content": s}), Value::Null, None)).await {
                             return;
                         }
                     }
                     StreamDelta::Content(s) => {
-                        let lp = if p.logprobs && !in_reasoning && !batch_has_tool && !pending_lps.is_empty() {
+                        let lp = if p.logprobs && !pending_lps.is_empty() {
                             let content: Vec<Value> = pending_lps.drain(..).map(|t| t.json()).collect();
                             json!({"content": content})
                         } else {
                             Value::Null
                         };
-                        if send(chunk(json!({"content": s}), lp, None)).await.is_err() {
+                        if !send(chunk(json!({"content": s}), lp, None)).await {
                             return;
                         }
                     }
                     StreamDelta::ToolCallStart { index, name } => {
-                        pending_lps.clear();
                         let tool_id = format!("call_{}", app.random_hex(24));
                         let call = json!({
                             "index": index, "id": tool_id, "type": "function",
                             "function": {"name": name, "arguments": ""}
                         });
-                        if send(chunk(json!({"tool_calls": [call]}), Value::Null, None)).await.is_err() {
+                        if !send(chunk(json!({"tool_calls": [call]}), Value::Null, None)).await {
                             return;
                         }
                     }
                     StreamDelta::ToolCallArgs { index, delta } => {
-                        pending_lps.clear();
                         if !delta.is_empty() {
                             let call = json!({"index": index, "function": {"arguments": delta}});
-                            if send(chunk(json!({"tool_calls": [call]}), Value::Null, None)).await.is_err() {
+                            if !send(chunk(json!({"tool_calls": [call]}), Value::Null, None)).await {
                                 return;
                             }
                         }
                     }
-                    StreamDelta::ToolCallDone { .. } => {
-                        pending_lps.clear();
-                    }
+                    StreamDelta::ToolCallDone { .. } => {}
                 }
             }
             match end {
                 Ok(None) => continue,
                 Ok(Some((finish, usage))) => {
-                    if p.logprobs && !in_reasoning && !pending_lps.is_empty() {
+                    if p.logprobs && !pending_lps.is_empty() {
                         let content: Vec<Value> = pending_lps.drain(..).map(|t| t.json()).collect();
                         let _ = send(chunk(json!({}), json!({"content": content}), None)).await;
                     }
@@ -2235,7 +2776,7 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
                 }
             }
         }
-        let _ = tx.send(Event::default().data("[DONE]")).await;
+        let _ = sse_send(&tx, Event::default().data("[DONE]")).await;
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let stream = futures_util::StreamExt::map(stream, Ok::<_, Infallible>);
@@ -3007,6 +3548,7 @@ pub(crate) mod tests {
             logprob: -0.5,
             bytes: b"hi".to_vec(),
             top_logprobs: vec![("hi".into(), -0.5, b"hi".to_vec()), ("ho".into(), -1.0, b"ho".to_vec())],
+            char_count: 2,
         };
         let v = lp.json();
         assert_eq!(v["token"], "hi");
@@ -3074,8 +3616,10 @@ pub(crate) mod tests {
         assert!(p.prompt.contains("You MUST call the tool `f` in your response."));
         assert!(!p.prompt.contains("\"name\": \"g\""));
         let p = prepare(&cfg(), &mk(json!({"tool_choice": {"type": "tool", "name": "ns::g"}}))).unwrap();
-        assert!(p.prompt.contains("You MUST call the tool `ns::g` in your response."));
+        assert!(p.prompt.contains("You MUST call the tool `g` in your response."), "{}", p.prompt);
         assert!(p.prompt.contains("\"name\": \"g\"") && !p.prompt.contains("\"name\": \"f\""));
+        let p1017 = prepare(&ServerConfig { encoding: Encoding::V41_1017, ..cfg() }, &mk(json!({"tool_choice": {"type": "tool", "name": "ns::g"}}))).unwrap();
+        assert!(p1017.prompt.contains("You MUST call the tool `ns::g` in your response."), "{}", p1017.prompt);
         let e = prepare(&cfg(), &mk(json!({"tool_choice": {"type": "function", "function": {"name": "zz"}}}))).err().unwrap();
         assert!(e.contains("tool_choice references unknown tool 'zz'"), "{e}");
         for bad in [json!("banana"), json!(5), json!({"type": "function"}), json!({"type": "weird", "name": "f"})] {
@@ -3155,7 +3699,7 @@ pub(crate) mod tests {
         let (st, h, _) = http_req(srv.addr, "OPTIONS", "/v1/chat/completions", &[("Origin", "http://x"), ("Access-Control-Request-Method", "POST")], None).await;
         assert_eq!(st, 204);
         assert_eq!(h["access-control-allow-origin"], "*");
-        assert_eq!(h["access-control-allow-methods"], "GET, POST, OPTIONS");
+        assert_eq!(h["access-control-allow-methods"], "GET, POST, DELETE, OPTIONS");
         assert!(h["access-control-allow-headers"].contains("Authorization") && h["access-control-allow-headers"].contains("anthropic-beta"));
         let (st, h, _) = http_req(srv.addr, "GET", "/v1/models", &auth, None).await;
         assert_eq!(st, 200);
@@ -3768,9 +4312,9 @@ pub(crate) mod tests {
             (StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key", Some("invalid_api_key")),
             (StatusCode::NOT_FOUND, "invalid_request_error", "model 'x' not found", Some("model_not_found")),
             (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "busy", Some("rate_limit_exceeded")),
-            (StatusCode::BAD_REQUEST, "invalid_request_error", "the context window is full", Some("context_length_exceeded")),
             (StatusCode::SERVICE_UNAVAILABLE, "server_error", "down", Some("service_unavailable")),
             (StatusCode::INTERNAL_SERVER_ERROR, "server_error", "boom", Some("server_error")),
+            (StatusCode::BAD_REQUEST, "invalid_request_error", "tool get_context failed: get_context", None),
             (StatusCode::BAD_REQUEST, "invalid_request_error", "bad thing", None),
         ] {
             let v = ApiError(st, kind.into(), msg.into()).json();
@@ -3781,6 +4325,9 @@ pub(crate) mod tests {
                 None => assert!(code.is_null(), "{st}: {v}"),
             }
         }
+        let v = ApiError::context_length_exceeded("the context window is full".into()).json();
+        assert_eq!(v["error"]["code"], "context_length_exceeded");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
 
         let tok = synthetic_tokenizer();
         let mut c = cfg();
@@ -4769,5 +5316,401 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&sock);
     }
 
+
+    #[tokio::test]
+    async fn validation_rejects_bad_stop_stop_ids_and_strict_booleans() {
+        let tok = synthetic_tokenizer();
+        let path = std::env::temp_dir().join(format!("dsfront-val-{}-{}.sock", std::process::id(), now_secs()));
+        let _ = std::fs::remove_file(&path);
+        let mut c = cfg();
+        c.hold = Duration::from_millis(20);
+        let app = App::new(c, tok, crate::engine::EngineClient::start(path.clone()));
+        let srv = serve_app(app).await;
+        let hdr = [("Content-Type", "application/json")];
+        let chat = |extra: Value| {
+            let mut r = json!({"messages": [{"role": "user", "content": "hi"}]});
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r.to_string()
+        };
+        let comp = |extra: Value| {
+            let mut r = json!({"prompt": "hi"});
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r.to_string()
+        };
+
+        for extra in [
+            json!({"stop": (vec!["x"; 17])}),
+            json!({"stop": "x".repeat(257)}),
+            json!({"stop_token_ids": (vec![0u32; 32])}),
+            json!({"stop_token_ids": [-1]}),
+            json!({"stop_token_ids": ["x"]}),
+            json!({"stop": "x", "ignore_eos": true, "stop_token_ids": (vec![0u32; 33])}),
+            json!({"stream": "false"}),
+            json!({"ignore_eos": "false"}),
+            json!({"stream_options": {"include_usage": "false"}}),
+        ] {
+            let (st, _, body) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&chat(extra.clone()))).await;
+            assert_eq!(st, 400, "chat {extra}: {body}");
+            let (st, _, body) = http_req(srv.addr, "POST", "/v1/completions", &hdr, Some(&comp(extra.clone()))).await;
+            assert_eq!(st, 400, "completions {extra}: {body}");
+        }
+        // 32 stop ids are accepted when ignore_eos is true (validated before engine submit)
+        let (st, _, body) = http_req(srv.addr, "POST", "/v1/completions", &hdr, Some(&comp(json!({"ignore_eos": true, "stop_token_ids": (vec![0u32; 32])})))).await;
+        assert_eq!(st, 503, "passes validation, then waits for the disconnected engine: {body}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn validation_out_of_vocab_stop_ids_and_completions_empty_nested_prompt() {
+        let tok = synthetic_tokenizer();
+        let (sock, mock_handle) = spawn_mock(tok.clone()).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let hdr = [("Content-Type", "application/json")];
+
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "hi"}], "stop_token_ids": [999999]})),
+            ("/v1/completions", json!({"prompt": "hi", "stop_token_ids": [999999]})),
+            ("/v1/completions", json!({"prompt": "", "add_special_tokens": false})),
+            ("/v1/completions", json!({"prompt": [[10], [11]]})),
+            ("/v1/completions", json!({"prompt": [[]], "add_special_tokens": false})),
+        ] {
+            let (st, _, resp) = http_req(srv.addr, "POST", path, &hdr, Some(&body.to_string())).await;
+            assert_eq!(st, 400, "{path} {body}: {resp}");
+        }
+        let (st, _, resp) = http_req(
+            srv.addr,
+            "POST",
+            "/v1/completions",
+            &hdr,
+            Some(&json!({"prompt": [[10, 11]], "max_tokens": 4}).to_string()),
+        )
+        .await;
+        assert_eq!(st, 200, "nested single prompt {resp}");
+        mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn api_error_get_context_is_not_context_length_exceeded_and_real_overflow_is() {
+        let e = ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), "unknown tool get_context failed".into());
+        let v = e.json();
+        assert!(v["error"]["code"].is_null(), "tool name must not trigger context_length_exceeded: {v}");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(e.error_code(), "invalid_request_error");
+        assert_eq!(e.responses_code(), "invalid_request_error");
+        let real = ApiError::context_length_exceeded("the prompt is too long".into());
+        assert_eq!(real.error_code(), "context_length_exceeded");
+        assert_eq!(real.responses_code(), "context_length_exceeded");
+
+        let tok = synthetic_tokenizer();
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 64, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let body = json!({"messages": [{"role": "user", "content": "x".repeat(200)}], "max_tokens": 8}).to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &[("Content-Type", "application/json")], Some(&body)).await;
+        assert_eq!(st, 400, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["code"], "context_length_exceeded");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    fn tokenizer_with_added(extra: &[(&str, u32, bool)]) -> Arc<Tokenizer> {
+        let b2u = crate::tokenizer::bytes_to_unicode();
+        let mut vocab = Map::new();
+        for b in 0..256usize {
+            vocab.insert(b2u[b].to_string(), json!(b as u32 + 2));
+        }
+        let mut added = vec![
+            json!({"id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false}),
+            json!({"id": 1, "content": "<｜end▁of▁sentence｜>", "special": true, "normalized": false}),
+        ];
+        for (content, id, special) in extra {
+            added.push(json!({"id": id, "content": content, "special": special, "normalized": false}));
+        }
+        let j = json!({"added_tokens": added, "model": {"type": "BPE", "vocab": vocab, "merges": []}});
+        Arc::new(Tokenizer::from_json(&j.to_string()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn logprobs_filter_reasoning_dsml_and_utf8_edges() {
+        // Non-streaming thinking: reasoning and </think> are excluded from logprobs.content.
+        let tok = tokenizer_with_think_end();
+        let te = tok.token_id(crate::encoding::THINK_END).unwrap();
+        let mut ids = tok.encode("abc");
+        ids.push(te);
+        ids.extend(tok.encode("OK"));
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([ScriptReply::tokens(ids, DoneReason::Stop)])));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        let srv = serve_app(app).await;
+        let hdr = [("Content-Type", "application/json")];
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"thinking": true},
+            "logprobs": true,
+            "max_tokens": 64
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "OK", "{resp}");
+        let toks: Vec<&str> = v["choices"][0]["logprobs"]["content"].as_array().unwrap().iter().map(|x| x["token"].as_str().unwrap()).collect();
+        assert_eq!(toks, vec!["O", "K"], "reasoning and </think> must not appear in content logprobs: {resp}");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+
+        // Streaming tool call with logprobs: no DSML / closing-tag token leaks.
+        let tok = synthetic_tokenizer();
+        let call_text = format!("Calling the tool.{}", crate::encoding::render_tool_calls(&[(json!("f"), json!({"x": 1}))]));
+        let ids = tok.encode(&call_text);
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([ScriptReply::tokens(ids, DoneReason::Stop)])));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let body = json!({
+            "messages": [{"role": "user", "content": "call f"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+            "stream": true,
+            "logprobs": true,
+            "max_tokens": 1000
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let mut lp_toks: Vec<String> = Vec::new();
+        for d in sse_data(&resp) {
+            if d == "[DONE]" { continue; }
+            let v: Value = serde_json::from_str(&d).unwrap();
+            for ch in v["choices"].as_array().unwrap() {
+                if let Some(arr) = ch["logprobs"].get("content").and_then(Value::as_array) {
+                    for item in arr {
+                        lp_toks.push(item["token"].as_str().unwrap().to_string());
+                    }
+                }
+            }
+        }
+        assert!(lp_toks.join("").contains("Calling the tool."), "{lp_toks:?}");
+        assert!(
+            !lp_toks.iter().any(|t| t.contains("DSML") || t.contains("calls") || t.contains("invoke") || t.contains("</")),
+            "tool-call DSML tokens must not leak into content logprobs: {lp_toks:?}"
+        );
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+
+        // Invalid UTF-8 0xFF becomes U+FFFD (3 decoded bytes) without leaking stop tokens.
+        let tok = synthetic_tokenizer();
+        let ff = 0xFFu32 + 2;
+        assert_eq!(tok.token_bytes(ff), &[0xFF]);
+        let mut ids = vec![ff];
+        ids.extend(tok.encode("hi"));
+        ids.extend(tok.encode("STOP"));
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([ScriptReply::tokens(ids, DoneReason::Stop)])));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": "STOP",
+            "logprobs": true,
+            "max_tokens": 100
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "\u{FFFD}hi", "{resp}");
+        let toks: Vec<&str> = v["choices"][0]["logprobs"]["content"].as_array().unwrap().iter().map(|x| x["token"].as_str().unwrap()).collect();
+        assert_eq!(toks, vec!["\u{FFFD}", "h", "i"], "stop tokens must not leak: {resp}");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+
+        // A token ".\n" straddling stop "\n" keeps its logprob because "." was emitted.
+        let tok = tokenizer_with_added(&[(".\n", 260, false)]);
+        let token = tok.token_id(".\n").expect("added token .\\n");
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([ScriptReply::tokens(vec![token], DoneReason::Stop)])));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": "\n",
+            "logprobs": true,
+            "max_tokens": 100
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], ".", "{resp}");
+        let toks: Vec<&str> = v["choices"][0]["logprobs"]["content"].as_array().unwrap().iter().map(|x| x["token"].as_str().unwrap()).collect();
+        assert_eq!(toks, vec![".\n"], "straddling token must keep its logprob: {resp}");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn multi_call_stream_completed_then_aborted_reports_stop() {
+        let tok = synthetic_tokenizer();
+        let complete = format!(
+            "Calling.{}",
+            crate::encoding::render_tool_calls(&[
+                (json!("f"), json!({"x": 1})),
+                (json!("g"), json!({"y": "hello_world"}))
+            ])
+        );
+        let cut = complete.rfind("hello_world").expect("second arg") + 5;
+        let ids = tok.encode(&complete[..cut]);
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([ScriptReply::tokens(ids, DoneReason::Stop)])));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let body = json!({
+            "messages": [{"role": "user", "content": "call f and g"}],
+            "tools": [
+                {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "g", "parameters": {"type": "object"}}}
+            ],
+            "stream": true,
+            "max_tokens": 1000
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &[("Content-Type", "application/json")], Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let mut finish = None;
+        for d in sse_data(&resp) {
+            if d == "[DONE]" { continue; }
+            let v: Value = serde_json::from_str(&d).unwrap();
+            for ch in v["choices"].as_array().unwrap() {
+                if let Some(f) = ch.get("finish_reason").and_then(Value::as_str) {
+                    finish = Some(f.to_string());
+                }
+            }
+        }
+        assert_eq!(finish.as_deref(), Some("stop"), "aborted second call must not report tool_calls: {resp}");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn convert_messages_tool_images_and_nested_tool_result_validation() {
+        let img = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+        let tool_msg = json!([{"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "x"}, img.clone()]}]);
+        assert!(convert_messages(tool_msg.as_array().unwrap(), true).is_ok(), "tool images allowed with vision");
+        assert!(convert_messages(tool_msg.as_array().unwrap(), false).is_err(), "tool images refused without vision");
+
+        let nested_system = json!([{"role": "system", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [img.clone()]}]}]);
+        let e = convert_messages(nested_system.as_array().unwrap(), true).expect_err("nested image on system must fail");
+        assert!(e.contains("system") && e.contains("not supported"), "{e}");
+        let nested_user = json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [img.clone()]}]}]);
+        assert!(convert_messages(nested_user.as_array().unwrap(), false).is_err(), "nested image without vision must fail");
+        assert!(convert_messages(nested_user.as_array().unwrap(), true).is_ok(), "nested image on user with vision allowed");
+    }
+
+    #[test]
+    fn response_history_enforces_byte_cap_ttl_glp_and_owner() {
+        let messages = vec![json!({"role": "user", "content": "hello"})];
+        let mut h = ResponseHistory::default();
+        h.remember("r1".into(), messages.clone(), false, "owner-a".into());
+        assert!(h.recall("r1", true, "owner-a").is_none(), "glp isolated");
+        assert!(h.recall("r1", false, "owner-b").is_none(), "owner isolated");
+        assert!(h.recall("r1", false, "owner-a").is_some(), "same glp+owner recalls");
+        let (meta, glp, created) = h.get_meta("r1", "owner-a").expect("meta");
+        assert_eq!(meta.len(), 1);
+        assert!(!glp && created > 0);
+        assert!(h.get_meta("r1", "owner-b").is_none());
+        assert!(!h.remove("r1", "owner-b"));
+        assert!(h.remove("r1", "owner-a"));
+        assert!(h.recall("r1", false, "owner-a").is_none());
+
+        // TTL: an entry older than TTL_SECS is expired on recall.
+        h.remember("ttl".into(), messages.clone(), false, "o".into());
+        h.map.get_mut("ttl").unwrap().created_at = now_secs().saturating_sub(ResponseHistory::TTL_SECS + 1);
+        assert!(h.recall("ttl", false, "o").is_none());
+        assert!(!h.map.contains_key("ttl"));
+
+        // Single oversized entry is skipped.
+        let big = vec![json!({"role": "user", "content": "x".repeat(ResponseHistory::MAX_ENTRY_BYTES + 1)})];
+        h.remember("big".into(), big, false, "o".into());
+        assert!(h.recall("big", false, "o").is_none());
+
+        // Byte cap evicts oldest entries; use control chars so estimated size is ~6x allocation.
+        let chunk = "\u{0001}".repeat(350_000);
+        for i in 0..40 {
+            let id = format!("b{i}");
+            h.remember(id, vec![json!({"role": "user", "content": chunk.clone()})], false, "o".into());
+        }
+        assert!(h.recall("b0", false, "o").is_none(), "oldest evicted by byte cap");
+        assert!(h.recall("b39", false, "o").is_some(), "newest kept");
+        assert!(h.map.len() < 40 && h.total_bytes <= ResponseHistory::MAX_BYTES, "{} {}", h.map.len(), h.total_bytes);
+
+        // Entry cap keeps at most MAX_ENTRIES.
+        let mut h2 = ResponseHistory::default();
+        for i in 0..(ResponseHistory::MAX_ENTRIES + 5) {
+            h2.remember(format!("e{i}"), messages.clone(), false, "o".into());
+        }
+        assert_eq!(h2.map.len(), ResponseHistory::MAX_ENTRIES);
+        assert!(h2.recall("e0", false, "o").is_none());
+        assert!(h2.recall(&format!("e{}", ResponseHistory::MAX_ENTRIES + 4), false, "o").is_some());
+    }
+
+    #[tokio::test]
+    async fn completions_text_offset_exact_across_split_utf8_character() {
+        let b2u = crate::tokenizer::bytes_to_unicode();
+        let mut vocab = Map::new();
+        for b in 0..256usize {
+            vocab.insert(b2u[b].to_string(), json!(b as u32 + 2));
+        }
+        let pair = format!("{}{}", b2u[0xE4], b2u[0xB8]);
+        vocab.insert(pair, json!(300u32));
+        let j = json!({
+            "added_tokens": [
+                {"id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false},
+                {"id": 1, "content": "<｜end▁of▁sentence｜>", "special": true, "normalized": false}
+            ],
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+        let tok = Arc::new(Tokenizer::from_json(&j.to_string()).unwrap());
+        let first = 300u32; // bytes E4 B8 (first two bytes of 中)
+        let second = 0xADu32 + 2; // byte AD completes 中
+        let dot = tok.encode(".")[0];
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([ScriptReply::tokens(
+            vec![first, second, dot],
+            DoneReason::Stop,
+        )])));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let body = json!({"prompt": [65], "max_tokens": 4, "logprobs": 1}).to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/completions", &[("Content-Type", "application/json")], Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["choices"][0]["text"], "中.", "{resp}");
+        let lp = &v["choices"][0]["logprobs"];
+        assert_eq!(lp["tokens"].as_array().unwrap().len(), 3);
+        assert_eq!(lp["text_offset"], json!([0, 0, 1]), "split 3-byte char must not drift offsets: {resp}");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
 
 }

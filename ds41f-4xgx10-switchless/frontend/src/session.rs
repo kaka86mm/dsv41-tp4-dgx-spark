@@ -117,6 +117,8 @@ pub struct SessionTable {
     clock: u64,
     max_sessions: usize,
     max_tokens: usize,
+    /// Sum of `s.ids.len()` over `sessions`, maintained incrementally for eviction.
+    total_tokens: usize,
 }
 
 fn common_image_prefix(a_ids: &[u32], a_spans: &[ImageSpanKey], b_ids: &[u32], b_spans: &[ImageSpanKey]) -> usize {
@@ -165,6 +167,9 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 /// text of the same spelling can never be spliced together).
 fn span_aware_common_prefix(a: &str, a_spans: &[(usize, usize)], b: &str, b_spans: &[(usize, usize)]) -> usize {
     let mut n = common_prefix(a.as_bytes(), b.as_bytes());
+    if n == 0 {
+        return 0;
+    }
     while n > 0 && !(a.is_char_boundary(n) && b.is_char_boundary(n)) {
         n -= 1;
     }
@@ -254,6 +259,7 @@ impl SessionTable {
             clock: 0,
             max_sessions,
             max_tokens,
+            total_tokens: 0,
         }
     }
 
@@ -261,7 +267,8 @@ impl SessionTable {
     /// written to `path` under a temporary name (mode 0600), synced and renamed into place. The
     /// directory must be ours alone. Returns how many sessions it holds.
     pub fn save(&self, path: &Path, max_age_s: u64) -> Result<usize, String> {
-        private_dir(path.parent().unwrap_or(Path::new(".")))?;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        private_dir(dir)?;
         let now = unix_now();
         let (mut body, mut n) = (Vec::new(), 0u64);
         for (&id, s) in &self.sessions {
@@ -291,9 +298,7 @@ impl SessionTable {
             o.sync_all()?;
             drop(o);
             std::fs::rename(&tmp, path)?;
-            if let Some(d) = path.parent() {
-                std::fs::File::open(d)?.sync_all()?;
-            }
+            std::fs::File::open(dir)?.sync_all()?;
             Ok(())
         };
         write().map_err(|e| {
@@ -318,15 +323,24 @@ impl SessionTable {
     }
 
     fn load_file(&mut self, path: &Path, tok: &Tokenizer, max_age_s: u64) -> Result<usize, String> {
-        private_dir(path.parent().unwrap_or(Path::new(".")))?;
+        const MAX_TABLE_BYTES: u64 = 512 * 1024 * 1024;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        private_dir(dir)?;
         let me = std::fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
-        let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let sm = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !sm.file_type().is_file() || sm.len() > MAX_TABLE_BYTES {
+            return Err(format!("{} is not a regular file within the table size limit", path.display()));
+        }
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let m = file.metadata().map_err(|e| e.to_string())?;
         if !m.is_file() || m.uid() != me || m.mode() & 0o777 != 0o600 {
             return Err(format!("{} is not a file of ours of mode 0600", path.display()));
         }
         let mut f = Vec::new();
-        file.read_to_end(&mut f).map_err(|e| e.to_string())?;
+        file.take(MAX_TABLE_BYTES + 1).read_to_end(&mut f).map_err(|e| e.to_string())?;
+        if f.len() as u64 > MAX_TABLE_BYTES {
+            return Err("saved table is too large".into());
+        }
         if f.len() < 56 {
             return Err("not a saved table".into());
         }
@@ -390,12 +404,12 @@ impl SessionTable {
         if r.at != body.len() {
             return Err("a bad body".into());
         }
-        let k = got.len();
-        self.next_id = self.next_id.max(next_id).max(got.keys().max().map_or(0, |m| m + 1));
+        self.next_id = self.next_id.max(next_id).max(got.keys().max().map_or(0, |m| m.saturating_add(1)));
         self.clock = self.clock.max(clock);
         self.sessions = got;
+        self.total_tokens = self.sessions.values().map(|s| s.ids.len()).sum();
         let _ = self.evict(0, 0);
-        Ok(k)
+        Ok(self.sessions.len())
     }
 
     fn new_id(&mut self) -> u64 {
@@ -564,8 +578,12 @@ impl SessionTable {
             if s.glp != glp {
                 continue;
             }
+            let raw_cp = common_prefix(text.as_bytes(), s.text.as_bytes());
+            if raw_cp == 0 {
+                continue;
+            }
             let n = if special_spans.is_none() && s.special_spans.is_none() {
-                common_prefix(text.as_bytes(), s.text.as_bytes())
+                raw_cp
             } else {
                 let inc_sp: &[(usize, usize)] = match special_spans {
                     Some(sp) => sp,
@@ -610,7 +628,17 @@ impl SessionTable {
                     while k > 0 {
                         let e = s.ends[k - 1];
                         let inside = spans.iter().chain(sess_spans.iter()).any(|&(a, b)| a < e && e < b);
-                        if !inside && s.text.is_char_boundary(e) && text.is_char_boundary(e) {
+                        let span_edge = spans.iter().chain(sess_spans.iter()).any(|&(a, b)| a == e || b == e);
+                        let newline_boundary = e > 0
+                            && e < text.len()
+                            && text.as_bytes()[e - 1] == b'\n'
+                            && text.as_bytes()[e].is_ascii()
+                            && !text.as_bytes()[e].is_ascii_whitespace();
+                        let safe = !inside
+                            && s.text.is_char_boundary(e)
+                            && text.is_char_boundary(e)
+                            && (e == text.len() || span_edge || newline_boundary);
+                        if safe {
                             break;
                         }
                         k -= 1;
@@ -686,7 +714,9 @@ impl SessionTable {
     pub fn cancel_plan(&mut self, session_id: u64) -> bool {
         let placeholder = self.sessions.get(&session_id).map_or(false, |s| s.ids.is_empty() && s.text.is_empty());
         if placeholder {
-            self.sessions.remove(&session_id);
+            if let Some(s) = self.sessions.remove(&session_id) {
+                self.total_tokens = self.total_tokens.saturating_sub(s.ids.len());
+            }
             return true;
         }
         if let Some(s) = self.sessions.get_mut(&session_id) {
@@ -764,12 +794,16 @@ impl SessionTable {
 
     pub fn commit_finish(&mut self, session_id: u64, pf: PreparedFinish) {
         let Some(s) = self.sessions.get_mut(&session_id) else { return };
+        let old = s.ids.len();
+        let new = pf.ids.len();
         s.text = pf.text;
         s.ids = pf.ids;
         s.ends = pf.ends;
         s.prompt_len = pf.prompt_len;
         s.special_spans = pf.special_spans;
         s.busy = false;
+        self.total_tokens = self.total_tokens.saturating_sub(old).saturating_add(new);
+        let _ = self.evict(session_id, 0);
     }
 
     /// Encode only the suffix outside the table lock and assemble the final `Plan`.
@@ -903,7 +937,9 @@ impl SessionTable {
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
     /// caller releases it).
     pub fn abandon(&mut self, session_id: u64) {
-        self.sessions.remove(&session_id);
+        if let Some(s) = self.sessions.remove(&session_id) {
+            self.total_tokens = self.total_tokens.saturating_sub(s.ids.len());
+        }
         self.img_sessions.remove(&session_id);
     }
 
@@ -911,8 +947,7 @@ impl SessionTable {
     fn evict(&mut self, keep: u64, keep_base: u64) -> Vec<u64> {
         let mut out = Vec::new();
         loop {
-            let total: usize = self.sessions.values().map(|s| s.ids.len()).sum();
-            if self.sessions.len() <= self.max_sessions && total <= self.max_tokens {
+            if self.sessions.len() <= self.max_sessions && self.total_tokens <= self.max_tokens {
                 return out;
             }
             let victim = self
@@ -923,7 +958,9 @@ impl SessionTable {
                 .map(|(&id, _)| id);
             match victim {
                 Some(id) => {
-                    self.sessions.remove(&id);
+                    if let Some(s) = self.sessions.remove(&id) {
+                        self.total_tokens = self.total_tokens.saturating_sub(s.ids.len());
+                    }
                     out.push(id);
                 }
                 None => return out,
@@ -1600,6 +1637,26 @@ mod tests {
             tok.encode_prompt(&crate::encoding::EncodedPrompt { text: p_literal.clone(), special_spans: Some(spans_literal.clone()) }, 1),
             "incoming 1214 ids must stay exact when matching a live completions session"
         );
+    }
+
+    #[test]
+    fn v41_1214_mid_word_cut_falls_back_to_a_safe_boundary() {
+        let tok = toy_tokenizer();
+        let mut t = SessionTable::new(8, 1 << 20);
+        let system = "You are a careful assistant who answers briefly and well in tests.";
+        let (p1, spans1) = build_prompt(&[(BOS, true), (system, false), ("xa", false)]);
+        let pending = t.plan_begin(&p1, Some(&spans1), &tok, false);
+        let (plan1, _) = SessionTable::encode_pending_suffix(pending, &p1, Some(&spans1), &tok, 1);
+        let pf = SessionTable::prepare_finish(&p1, &plan1.ids, &[], Some(spans1), &tok);
+        t.commit_finish(plan1.session_id, pf);
+        // Extending "xa" to "xab" lets BPE merge "a b": a cut after the "a" would split the merge.
+        let (p2, spans2) = build_prompt(&[(BOS, true), (system, false), ("xab", false)]);
+        assert_eq!(common_prefix(p1.as_bytes(), p2.as_bytes()), p1.len());
+        let pending2 = t.plan_begin(&p2, Some(&spans2), &tok, false);
+        assert_eq!(pending2.reused, 1, "only the BOS special token is reused before the BPE merge");
+        let (plan2, _) = SessionTable::encode_pending_suffix(pending2, &p2, Some(&spans2), &tok, 1);
+        let canonical = tok.encode_prompt(&crate::encoding::EncodedPrompt { text: p2.clone(), special_spans: Some(spans2) }, 1);
+        assert_eq!(plan2.ids, canonical, "the cut must not split a merged token");
     }
 
 }

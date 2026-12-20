@@ -19,24 +19,34 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+import base64
 import hashlib
+import http.client
+import ipaddress
+import io
 import json
 import os
+import signal
 import socket
 import socketserver
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import torch
 from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = 40_000_000  # PIL refuses images over twice this (decompression bombs)
+MAX_PIXELS = 25_000_000  # image decompression-bomb guard
+Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+warnings.simplefilter("error", Image.DecompressionBombWarning)
 
 p = argparse.ArgumentParser()
 p.add_argument("--model", default="/model")
@@ -125,48 +135,205 @@ class MediaError(ValueError):
     """A request's image or video cannot be taken; the message is ours and goes to the client as it is."""
 
 
+def _is_public_ip(ip):
+    """Whether an ipaddress address is globally routable and safe to fetch from (no SSRF)."""
+    if not ip.is_global:
+        return False
+    if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved
+            or ip.is_unspecified or getattr(ip, "is_site_local", False)):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip in ipaddress.IPv4Network("100.64.0.0/10"):  # CGNAT
+            return False
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        for net in ("fec0::/10", "::/96", "::ffff:0:0:0/96", "64:ff9b:1::/48"):
+            if ip in ipaddress.IPv6Network(net):
+                return False
+        if ip.ipv4_mapped is not None and not _is_public_ip(ip.ipv4_mapped):
+            return False
+        if ip.sixtofour is not None and not _is_public_ip(ip.sixtofour):
+            return False
+        if ip.teredo is not None:
+            if not (_is_public_ip(ip.teredo[0]) and _is_public_ip(ip.teredo[1])):
+                return False
+        if ip in ipaddress.IPv6Network("64:ff9b::/96"):
+            v4 = ipaddress.IPv4Address(int(ip) & 0xffffffff)
+            if not _is_public_ip(v4):
+                return False
+        return True
+    return False
+
+
 def _public(host, kind="image"):
     """Only public addresses are fetched (no loopback, private, link-local or reserved: no SSRF into the
     cluster); VISION_ALLOW_PRIVATE=1 lifts it for tests. `kind` names the input in the message."""
-    import ipaddress
-
     if os.environ.get("VISION_ALLOW_PRIVATE", "0") == "1":
         return
-    for fam, _, _, _, sa in socket.getaddrinfo(host, None):
-        ip = ipaddress.ip_address(sa[0])
-        if not ip.is_global or ip.is_multicast:
+    for _, _, _, _, sa in socket.getaddrinfo(host, None):
+        ip = ipaddress.ip_address(sa[0].split("%", 1)[0])
+        if not _is_public_ip(ip):
             raise MediaError("%s URL host %s is not a public address" % (kind, host))
 
 
-def fetch(record, max_bytes=None, kind="image"):
-    """Image (or, for kind "video", clip) bytes from a record (image_processor.load_image_bytes, with a
-    size cap for URLs). The messages name the input by `kind`."""
-    limit = a.max_bytes if max_bytes is None else max_bytes
-    url = record.get("url")
-    if isinstance(url, str) and url.startswith(("http://", "https://")):
-        from urllib.parse import urlsplit
-        from urllib.request import HTTPRedirectHandler, Request, build_opener
+MAX_REDIRECTS = 3
 
-        class Redir(HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-                _public(urlsplit(newurl).hostname or "", kind)
-                return super().redirect_request(req, fp, code, msg, hdrs, newurl)
 
-        _public(urlsplit(url).hostname or "", kind)
-        with build_opener(Redir).open(Request(url, headers={"User-Agent": "dsgx10-vision/1"}), timeout=20) as r:
-            b = r.read(limit + 1)
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port, connect_ip, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._connect_ip = connect_ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._connect_ip, self.port), self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port, connect_ip, timeout, context):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._connect_ip = connect_ip
+
+    def connect(self):
+        sock = socket.create_connection((self._connect_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _fetch_http(url, limit, kind, deadline=None):
+    """Manual HTTP(S) fetch with DNS pinning (resolve once, validate every IP, connect to the validated
+    address), no proxy handlers, no ftp:// redirects, and redirect bodies never read."""
+    allow_private = os.environ.get("VISION_ALLOW_PRIVATE", "0") == "1"
+    ssl_ctx = None
+    cur = url
+    for _ in range(MAX_REDIRECTS + 1):
+        try:
+            parts = urlsplit(cur)
+            host = parts.hostname
+            port = parts.port
+        except ValueError as e:
+            raise MediaError("%s URL is invalid" % kind) from e
+        scheme = (parts.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            raise MediaError("%s url must be a data: URL or http(s)" % kind)
+        if not host:
+            raise MediaError("%s URL has no host" % kind)
+        if "%" in host:
+            raise MediaError("%s URL host %s is not a public address" % (kind, host))
+        port = port or (443 if scheme == "https" else 80)
+        timeout = 20.0
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise MediaError("could not fetch the %s: timed out" % kind)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as e:
+            raise MediaError("could not resolve the %s URL host" % kind) from e
+        if not infos:
+            raise MediaError("could not resolve the %s URL host" % kind)
+        validated = []
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+            if not allow_private and not _is_public_ip(ip):
+                raise MediaError("%s URL host %s is not a public address" % (kind, host))
+            validated.append(info[4][0])
+        connect_ip = validated[0]
+        path = parts.path or "/"
+        target = urlunsplit(("", "", path, parts.query, ""))
+        default_port = 443 if scheme == "https" else 80
+        host_header = "[%s]" % host if ":" in host else host
+        if port != default_port:
+            host_header = "%s:%d" % (host_header, port)
+        headers = {
+            "Host": host_header,
+            "User-Agent": "dsgx10-vision/1",
+            "Accept-Encoding": "identity",
+            "Connection": "close",
+        }
+        if scheme == "https":
+            if ssl_ctx is None:
+                ssl_ctx = ssl.create_default_context()
+            conn = _PinnedHTTPSConnection(host, port, connect_ip, timeout, ssl_ctx)
+        else:
+            conn = _PinnedHTTPConnection(host, port, connect_ip, timeout)
+        try:
+            conn.request("GET", target, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            if status in (301, 302, 303, 307, 308):
+                location = resp.getheader("Location")
+                if location:
+                    # Close without reading the body: an unbounded 30x body must not be buffered.
+                    conn.close()
+                    nxt = urljoin(cur, location)
+                    if (urlsplit(nxt).scheme or "").lower() not in ("http", "https"):
+                        raise MediaError("%s URL redirected to an unsupported scheme" % kind)
+                    cur = nxt
+                    continue
+            if status >= 400:
+                raise MediaError("HTTP %d" % status)
+            b = resp.read(limit + 1)
+        finally:
+            conn.close()
         if len(b) > limit:
             raise MediaError("%s larger than %d bytes" % (kind, limit))
         return b
-    if isinstance(url, str) and url and not url.startswith("data:"):
-        raise MediaError("%s url must be a data: URL or http(s)" % kind)  # no local paths over the API
-    src = record.get("source")
-    if isinstance(src, dict) and src.get("url") and not src.get("data"):
-        return fetch({"url": src["url"]}, limit, kind)
-    raw = ip.load_image_bytes(record)
+    raise MediaError("%s URL redirected too many times" % kind)
+
+
+def _decode_base64_text(text, limit, kind):
+    # Enforce the byte cap before decoding so a huge payload is never materialized.
+    if not isinstance(text, str):
+        raise MediaError("the %s data is not valid base64" % kind)
+    if (len(text) // 4) * 3 > limit + 3:
+        raise MediaError("%s larger than %d bytes" % (kind, limit))
+    try:
+        raw = base64.b64decode(text)
+    except Exception as e:  # noqa: BLE001
+        raise MediaError("the %s data is not valid base64" % kind) from e
     if len(raw) > limit:
         raise MediaError("%s larger than %d bytes" % (kind, limit))
     return raw
+
+
+def fetch(record, max_bytes=None, kind="image", deadline=None):
+    """Image (or, for kind "video", clip) bytes from a record: http(s) with pinned public DNS, or data:
+    / inline base64 decoded directly (never ip.load_image_bytes, whose local-path fallback must not be
+    reachable over the API). The messages name the input by `kind`."""
+    limit = a.max_bytes if max_bytes is None else max_bytes
+    if not isinstance(record, dict):
+        raise MediaError("Cannot load %s from record" % kind)
+    url = record.get("url")
+    if isinstance(url, str) and url:
+        low = url.lower()
+        if low.startswith(("http://", "https://")):
+            return _fetch_http(url, limit, kind, deadline)
+        if low.startswith("data:"):
+            header, sep, payload = url.partition(",")
+            if not sep:
+                raise MediaError("the %s data is not valid base64" % kind)
+            if ";base64" not in header.lower():
+                raise MediaError("the %s data is not valid base64" % kind)
+            return _decode_base64_text(payload, limit, kind)
+        raise MediaError("%s url must be a data: URL or http(s)" % kind)  # no local paths over the API
+    src = record.get("source")
+    if isinstance(src, dict):
+        if src.get("data") is not None:
+            data = src["data"]
+            if isinstance(data, bytes):
+                if len(data) > limit:
+                    raise MediaError("%s larger than %d bytes" % (kind, limit))
+                return data
+            return _decode_base64_text(data, limit, kind)
+        if src.get("url"):
+            return fetch({"url": src["url"]}, limit, kind, deadline)
+    if record.get("data") is not None:
+        data = record["data"]
+        if isinstance(data, bytes):
+            if len(data) > limit:
+                raise MediaError("%s larger than %d bytes" % (kind, limit))
+            return data
+        return _decode_base64_text(data, limit, kind)
+    raise MediaError("Cannot load %s from record: %s" % (kind, list(record.keys())))
 
 
 def fetch_video(record):
@@ -189,6 +356,53 @@ def fetch_video(record):
         raise MediaError("the video data is not valid base64") from e
 
 
+def _kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _run_decoder(clip, count, stderr_path):
+    """Run video_frames.py in its own session, with stderr redirected to a bounded file (never captured
+    unbounded in RAM). On timeout or error the whole process group is killed."""
+    cmd = [sys.executable, str(Path(__file__).with_name("video_frames.py")), str(clip), "--max-frames", str(count)]
+    if not hasattr(subprocess, "Popen"):  # test doubles expose only run/TimeoutExpired
+        return subprocess.run(cmd, capture_output=True, timeout=a.video_timeout_s, check=False)
+    with open(stderr_path, "wb") as errf:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, start_new_session=True)
+        try:
+            out, _ = proc.communicate(timeout=a.video_timeout_s)
+            return SimpleNamespace(returncode=proc.returncode, stdout=out, stderr=None)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            raise
+        except BaseException:
+            _kill_group(proc)
+            raise
+
+
+def _stderr_tail(stderr_path, result):
+    tail = b""
+    try:
+        if stderr_path.exists():
+            with open(stderr_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 4096))
+                tail = f.read(4096)
+    except OSError:
+        tail = b""
+    fake_err = getattr(result, "stderr", None)
+    if not tail and isinstance(fake_err, (bytes, bytearray)):
+        tail = bytes(fake_err)[-4096:]
+    return tail
+
+
 def decode_videos(req):
     videos = req.get("videos")
     budget = req.get("frame_budget", a.max_images)
@@ -197,43 +411,60 @@ def decode_videos(req):
     if not isinstance(videos, list) or not 1 <= len(videos) <= budget:
         raise MediaError("not enough frame budget for the videos")
     results = []
-    with _video_lock:
-        for record in videos:
-            count = record.get("max_frames", 32)
-            if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= a.max_images:
-                raise MediaError("max_frames must be an integer between 1 and %d" % a.max_images)
-            count = min(count, budget // len(videos))
-            raw = fetch_video(record)
-            with tempfile.TemporaryDirectory(prefix="vision-video-") as tmp:
-                clip = Path(tmp) / "clip"
-                clip.write_bytes(raw)
-                try:
-                    result = subprocess.run(
-                        [sys.executable, str(Path(__file__).with_name("video_frames.py")), str(clip), "--max-frames", str(count)],
-                        capture_output=True, timeout=a.video_timeout_s, check=False,
-                    )
-                except subprocess.TimeoutExpired as e:
-                    raise MediaError("video decoding timed out") from e
-            # The decoder answers in plain words (video_frames.VideoError). Whatever else comes out of the
-            # subprocess (a crash, no JSON, a library's error text on stderr) is logged here and the
-            # client is told the clip is not a readable video.
-            if result.stderr.strip():
-                log("video decoder stderr:", result.stderr[-400:].decode(errors="replace").strip())
+    for record in videos:
+        if not isinstance(record, dict):
+            raise MediaError("the video could not be processed")
+        count = record.get("max_frames", 32)
+        if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= a.max_images:
+            raise MediaError("max_frames must be an integer between 1 and %d" % a.max_images)
+        count = min(count, budget // len(videos))
+        # Fetch OUTSIDE _video_lock: slow network I/O must not head-of-line block other requests.
+        raw = fetch_video(record)
+        with tempfile.TemporaryDirectory(prefix="vision-video-") as tmp:
+            clip = Path(tmp) / "clip"
+            clip.write_bytes(raw)
+            stderr_path = Path(tmp) / "stderr"
             try:
-                decoded = json.loads(result.stdout)
-            except (ValueError, UnicodeError):
-                decoded = None
-            if not isinstance(decoded, dict) or result.returncode or not decoded.get("ok"):
-                said = decoded.get("error") if isinstance(decoded, dict) else None
-                if not isinstance(said, str) or not said or result.returncode not in (0, 1):
-                    log("video decoder failed: exit %s, %d B of output" % (result.returncode, len(result.stdout)))
-                    said = "not a readable video"
-                raise MediaError(said)
-            if not isinstance(decoded.get("duration"), (int, float)) or not isinstance(decoded.get("frames"), list):
-                raise MediaError("not a readable video")
-            results.append({"duration": decoded["duration"], "frames": decoded["frames"]})
-            log(f"video {len(raw)} B, {decoded['duration']:.3f} s -> {len(decoded['frames'])} timestamped frames")
+                with _video_lock:  # only the subprocess decode is serialized
+                    result = _run_decoder(clip, count, stderr_path)
+            except subprocess.TimeoutExpired as e:
+                raise MediaError("video decoding timed out") from e
+            stderr_tail = _stderr_tail(stderr_path, result)
+        # The decoder answers in plain words (video_frames.VideoError). Whatever else comes out of the
+        # subprocess (a crash, no JSON, a library's error text on stderr) is logged here and the
+        # client is told the clip is not a readable video.
+        if stderr_tail.strip():
+            log("video decoder stderr:", stderr_tail[-4096:].decode(errors="replace").strip())
+        try:
+            decoded = json.loads(result.stdout)
+        except (ValueError, UnicodeError):
+            decoded = None
+        if not isinstance(decoded, dict) or result.returncode or not decoded.get("ok"):
+            said = decoded.get("error") if isinstance(decoded, dict) else None
+            if not isinstance(said, str) or not said or result.returncode not in (0, 1):
+                log("video decoder failed: exit %s, %d B of output" % (result.returncode, len(result.stdout)))
+                said = "not a readable video"
+            raise MediaError(said)
+        if not isinstance(decoded.get("duration"), (int, float)) or not isinstance(decoded.get("frames"), list):
+            raise MediaError("not a readable video")
+        results.append({"duration": decoded["duration"], "frames": decoded["frames"]})
+        log(f"video {len(raw)} B, {decoded['duration']:.3f} s -> {len(decoded['frames'])} timestamped frames")
     return results
+
+
+@torch.inference_mode()
+def _check_image_bounds(raw: bytes):
+    """Reject decompression bombs before the checkpoint's preprocessing decodes/converts the image."""
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.width * img.height > MAX_PIXELS:
+                raise MediaError("image dimensions exceed the limit")
+    except MediaError:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as e:
+        raise MediaError("image dimensions exceed the limit") from e
+    except Exception:  # noqa: BLE001  (invalid images keep their original error from load_image)
+        pass
 
 
 @torch.inference_mode()
@@ -241,6 +472,7 @@ def measure(raw: bytes):
     """One image read and cut into ViT patches, and the layout of its span (the reference's load_image
     and image_token_types): CPU work. `types.numel()` is the rows the image will take, known here,
     before the ViT has run on it."""
+    _check_image_bounds(raw)
     with torch.device("cuda"):  # the same default device as `encode`, as before the two were split
         patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = ip.load_image({"data": raw}, args)
         types = ip.image_token_types(n_llm_h, n_llm_w)
@@ -288,24 +520,26 @@ def handle(req):
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
     out, blobs = [], []
-    with _lock:
-        for k, r in enumerate(recs, 1):
-            t0 = time.time()
-            raw = fetch(r)
-            patches, types, grid = measure(raw)
-            total += types.numel()
-            if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
-                raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
-                                  % (limit, k, len(recs), total))
+    deadline = time.monotonic() + 60.0
+    for k, r in enumerate(recs, 1):
+        t0 = time.time()
+        # Fetch and CPU preprocessing happen OUTSIDE _lock: only the GPU forward pass is serialized.
+        raw = fetch(r, deadline=deadline)
+        patches, types, grid = measure(raw)
+        total += types.numel()
+        if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
+            raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                              % (limit, k, len(recs), total))
+        with _lock:
             span, g = encode(patches, types, grid)
-            assert span.shape[0] == types.numel(), (span.shape, types.numel())
-            torch.cuda.synchronize()
-            ms = 1e3 * (time.time() - t0)
-            blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-            h = hashlib.sha256(raw).digest()
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
-                        "bytes": len(raw)})
-            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
+        assert span.shape[0] == types.numel(), (span.shape, types.numel())
+        torch.cuda.synchronize()
+        ms = 1e3 * (time.time() - t0)
+        blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
+        h = hashlib.sha256(raw).digest()
+        out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+                    "bytes": len(raw)})
+        log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
     return out, b"".join(blobs)
 
 
@@ -323,6 +557,10 @@ class H(socketserver.BaseRequestHandler):
     def handle(self):
         global _last
         s = self.request
+        try:
+            s.settimeout(300)
+        except OSError:
+            pass
         while True:
             try:
                 (n,) = struct.unpack("<I", recv_exact(s, 4))
@@ -375,4 +613,12 @@ if __name__ == "__main__":
     threading.Thread(target=unloader, daemon=True).start()
     srv = S((a.host, a.port), H)
     log(f"listening on {a.host}:{a.port}")
-    srv.serve_forever()
+
+    def _stop(signum, frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()

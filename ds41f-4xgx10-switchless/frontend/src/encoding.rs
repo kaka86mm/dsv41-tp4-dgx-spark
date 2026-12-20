@@ -107,11 +107,12 @@ const GROUNDING_TOKENS: [&str; 8] = [
 struct PromptBuf {
     text: String,
     spans: Vec<(usize, usize)>,
+    track_spans: bool,
 }
 
 impl PromptBuf {
-    fn new() -> Self {
-        PromptBuf { text: String::new(), spans: Vec::new() }
+    fn new(track_spans: bool) -> Self {
+        PromptBuf { text: String::new(), spans: Vec::new(), track_spans }
     }
 
     fn push_plain(&mut self, s: &str) {
@@ -122,7 +123,9 @@ impl PromptBuf {
         if !s.is_empty() {
             let start = self.text.len();
             self.text.push_str(s);
-            self.spans.push((start, self.text.len()));
+            if self.track_spans {
+                self.spans.push((start, self.text.len()));
+            }
         }
     }
 
@@ -131,24 +134,29 @@ impl PromptBuf {
     fn push_assistant(&mut self, s: &str) {
         let base = self.text.len();
         self.text.push_str(s);
+        if !self.track_spans {
+            return;
+        }
+        // Every grounding token starts with the common marker below. Scanning for that marker
+        // first keeps the scan strictly linear even for large assistant messages.
+        const MARKER: &str = "<｜";
         let mut i = 0;
-        while i < s.len() {
-            // Find the earliest occurrence of any grounding token at or after `i`.
-            let mut best: Option<(usize, usize)> = None;
+        while let Some(rel) = s[i..].find(MARKER) {
+            let pos = i + rel;
+            let rest = &s[pos..];
+            let mut matched: Option<&str> = None;
             for tok in GROUNDING_TOKENS {
-                if let Some(rel) = s[i..].find(tok) {
-                    let pos = i + rel;
-                    if best.map_or(true, |(bp, _)| pos < bp) {
-                        best = Some((pos, tok.len()));
-                    }
+                if rest.starts_with(tok) {
+                    matched = Some(tok);
+                    break;
                 }
             }
-            match best {
-                Some((pos, len)) => {
-                    self.spans.push((base + pos, base + pos + len));
-                    i = pos + len;
+            match matched {
+                Some(tok) => {
+                    self.spans.push((base + pos, base + pos + tok.len()));
+                    i = pos + tok.len();
                 }
-                None => break,
+                None => i = pos + MARKER.len(),
             }
         }
     }
@@ -403,6 +411,63 @@ fn decode_dsml_to_arguments(args: &[(String, String, String)]) -> String {
     format!("{{{}}}", parts.join(", "))
 }
 
+/// Replace Python literals (`True`/`False`/`None`) with their JSON spellings only outside
+/// double-quoted JSON strings and only on whole-word boundaries, so string values and keys such as
+/// `"True Story"`, `"FalseAlarm"`, or `"isNone"` are left untouched.
+fn replace_python_literals_outside_strings(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    while i < s.len() {
+        let b = bytes[i];
+        let ch_len = s[i..].chars().next().unwrap().len_utf8();
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        let prev_is_word = i > 0 && is_word_byte(bytes[i - 1]);
+        if !prev_is_word {
+            let rest = &s[i..];
+            let mut replaced = None;
+            for (kw, rep) in [("True", "true"), ("False", "false"), ("None", "null")] {
+                if rest.starts_with(kw) {
+                    let after = i + kw.len();
+                    let next_is_word = after < bytes.len() && is_word_byte(bytes[after]);
+                    if !next_is_word {
+                        replaced = Some((rep, after));
+                    }
+                    break;
+                }
+            }
+            if let Some((rep, after)) = replaced {
+                out.push_str(rep);
+                i = after;
+                continue;
+            }
+        }
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// Normalize a `string="false"` DSML parameter value into syntactically valid JSON. Valid JSON is
 /// kept verbatim; Python literals (`True`/`False`/`None`) are translated; anything else (or empty)
 /// falls back to a JSON string so streamed tool arguments can always be parsed.
@@ -411,7 +476,7 @@ fn normalize_arg_value(raw: &str) -> String {
     if serde_json::from_str::<Value>(trimmed).is_ok() {
         return raw.to_string();
     }
-    let normalized = trimmed.replace("True", "true").replace("False", "false").replace("None", "null");
+    let normalized = replace_python_literals_outside_strings(trimmed);
     if !normalized.is_empty() && serde_json::from_str::<Value>(&normalized).is_ok() {
         return normalized;
     }
@@ -707,7 +772,7 @@ fn render_tools_buf(tools: &[Value]) -> PromptBuf {
     let b = TOOL_CALLS_BLOCK;
     let c = TOOL_CALL_TAG;
     let p = TOOL_PARAM_TAG;
-    let mut out = PromptBuf::new();
+    let mut out = PromptBuf::new(false);
     out.push_plain("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<");
     out.push_special(DSML);
     out.push_plain(b);
@@ -755,7 +820,7 @@ fn py_json_loads(s: &str) -> Option<Value> {
 }
 
 /// encoding.py encode_arguments_to_dsml.
-fn encode_arguments_to_dsml_buf(arguments: &Value) -> PromptBuf {
+fn encode_arguments_to_dsml_buf(arguments: &Value, track_spans: bool) -> PromptBuf {
     let mut args = arguments.clone();
     if !args.is_object() {
         for _ in 0..2 {
@@ -771,7 +836,7 @@ fn encode_arguments_to_dsml_buf(arguments: &Value) -> PromptBuf {
             args = json!({"arguments": arguments.clone()});
         }
     }
-    let mut out = PromptBuf::new();
+    let mut out = PromptBuf::new(track_spans);
     for (i, (k, v)) in args.as_object().unwrap().iter().enumerate() {
         if i > 0 {
             out.push_plain("\n");
@@ -797,8 +862,8 @@ fn encode_arguments_to_dsml_buf(arguments: &Value) -> PromptBuf {
     out
 }
 
-fn render_tool_calls_buf(calls: &[(Value, Value)]) -> PromptBuf {
-    let mut out = PromptBuf::new();
+fn render_tool_calls_buf(calls: &[(Value, Value)], track_spans: bool) -> PromptBuf {
+    let mut out = PromptBuf::new(track_spans);
     out.push_plain("\n\n<");
     out.push_special(DSML);
     out.push_plain(TOOL_CALLS_BLOCK);
@@ -813,7 +878,7 @@ fn render_tool_calls_buf(calls: &[(Value, Value)]) -> PromptBuf {
         out.push_plain(" name=\"");
         out.push_plain(&py_str(name));
         out.push_plain("\">\n");
-        out.push_buf(&encode_arguments_to_dsml_buf(args));
+        out.push_buf(&encode_arguments_to_dsml_buf(args, track_spans));
         out.push_plain("\n</");
         out.push_special(DSML);
         out.push_plain(TOOL_CALL_TAG);
@@ -829,7 +894,7 @@ fn render_tool_calls_buf(calls: &[(Value, Value)]) -> PromptBuf {
 /// The tool-call block of an assistant message, from (name, arguments) pairs in the OpenAI form
 /// (arguments a JSON string or an object): `\n\n<｜DSML｜ calls>...</｜DSML｜ calls>`.
 pub fn render_tool_calls(calls: &[(Value, Value)]) -> String {
-    render_tool_calls_buf(calls).text
+    render_tool_calls_buf(calls, false).text
 }
 
 /// encoding.py find_last_user_index (mid-conversation system messages count as user). Under 1017+ a
@@ -883,7 +948,7 @@ fn render_message(
     let wo_eos = truthy(get(msg, "wo_eos"));
 
     let effort_prompt = render_reasoning_effort(index, mode, effort, enc)?;
-    let mut prompt = PromptBuf::new();
+    let mut prompt = PromptBuf::new(enc == Encoding::V41_1214);
     if index == 0 && (!effort_prompt.is_empty() || r == Some("system")) {
         prompt.push_special(SYSTEM_SP);
     }
@@ -980,7 +1045,7 @@ fn render_message(
             return Err(err("deepseek_v41 merges tool messages into user; please preprocess with merge_tool_messages()"))
         }
         Some("assistant") => {
-            let tc_content = tool_calls.as_ref().map(|tcs| render_tool_calls_buf(tcs));
+            let tc_content = tool_calls.as_ref().map(|tcs| render_tool_calls_buf(tcs, enc == Encoding::V41_1214));
             let summary = or_empty(content);
             let rc = or_empty(get(msg, "reasoning_content"));
             let prev_has_task = index >= 1 && is_task_set(&messages[index - 1]);
@@ -1059,29 +1124,13 @@ fn drop_thinking_messages(messages: &[Value], enc: Encoding) -> Result<Vec<Value
     Ok(out)
 }
 
-/// encoding.py _encode_messages_text. V4.1's merges the tool messages and sorts the results here;
-/// 1017+/1214's gets them merged and sorted (encode_messages).
+/// encoding.py _encode_messages_text. Callers have already merged tool messages, sorted tool
+/// results, and collected images.
 fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]) -> Result<EncodedPrompt, EncodeError> {
     let enc = o.encoding;
-    let (messages, context): (Vec<Value>, Vec<Value>) = if enc == Encoding::V41 {
-        let merged = merge_tool_messages(messages, enc);
-        let mut all: Vec<Value> = context.iter().cloned().chain(merged).collect();
-        sort_tool_results_by_call_order(&mut all);
-        let messages: Vec<Value> = all.split_off(context.len());
-        let context: Vec<Value> = if context.is_empty() {
-            Vec::new()
-        } else {
-            let mut c = merge_tool_messages(context, enc);
-            sort_tool_results_by_call_order(&mut c);
-            c
-        };
-        (messages, context)
-    } else {
-        (messages.to_vec(), context.to_vec())
-    };
     let mut full: Vec<Value> = context.iter().cloned().chain(messages.iter().cloned()).collect();
 
-    let mut prompt = PromptBuf::new();
+    let mut prompt = PromptBuf::new(enc == Encoding::V41_1214);
     if o.add_default_bos_token && context.is_empty() {
         prompt.push_special(BOS);
     }
@@ -1126,11 +1175,28 @@ pub fn encode_messages_prompt(messages: &[Value], o: &EncodeOptions) -> Result<(
         let prompt = encode_messages_text(&processed, o, &context)?;
         return Ok((prompt, images));
     }
-    let context = match o.context {
-        Some(c) if !c.is_empty() => process_image_messages(c)?.0,
-        _ => Vec::new(),
-    };
-    let (processed, images) = process_image_messages(messages)?;
+    // V4.1: merge and sort tool results before extracting images, so image records follow the
+    // final prompt order just like 1017+.
+    let ctx = o.context.unwrap_or(&[]);
+    for m in ctx.iter().chain(messages) {
+        validate_no_image_sp_tokens(m)?;
+    }
+    let mut ctx_owned = ctx.to_vec();
+    let mut messages_owned = messages.to_vec();
+    for m in ctx_owned.iter_mut().chain(messages_owned.iter_mut()) {
+        if get(m, "content").map_or(false, Value::is_array) && get(m, "content_blocks").is_none() {
+            let content = get(m, "content").unwrap().clone();
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("content_blocks".into(), content);
+            }
+        }
+    }
+    let context = merge_tool_messages(&ctx_owned, o.encoding);
+    let mut all: Vec<Value> = context.iter().cloned().chain(merge_tool_messages(&messages_owned, o.encoding)).collect();
+    sort_tool_results_by_call_order(&mut all);
+    let merged = all.split_off(context.len());
+    let context = if all.is_empty() { Vec::new() } else { process_image_messages(&all)?.0 };
+    let (processed, images) = process_image_messages(&merged)?;
     let prompt = encode_messages_text(&processed, o, &context)?;
     Ok((prompt, images))
 }
@@ -1376,14 +1442,18 @@ enum IncPhase {
 struct IncParser {
     phase: IncPhase,
     buf: String,
+    scan: usize,
     after_calls_started: bool,
     calls: usize,
+    incomplete_calls: usize,
     name: String,
     args_json: String,
     param_names: Vec<String>,
     param_prefix: String,
     tools: bool,
     saw_eos: bool,
+    tc_start_newlines: usize,
+    in_invoke_prefix: bool,
 }
 
 enum HeaderParse {
@@ -1392,8 +1462,9 @@ enum HeaderParse {
     Complete(String, String, usize),
 }
 
-fn parse_param_header(buf: &str) -> HeaderParse {
+fn parse_param_header(buf: &str, scan: &mut usize) -> HeaderParse {
     const START: &str = " name=\"";
+    const QUOTE: &str = "\" string=\"";
     let b = buf.as_bytes();
     if b.len() < START.len() {
         return if START.as_bytes().starts_with(b) { HeaderParse::Incomplete } else { HeaderParse::Invalid };
@@ -1402,9 +1473,25 @@ fn parse_param_header(buf: &str) -> HeaderParse {
         return HeaderParse::Invalid;
     }
     let rest = &buf[START.len()..];
-    let Some(q) = rest.find("\" string=\"") else { return HeaderParse::Incomplete };
+    let mut from = (*scan).saturating_sub(START.len()).min(rest.len());
+    while from > 0 && !rest.is_char_boundary(from) {
+        from -= 1;
+    }
+    let Some(rel) = rest[from..].find(QUOTE) else {
+        if buf.len() > 4096 {
+            return HeaderParse::Invalid;
+        }
+        let keep = QUOTE.len().saturating_sub(1);
+        let mut next_scan = buf.len().saturating_sub(keep).max(START.len());
+        while next_scan > START.len() && !buf.is_char_boundary(next_scan) {
+            next_scan -= 1;
+        }
+        *scan = next_scan;
+        return HeaderParse::Incomplete;
+    };
+    let q = from + rel;
     let name = &rest[..q];
-    let after = &rest[q + "\" string=\"".len()..];
+    let after = &rest[q + QUOTE.len()..];
     let flag = if after.starts_with("true") {
         "true"
     } else if after.starts_with("false") {
@@ -1416,12 +1503,23 @@ fn parse_param_header(buf: &str) -> HeaderParse {
     };
     let after_flag = &after[flag.len()..];
     if after_flag.starts_with("\">") {
-        let len = START.len() + q + "\" string=\"".len() + flag.len() + 2;
+        let len = START.len() + q + QUOTE.len() + flag.len() + 2;
         HeaderParse::Complete(name.to_string(), flag.to_string(), len)
     } else if "\">".starts_with(after_flag) {
         HeaderParse::Incomplete
     } else {
         HeaderParse::Invalid
+    }
+}
+
+/// Whether `buf` can still become the ` name="..."` prefix before a parameter or call-end marker.
+fn name_prefix_can_be_valid(buf: &str) -> bool {
+    const PREFIX: &str = "name=\"";
+    let t = buf.trim_start_matches(py_isspace);
+    if t.len() >= PREFIX.len() {
+        t.starts_with(PREFIX)
+    } else {
+        PREFIX.starts_with(t)
     }
 }
 
@@ -1462,18 +1560,23 @@ impl IncParser {
                 IncPhase::Raw
             },
             buf: String::new(),
+            scan: 0,
             after_calls_started: false,
             calls: 0,
+            incomplete_calls: 0,
             name: String::new(),
             args_json: String::new(),
             param_names: Vec::new(),
             param_prefix: String::new(),
             saw_eos: false,
+            tc_start_newlines: 2,
+            in_invoke_prefix: false,
         }
     }
 
     fn consume(&mut self, end: usize) {
         self.buf.drain(..end);
+        self.scan = 0;
     }
 
     fn push_args(&mut self, delta: String, out: &mut Vec<StreamDelta>) {
@@ -1500,6 +1603,7 @@ impl IncParser {
         if !self.has_open_call() {
             return;
         }
+        self.incomplete_calls += 1;
         let suffix = if self.phase == IncPhase::ParamString { "\"}" } else { "}" };
         self.push_args(suffix.into(), out);
         let args = std::mem::take(&mut self.args_json);
@@ -1510,11 +1614,37 @@ impl IncParser {
     }
 
     fn fail(&mut self, out: &mut Vec<StreamDelta>) {
+        let was_prefix = matches!(self.phase, IncPhase::ExpectCall | IncPhase::Name);
+        let in_invoke = self.in_invoke_prefix;
         self.close_open_call(out);
         let raw = std::mem::take(&mut self.buf);
+        self.scan = 0;
         self.phase = IncPhase::Raw;
-        if !raw.is_empty() {
-            out.push(StreamDelta::Content(raw));
+        self.in_invoke_prefix = false;
+        let restored = if was_prefix {
+            if self.calls == 0 {
+                let mut p = "\n".repeat(self.tc_start_newlines);
+                p.push_str(CALLS_PREFIX);
+                if in_invoke {
+                    p.push_str(">\n");
+                    p.push_str(CALL_START);
+                }
+                p.push_str(&raw);
+                p
+            } else if in_invoke {
+                let mut p = String::from("\n");
+                p.push_str(CALL_START);
+                p.push_str(&raw);
+                p
+            } else {
+                raw.strip_prefix('>').unwrap_or(&raw).to_string()
+            }
+        } else {
+            raw
+        };
+        self.tc_start_newlines = 0;
+        if !restored.is_empty() {
+            out.push(StreamDelta::Content(restored));
         }
     }
 
@@ -1529,6 +1659,7 @@ impl IncParser {
                             out.push(StreamDelta::Reasoning(self.buf[..e].to_string()));
                         }
                         self.buf.clear();
+                        self.scan = 0;
                         self.saw_eos = true;
                         self.phase = IncPhase::Done;
                         return;
@@ -1557,6 +1688,7 @@ impl IncParser {
                             out.push(StreamDelta::Content(self.buf[..e].to_string()));
                         }
                         self.buf.clear();
+                        self.scan = 0;
                         self.saw_eos = true;
                         self.phase = IncPhase::Done;
                         return;
@@ -1571,7 +1703,9 @@ impl IncParser {
                         if start > 0 {
                             out.push(StreamDelta::Content(self.buf[..start].to_string()));
                         }
+                        self.tc_start_newlines = stripped;
                         self.consume(t + CALLS_PREFIX.len());
+                        self.in_invoke_prefix = false;
                         self.phase = IncPhase::ExpectCall;
                         continue;
                     }
@@ -1598,9 +1732,11 @@ impl IncParser {
                             }
                             if s == CALLS_END {
                                 self.consume(p + s.len());
+                                self.in_invoke_prefix = false;
                                 self.phase = IncPhase::AfterCalls;
                             } else {
                                 self.consume(p + s.len());
+                                self.in_invoke_prefix = true;
                                 self.phase = IncPhase::Name;
                             }
                         }
@@ -1613,29 +1749,50 @@ impl IncParser {
                         }
                     }
                 }
-                IncPhase::Name => match find_earliest(&self.buf, &[PARAM_START, CALL_END]) {
-                    Some((p, s)) => {
-                        let Some(name) = match_tool_name(&self.buf[..p]) else {
-                            self.fail(out);
-                            continue;
-                        };
-                        self.name = name;
-                        self.args_json.clear();
-                        self.param_names.clear();
-                        out.push(StreamDelta::ToolCallStart { index: self.calls, name: self.name.clone() });
-                        self.push_args("{".into(), out);
-                        if s == PARAM_START {
-                            self.consume(p + s.len());
-                            self.phase = IncPhase::ParamHeader;
-                        } else {
-                            self.finish_call(out);
-                            self.consume(p + s.len());
-                            self.phase = IncPhase::ExpectCall;
+                IncPhase::Name => {
+                    if self.buf.len() > 4096 || !name_prefix_can_be_valid(&self.buf) {
+                        self.fail(out);
+                        continue;
+                    }
+                    let mut scan_start = self.scan.min(self.buf.len());
+                    while scan_start > 0 && !self.buf.is_char_boundary(scan_start) {
+                        scan_start -= 1;
+                    }
+                    let stops = [PARAM_START, CALL_END];
+                    match find_earliest(&self.buf[scan_start..], &stops) {
+                        Some((rel, s)) => {
+                            let p = scan_start + rel;
+                            let Some(name) = match_tool_name(&self.buf[..p]) else {
+                                self.fail(out);
+                                continue;
+                            };
+                            self.name = name;
+                            self.args_json.clear();
+                            self.param_names.clear();
+                            self.in_invoke_prefix = false;
+                            out.push(StreamDelta::ToolCallStart { index: self.calls, name: self.name.clone() });
+                            self.push_args("{".into(), out);
+                            if s == PARAM_START {
+                                self.consume(p + s.len());
+                                self.phase = IncPhase::ParamHeader;
+                            } else {
+                                self.finish_call(out);
+                                self.consume(p + s.len());
+                                self.phase = IncPhase::ExpectCall;
+                            }
+                        }
+                        None => {
+                            let longest = stops.iter().map(|s| s.len()).max().unwrap_or(1);
+                            let mut next_scan = self.buf.len().saturating_sub(longest.saturating_sub(1));
+                            while next_scan > 0 && !self.buf.is_char_boundary(next_scan) {
+                                next_scan -= 1;
+                            }
+                            self.scan = next_scan;
+                            return;
                         }
                     }
-                    None => return,
-                },
-                IncPhase::ParamHeader => match parse_param_header(&self.buf) {
+                }
+                IncPhase::ParamHeader => match parse_param_header(&self.buf, &mut self.scan) {
                     HeaderParse::Complete(name, flag, len) => {
                         if self.param_names.iter().any(|k| *k == name) {
                             self.fail(out);
@@ -1683,13 +1840,19 @@ impl IncParser {
                     if at_end {
                         // Never leak a partial PARAM_CLOSE suffix into the argument value.
                         self.buf.clear();
+                        self.scan = 0;
                     } else {
                         self.consume(n);
                     }
                     return;
                 }
                 IncPhase::ParamRaw => {
-                    if let Some(p) = self.buf.find(PARAM_CLOSE) {
+                    let mut start = self.scan.min(self.buf.len());
+                    while start > 0 && !self.buf.is_char_boundary(start) {
+                        start -= 1;
+                    }
+                    if let Some(rel) = self.buf[start..].find(PARAM_CLOSE) {
+                        let p = start + rel;
                         let value = normalize_arg_value(&self.buf[..p]);
                         let delta = format!("{}{}", self.param_prefix, value);
                         self.push_args(delta, out);
@@ -1697,6 +1860,12 @@ impl IncParser {
                         self.phase = IncPhase::AfterParam;
                         continue;
                     }
+                    let keep = PARAM_CLOSE.len().saturating_sub(1);
+                    let mut next_scan = self.buf.len().saturating_sub(keep);
+                    while next_scan > 0 && !self.buf.is_char_boundary(next_scan) {
+                        next_scan -= 1;
+                    }
+                    self.scan = next_scan;
                     return;
                 }
                 IncPhase::AfterParam => {
@@ -1732,6 +1901,7 @@ impl IncParser {
                             self.after_calls_started = true;
                         }
                         self.buf.clear();
+                        self.scan = 0;
                         self.saw_eos = true;
                         self.phase = IncPhase::Done;
                         return;
@@ -1751,6 +1921,7 @@ impl IncParser {
                 }
                 IncPhase::Done => {
                     self.buf.clear();
+                    self.scan = 0;
                     return;
                 }
             }
@@ -1761,6 +1932,8 @@ impl IncParser {
         self.advance(out, true);
         self.close_open_call(out);
         let rest = std::mem::take(&mut self.buf);
+        self.scan = 0;
+        self.in_invoke_prefix = false;
         match self.phase {
             IncPhase::Reasoning if !rest.is_empty() => out.push(StreamDelta::Reasoning(rest)),
             IncPhase::Content | IncPhase::Raw if !rest.is_empty() => out.push(StreamDelta::Content(rest)),
@@ -1825,6 +1998,35 @@ impl StreamParser {
 
     pub fn tool_calls_seen(&self) -> usize {
         self.calls
+    }
+
+    /// Whether the incremental stream API force-closed an in-flight tool call at EOF or after a
+    /// malformed parameter. Such calls are reported with `incomplete: true` and do not increment
+    /// `tool_calls_seen()`.
+    pub fn had_incomplete_call(&self) -> bool {
+        self.inc.incomplete_calls > 0
+    }
+
+    /// Classic parser phase: currently emitting reasoning.
+    pub fn in_reasoning_classic(&self) -> bool {
+        self.phase == Phase::Reasoning
+    }
+
+    /// Classic parser phase: emitting content (including raw fallback and post-call text once started).
+    pub fn in_content_classic(&self) -> bool {
+        matches!(self.phase, Phase::Content | Phase::Raw | Phase::AfterCalls)
+            && (self.phase != Phase::AfterCalls || self.after_calls_started)
+    }
+
+    /// Incremental parser phase: currently emitting reasoning.
+    pub fn in_reasoning_stream(&self) -> bool {
+        self.inc.phase == IncPhase::Reasoning
+    }
+
+    /// Incremental parser phase: emitting content (including raw fallback and post-call text once started).
+    pub fn in_content_stream(&self) -> bool {
+        matches!(self.inc.phase, IncPhase::Content | IncPhase::Raw | IncPhase::AfterCalls)
+            && (self.inc.phase != IncPhase::AfterCalls || self.inc.after_calls_started)
     }
 
     pub fn push(&mut self, text: &str, out: &mut Vec<Delta>) {
@@ -2481,6 +2683,208 @@ mod tests {
         p2.finish_stream(&mut out2);
         assert_eq!(p2.tool_calls_seen(), 0, "failed call must not bump tool_calls_seen");
         assert!(out2.iter().any(|d| matches!(d, StreamDelta::ToolCallDone { incomplete: true, .. })));
+    }
+
+    #[test]
+    fn push_assistant_is_linear_and_marks_exact_grounding_spans_1214() {
+        use std::time::{Duration, Instant};
+        let tok = GROUNDING_TOKENS[7];
+        let content = tok.repeat(10_000);
+        let msgs = vec![
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": content}),
+        ];
+        let mut o = EncodeOptions::new(ThinkingMode::Chat);
+        o.encoding = Encoding::V41_1214;
+        let started = Instant::now();
+        let (ep, _) = encode_messages_prompt(&msgs, &o).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(50), "1214 grounding scan took {elapsed:?}");
+        let base = ep.text.find(&content).expect("assistant content present");
+        let end = base + content.len();
+        let inside: Vec<(usize, usize)> = ep
+            .special_spans
+            .as_ref()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|&(a, b)| a >= base && b <= end)
+            .collect();
+        assert_eq!(inside.len(), 10_000);
+        for (i, &(a, b)) in inside.iter().enumerate() {
+            let want_a = base + i * tok.len();
+            assert_eq!((a, b), (want_a, want_a + tok.len()));
+        }
+        // Other encodings never need grounding spans and skip scanning entirely.
+        for enc in [Encoding::V41, Encoding::V41_1017] {
+            o.encoding = enc;
+            let (ep, _) = encode_messages_prompt(&msgs, &o).unwrap();
+            assert!(ep.special_spans.is_none(), "{enc:?} should not produce spans");
+        }
+        let mut buf = PromptBuf::new(false);
+        buf.push_assistant(&content);
+        assert!(buf.spans.is_empty());
+    }
+
+    #[test]
+    fn inc_parser_param_raw_scans_large_json_linearly() {
+        use std::time::{Duration, Instant};
+        let value = format!("[{}]", vec!["1"; 50_000].join(","));
+        assert!(value.len() >= 100_000);
+        let text = format!(
+            "{CALLS_PREFIX}>\n{CALL_START} name=\"f\">\n{PARAM_START} name=\"a\" string=\"false\">{value}{PARAM_CLOSE}>\n{CALL_END}>\n{CALLS_END}{EOS}"
+        );
+        let mut p = StreamParser::new(ThinkingMode::Chat);
+        let mut out = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        let started = Instant::now();
+        for chunk in chars.chunks(17) {
+            p.push_stream(&chunk.iter().collect::<String>(), &mut out);
+        }
+        p.finish_stream(&mut out);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(1000), "ParamRaw scan took {elapsed:?}");
+        assert_eq!(p.tool_calls_seen(), 1);
+        assert!(!p.had_incomplete_call());
+        let done = out
+            .iter()
+            .rev()
+            .find_map(|d| match d {
+                StreamDelta::ToolCallDone { args, incomplete, .. } => Some((args.clone(), *incomplete)),
+                _ => None,
+            })
+            .expect("tool call done");
+        assert!(!done.1);
+        let parsed: Value = serde_json::from_str(&done.0).unwrap();
+        let arr = parsed["a"].as_array().expect("array arg");
+        assert_eq!(arr.len(), 50_000);
+        assert_eq!(arr[0], json!(1));
+        assert_eq!(arr[49_999], json!(1));
+    }
+
+    #[test]
+    fn stream_parser_reports_incomplete_call_after_completed_call() {
+        let complete = format!(
+            "{CALLS_PREFIX}>\n{CALL_START} name=\"a\">\n{PARAM_START} name=\"x\" string=\"false\">1{PARAM_CLOSE}>\n{CALL_END}>\n"
+        );
+        let truncated = format!("{complete}{CALL_START} name=\"b\">\n{PARAM_START} name=\"y\" string=\"true\">abc");
+        let mut p = StreamParser::new(ThinkingMode::Chat);
+        let mut out = Vec::new();
+        p.push_stream(&truncated, &mut out);
+        p.finish_stream(&mut out);
+        assert_eq!(p.tool_calls_seen(), 1);
+        assert!(p.had_incomplete_call());
+        let done: Vec<_> = out
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::ToolCallDone { index, incomplete, .. } => Some((*index, *incomplete)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(done, vec![(0, false), (1, true)]);
+
+        let failed = format!(
+            "{complete}{CALL_START} name=\"b\">\n{PARAM_START} name=\"y\" string=\"false\">2{PARAM_CLOSE}>BROKEN"
+        );
+        let mut p = StreamParser::new(ThinkingMode::Chat);
+        let mut out = Vec::new();
+        p.push_stream(&failed, &mut out);
+        p.finish_stream(&mut out);
+        assert_eq!(p.tool_calls_seen(), 1);
+        assert!(p.had_incomplete_call());
+        assert!(out.iter().any(|d| matches!(d, StreamDelta::ToolCallDone { index: 1, incomplete: true, .. })));
+        assert!(out.iter().any(|d| matches!(d, StreamDelta::Content(s) if s.contains("BROKEN"))));
+
+        let clean = format!(
+            "{complete}{CALL_START} name=\"b\">\n{PARAM_START} name=\"y\" string=\"false\">2{PARAM_CLOSE}>\n{CALL_END}>\n{CALLS_END}{EOS}"
+        );
+        let mut p = StreamParser::new(ThinkingMode::Chat);
+        let mut out = Vec::new();
+        p.push_stream(&clean, &mut out);
+        p.finish_stream(&mut out);
+        assert_eq!(p.tool_calls_seen(), 2);
+        assert!(!p.had_incomplete_call());
+    }
+
+    #[test]
+    fn normalize_arg_value_preserves_python_literals_inside_strings_and_keys() {
+        let raw = r#"{"True Story": "FalseAlarm", "isNone": [True, False, None], "NoneKey": "True"}"#;
+        let out = normalize_arg_value(raw);
+        let v: Value = serde_json::from_str(&out).expect("normalized arg must be valid JSON");
+        assert_eq!(v["True Story"], json!("FalseAlarm"));
+        assert_eq!(v["isNone"], json!([true, false, null]));
+        assert_eq!(v["NoneKey"], json!("True"));
+        let escaped = r#"{"escaped": "say \"True\"", "v": True}"#;
+        let ev: Value = serde_json::from_str(&normalize_arg_value(escaped)).unwrap();
+        assert_eq!(ev["escaped"], json!("say \"True\""));
+        assert_eq!(ev["v"], json!(true));
+        assert_eq!(normalize_arg_value("True"), "true");
+        assert_eq!(normalize_arg_value("False"), "false");
+        assert_eq!(normalize_arg_value("None"), "null");
+        assert_eq!(normalize_arg_value("TrueAlarm"), serde_json::to_string("TrueAlarm").unwrap());
+    }
+
+    #[test]
+    fn inc_parser_fail_in_name_preserves_consumed_prefix() {
+        let text = format!("hi\n\n{CALLS_PREFIX}>\n{CALL_START} BAD");
+        let mut p = StreamParser::new(ThinkingMode::Chat);
+        let mut out = Vec::new();
+        p.push_stream(&text, &mut out);
+        p.finish_stream(&mut out);
+        let content: String = out
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content, text, "fail in Name must preserve consumed prefix");
+        assert_eq!(p.tool_calls_seen(), 0);
+        assert!(!p.had_incomplete_call());
+        assert!(!out.iter().any(|d| matches!(d, StreamDelta::ToolCallStart { .. })));
+
+        let text2 = format!(
+            "{CALLS_PREFIX}>\n{CALL_START} name=\"f\"{PARAM_START} name=\"x\" string=\"false\">1{PARAM_CLOSE}>"
+        );
+        let mut p2 = StreamParser::new(ThinkingMode::Chat);
+        let mut out2 = Vec::new();
+        p2.push_stream(&text2, &mut out2);
+        p2.finish_stream(&mut out2);
+        let content2: String = out2
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content2, text2, "fail in Name after marker must preserve consumed prefix");
+        assert_eq!(p2.tool_calls_seen(), 0);
+        assert!(!out2.iter().any(|d| matches!(d, StreamDelta::ToolCallStart { .. })));
+    }
+
+    #[test]
+    fn v41_images_follow_sorted_tool_result_order() {
+        let msgs = vec![
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "a", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "b", "function": {"name": "f", "arguments": "{}"}}
+            ]}),
+            json!({"role": "user", "content_blocks": [
+                {"type": "tool_result", "tool_use_id": "b", "content": [
+                    {"type": "text", "text": "B"},
+                    {"type": "image_url", "image_url": {"url": "http://b"}}
+                ]},
+                {"type": "tool_result", "tool_use_id": "a", "content": [
+                    {"type": "text", "text": "A"},
+                    {"type": "image_url", "image_url": {"url": "http://a"}}
+                ]}
+            ]})
+        ];
+        let o = EncodeOptions::new(ThinkingMode::Chat);
+        let (_, images) = encode_messages_prompt(&msgs, &o).unwrap();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0]["url"], json!("http://a"));
+        assert_eq!(images[1]["url"], json!("http://b"));
     }
 
 }

@@ -8,6 +8,8 @@ pub const VERSION: u32 = 1;
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
 /// Up to 100 image spans, plus room for a 1M-token prompt and framing.
 pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
+/// Cap for frames the engine sends to the front-end (HELLO, TOKENS, DONE): 16 MiB.
+pub const MAX_ENGINE_FRAME: usize = 16 << 20;
 
 /// A SUBMIT's fields before stop_ids[] (docs/protocol.md).
 const SUBMIT_FIXED: usize = 72;
@@ -178,21 +180,23 @@ impl W {
         }
         self
     }
-    fn finish(mut self) -> Vec<u8> {
+    fn try_finish(mut self) -> Result<Vec<u8>, String> {
         let size = self.0.len() - 8;
-        assert!(size <= MAX_FRAME, "frame of {size} bytes exceeds MAX_FRAME");
+        if size > MAX_FRAME {
+            return Err(format!("frame of {size} bytes exceeds MAX_FRAME"));
+        }
         self.0[..4].copy_from_slice(&(size as u32).to_le_bytes());
-        self.0
+        Ok(self.0)
     }
 }
 
 impl Frame {
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn try_encode(&self) -> Result<Vec<u8>, String> {
         match self {
             Frame::Hello { version } => {
                 let mut w = W::new(T_HELLO);
                 w.u32(*version).u32(0);
-                w.finish()
+                w.try_finish()
             }
             Frame::Submit(s) => {
                 let mut w = W::new(T_SUBMIT);
@@ -213,24 +217,24 @@ impl Frame {
                         w.0.extend_from_slice(img);
                     }
                 }
-                w.finish()
+                w.try_finish()
             }
             Frame::Cancel { req_id } => {
                 let mut w = W::new(T_CANCEL);
                 w.u64(*req_id);
-                w.finish()
+                w.try_finish()
             }
             Frame::Release { session_id } => {
                 let mut w = W::new(T_RELEASE);
                 w.u64(*session_id);
-                w.finish()
+                w.try_finish()
             }
             Frame::HelloEngine(h) => {
                 let mut w = W::new(T_HELLO_ENGINE);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
-                w.finish()
+                w.try_finish()
             }
             Frame::Tokens(t) => {
                 let mut w = W::new(T_TOKENS);
@@ -246,16 +250,20 @@ impl Frame {
                         w.u32(*id).f32(*lp);
                     }
                 }
-                w.finish()
+                w.try_finish()
             }
             Frame::Done(d) => {
                 let mut w = W::new(T_DONE);
                 w.u64(d.req_id).u32(d.reason as u32).u32(d.prompt_tokens).u32(d.cached_tokens).u32(d.completion_tokens);
                 w.u64(d.queue_us).u64(d.prefill_us).u64(d.decode_us).u32(d.error.len() as u32).u32(0);
                 w.0.extend_from_slice(d.error.as_bytes());
-                w.finish()
+                w.try_finish()
             }
         }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("frame exceeds MAX_FRAME")
     }
 
     /// Decode one frame's payload. `n_top` is the request's n_top_logprobs, needed to size the
@@ -407,6 +415,11 @@ impl<'a> R<'a> {
 
 /// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
 pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+    read_frame_limited(rd, MAX_FRAME).await
+}
+
+/// Read one frame with an explicit payload cap.
+pub async fn read_frame_limited<Rd: AsyncRead + Unpin>(rd: &mut Rd, max_frame: usize) -> std::io::Result<Option<(u16, Vec<u8>)>> {
     let mut h = [0u8; 8];
     loop {
         match rd.read(&mut h[..1]).await {
@@ -420,8 +433,8 @@ pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<O
     rd.read_exact(&mut h[1..]).await?;
     let size = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     let ty = u16::from_le_bytes(h[4..6].try_into().unwrap());
-    if size > MAX_FRAME {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
+    if size > max_frame {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes exceeds {max_frame}")));
     }
     let mut p = vec![0u8; size];
     rd.read_exact(&mut p).await?;
@@ -576,7 +589,7 @@ mod tests {
         let bytes = {
             let mut w = W::new(T_RELEASE);
             w.u64(7);
-            w.finish()
+            w.try_finish().unwrap()
         };
         let mut s: &[u8] = &bytes;
         let (ty, p) = read_frame(&mut s).await.unwrap().unwrap();
