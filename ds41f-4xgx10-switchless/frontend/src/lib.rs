@@ -1,11 +1,14 @@
 //! dsgb10 front-end: tokeniser, chat encoding, OpenAI-compatible server and the rank-0 protocol.
 
+pub mod anthropic;
+pub mod completions;
 pub mod encoding;
 pub mod engine;
 pub mod gate;
 pub mod guard;
 pub mod mock;
 pub mod protocol;
+pub mod responses;
 pub mod pyjson;
 pub mod server;
 pub mod session;

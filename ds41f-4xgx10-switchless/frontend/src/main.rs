@@ -13,12 +13,13 @@ fn usage() -> ! {
       --engine-socket PATH      /tmp/dsgb10-engine.sock
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
       --model-name NAME         deepseek-v4.1-flash-uncensored
+      --glp-model-name NAME     optional second model name that selects GLP (e.g. deepseek-v4.1-flash-glp)
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
       --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default),
                                 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, reasoning kept across
-                                tool calls), or 1214 (DeepSeek-V4.1-Flash-1214's: 1017 + literal-span
-                                tokenization preventing user/tool control-token spoofing)
+                                a turn's tool calls), or 1214 (DeepSeek-V4.1-Flash-1214's: 1017 plus
+                                tokenize_prompt control-token boundaries preventing special-token injection)
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it
@@ -50,6 +51,8 @@ fn usage() -> ! {
                                 together: 80000 (two full requests). A request with images that does
                                 not fit is answered 429 with Retry-After: 5 at once; text requests are
                                 never counted. Not below --max-image-rows
+      --max-sessions N          the most sessions kept in the session table: 2048
+      --max-cache-tokens N      the most prompt tokens kept in the session table: 134217728
   dsfront admin --socket PATH <command>               one command to a server's admin socket; prints
                                                       the answer (docs/engine.md, \"Launch and stop\")
   dsfront mock-engine [options]                       a rank-0 stand-in (docs/protocol.md)
@@ -126,7 +129,7 @@ fn serve(args: &[String]) {
     }
     let cfg = ServerConfig {
         model_name: opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash-uncensored".into()),
-        loop_alias: args.iter().any(|a| a == "--loop-alias"),
+        glp_model_name: opt(args, "--glp-model-name"),
         api_key,
         max_tokens_cap: parse_opt(args, "--max-tokens", 32768u32),
         prediction: args.iter().any(|a| a == "--prediction"),
@@ -136,9 +139,6 @@ fn serve(args: &[String]) {
         default_thinking: default_thinking(args),
         default_temperature: parse_opt(args, "--temperature", 1.0f32),
         default_top_p: parse_opt(args, "--top-p", 0.95f32),
-        thinking_budget: parse_opt(args, "--thinking-budget", 0u32),
-        thinking_reserve: parse_opt(args, "--thinking-reserve", 0u32),
-        thinking_reserve_min: parse_opt(args, "--thinking-reserve-min", 2048u32),
         loop_guard: if args.iter().any(|a| a == "--no-loop-guard") { None } else { Some(Default::default()) },
         tokenize_threads: parse_opt(args, "--tokenize-threads", 8usize).max(1),
         dump_dir: opt(args, "--dump-dir").map(Into::into),
@@ -147,6 +147,8 @@ fn serve(args: &[String]) {
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
         max_image_rows_in_flight: max_image_rows_in_flight(args),
+        max_sessions: parse_opt(args, "--max-sessions", 2048usize),
+        max_cache_tokens: parse_opt(args, "--max-cache-tokens", 128usize << 20),
     };
     let admin = opt(args, "--admin-socket");
     let table = opt(args, "--table-file").map(std::path::PathBuf::from);
@@ -169,12 +171,10 @@ fn serve(args: &[String]) {
                 }
             });
         }
-        // every address bound before any is served: one that cannot be bound stops the start.
-        // Use an explicit 4096 SYN backlog (capped by kernel somaxconn) so 256..10,000-client bursts
-        // never hit the default 128-entry listen queue / 1 s Linux SYN retransmit cliff.
+        // every address bound before any is served: one that cannot be bound stops the start
         let mut listeners = Vec::new();
-        for &a in &listen {
-            listeners.push(bind_tcp_listener(a, 4096).unwrap_or_else(|e| {
+        for a in &listen {
+            listeners.push(tokio::net::TcpListener::bind(a).await.unwrap_or_else(|e| {
                 eprintln!("cannot listen on {a}: {e}");
                 std::process::exit(1)
             }));
@@ -208,17 +208,6 @@ fn serve(args: &[String]) {
             eprintln!("{}", saver.save_sessions(t, table_age_s));
         }
     });
-}
-
-/// Bind a TCP listener with a high SYN backlog (for 256..10,000-client concurrent bursts).
-fn bind_tcp_listener(addr: std::net::SocketAddr, backlog: u32) -> std::io::Result<tokio::net::TcpListener> {
-    let sock = match addr {
-        std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
-        std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
-    };
-    sock.set_reuseaddr(true)?;
-    sock.bind(addr)?;
-    sock.listen(backlog)
 }
 
 /// 0.0.0.0, ::, and :: with 0.0.0.0 mapped into it: every address of the box
@@ -415,7 +404,7 @@ fn tokcheck(args: &[String]) {
 
 /// Compare encoding.rs with encoding.py's output (tools/gen_encoding_cases.py).
 fn enccheck(args: &[String]) {
-    use dsfront::encoding::{encode_messages_prompt, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
+    use dsfront::encoding::{encode_messages, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
     use serde_json::Value;
     let path = args.get(2).unwrap_or_else(|| usage());
     let f = std::fs::File::open(path).unwrap_or_else(|e| {
@@ -423,7 +412,6 @@ fn enccheck(args: &[String]) {
         std::process::exit(1)
     });
     let enc = encoding_opt(args);
-    let tok = opt(args, "--tokenizer").map(|tp| dsfront::tokenizer::Tokenizer::from_file(&tp).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1); }));
     let (mut n_enc, mut n_parse, mut n_stream, mut bad) = (0usize, 0usize, 0usize, 0usize);
     let mut rng = 0x9E3779B97F4A7C15u64;
     let mut report = |name: &str, what: String| {
@@ -449,35 +437,20 @@ fn enccheck(args: &[String]) {
                 o.add_default_bos_token = c["add_bos"].as_bool().unwrap();
                 o.reasoning_effort = c.get("reasoning_effort");
                 o.encoding = enc;
-                let got = encode_messages_prompt(&msgs, &o);
+                let got = encode_messages(&msgs, &o);
                 match (got, c.get("prompt")) {
-                    (Ok((pb, imgs)), Some(Value::String(want))) => {
-                        let p = &pb.text;
-                        if p != want {
+                    (Ok((p, imgs)), Some(Value::String(want))) => {
+                        if &p != want {
                             let k = p.chars().zip(want.chars()).position(|(a, b)| a != b).unwrap_or(p.len().min(want.len()));
                             let at = |s: &str| s.chars().skip(k.saturating_sub(20)).take(60).collect::<String>();
-                            report(&name, format!("prompt differs at char {k}:\n  want {:?}\n  got  {:?}", at(want), at(p)));
+                            report(&name, format!("prompt differs at char {k}:\n  want {:?}\n  got  {:?}", at(want), at(&p)));
                         } else if Value::Array(imgs) != c["images"] {
                             report(&name, "image records differ".into());
-                        } else if let (Some(t), Some(want_ids)) = (&tok, c.get("ids").and_then(Value::as_array)) {
-                            let want_u32: Vec<u32> = want_ids.iter().map(|x| x.as_u64().unwrap() as u32).collect();
-                            let got_ids = if enc.uses_special_spans() {
-                                t.encode_with_spans(p, &pb.special_spans, 1).unwrap()
-                            } else {
-                                t.encode(p)
-                            };
-                            if got_ids != want_u32 {
-                                let k = got_ids.iter().zip(&want_u32).position(|(a, b)| a != b).unwrap_or(got_ids.len().min(want_u32.len()));
-                                report(&name, format!("token ids differ at idx {k} (got len {} vs want {}): got={:?} want={:?}",
-                                    got_ids.len(), want_u32.len(),
-                                    &got_ids[k.saturating_sub(3)..(k+5).min(got_ids.len())],
-                                    &want_u32[k.saturating_sub(3)..(k+5).min(want_u32.len())]));
-                            }
                         }
                     }
                     (Err(e), Some(Value::String(_))) => report(&name, format!("port raised {e:?}, encoding.py did not")),
-                    (Ok((pb, _)), None) => {
-                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], pb.text.chars().take(80).collect::<String>()))
+                    (Ok((p, _)), None) => {
+                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], p.chars().take(80).collect::<String>()))
                     }
                     _ => {}
                 }
@@ -531,15 +504,14 @@ fn enccheck(args: &[String]) {
                 p.finish(&mut out);
                 if let Ok(m) = got {
                     n_stream += 1;
-                    let (mut r, mut ct) = (String::new(), String::new());
-                    for d in &out {
+                    let (mut r, mut ct, mut calls) = (String::new(), String::new(), Vec::new());
+                    for d in out {
                         match d {
-                            Delta::Reasoning(s) => r.push_str(s),
-                            Delta::Content(s) => ct.push_str(s),
-                            _ => {}
+                            Delta::Reasoning(s) => r.push_str(&s),
+                            Delta::Content(s) => ct.push_str(&s),
+                            Delta::ToolCall(_, n, a) => calls.push((n, a)),
                         }
                     }
-                    let calls = dsfront::encoding::collect_tool_calls(&out);
                     if r != m.reasoning_content || ct != m.content || calls != m.tool_calls {
                         report(&name, format!("stream differs: reasoning {r:?} content {ct:?} calls {calls:?}\n  want {m:?}"));
                     }
@@ -609,14 +581,5 @@ mod tests {
         assert!(!default_thinking(&args("dsfront serve --no-thinking")));
         assert!(!default_thinking(&args("dsfront serve --thinking --no-thinking")), "the later flag wins");
         assert!(default_thinking(&args("dsfront serve --no-thinking --model-name m --thinking")));
-    }
-
-    #[test]
-    fn high_backlog_tcp_listener_binds() {
-        let rt = super::runtime();
-        rt.block_on(async {
-            let l = super::bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 4096).unwrap();
-            assert_ne!(l.local_addr().unwrap().port(), 0);
-        });
     }
 }

@@ -1,6 +1,6 @@
 //! Video content parts become timestamped image parts before the normal chat encoding.
 use crate::vision::{exchange, MAX_IMAGES};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::time::Duration;
 
 fn is_video(p: &Value) -> bool {
@@ -11,29 +11,75 @@ fn invalid(msg: &str) -> String {
     format!("cannot read the video: {msg}")
 }
 
+/// The most videos one request may forward to the encoder.
+const MAX_VIDEOS: usize = 8;
+
+/// A video part sanitised to the four keys the encoder understands. Everything else a client sends
+/// (paths, headers, local filenames, ...) is dropped here, before it can reach the fetch path.
 fn record(p: &Value) -> Result<Value, String> {
     let source = p.get("video_url").or_else(|| p.get("video")).unwrap_or(p);
-    let mut r = match source {
-        Value::String(s) if !s.is_empty() => json!({"url": s}),
-        Value::Object(_) => source.clone(),
+    let obj = match source {
+        Value::String(s) => return sanitized(None, Some(s.clone()), None, p),
+        Value::Object(o) => o,
         _ => return Err(invalid("video_url must contain a URL or a source object")),
     };
-    if !["url", "data", "source"].iter().any(|k| r.get(*k).is_some()) {
+    let nested = obj.get("source").and_then(Value::as_object);
+    let pick = |key: &str| obj.get(key).or_else(|| nested.and_then(|n| n.get(key)));
+    let mut url = None;
+    let mut data = None;
+    if let Some(v) = pick("url").filter(|v| !v.is_null()) {
+        let Some(s) = v.as_str() else { return Err(invalid("video URL must be a string")) };
+        url = Some(s.to_string());
+    }
+    if let Some(v) = pick("data").filter(|v| !v.is_null()) {
+        let Some(s) = v.as_str() else { return Err(invalid("video data must be base64 text")) };
+        data = Some(s.to_string());
+    }
+    sanitized(Some(obj), url, data, p)
+}
+
+fn sanitized(obj: Option<&Map<String, Value>>, url: Option<String>, data: Option<String>, p: &Value) -> Result<Value, String> {
+    let url = match url {
+        Some(s) if s.is_empty() => return Err(invalid("video URL must not be empty")),
+        Some(s) if !(s.starts_with("data:") || s.starts_with("http://") || s.starts_with("https://")) => {
+            return Err(invalid("video URL must be a data: URL or http(s)"));
+        }
+        other => other,
+    };
+    let data = match data {
+        Some(s) if s.is_empty() => return Err(invalid("video data must not be empty")),
+        other => other,
+    };
+    if url.is_none() && data.is_none() {
         return Err(invalid("video part needs a URL or base64 data"));
     }
-    if let Some(n) = r.get("max_frames").or_else(|| p.get("max_frames")).cloned() {
+    let mut r = Map::new();
+    if let Some(u) = url {
+        r.insert("url".into(), json!(u));
+    }
+    if let Some(d) = data {
+        r.insert("data".into(), json!(d));
+    }
+    if let Some(n) = obj.and_then(|o| o.get("max_frames")).or_else(|| p.get("max_frames")).filter(|v| !v.is_null()) {
         if !n.as_u64().map_or(false, |n| (1..=MAX_IMAGES as u64).contains(&n)) {
             return Err(invalid("max_frames must be an integer between 1 and 100"));
         }
-        r["max_frames"] = n;
+        r.insert("max_frames".into(), n.clone());
     }
-    Ok(r)
+    if let Some(d) = obj.and_then(|o| o.get("detail")).or_else(|| p.get("detail")).filter(|v| !v.is_null()) {
+        let Some(s) = d.as_str() else { return Err(invalid("detail must be a string")) };
+        r.insert("detail".into(), json!(s));
+    }
+    Ok(Value::Object(r))
 }
 
 fn collect(content: &Value, videos: &mut Vec<Value>, images: &mut usize) -> Result<(), String> {
     if let Some(parts) = content.as_array() {
         for p in parts {
             if is_video(p) {
+                if videos.len() >= MAX_VIDEOS {
+                    return Err(invalid("at most 8 videos per request"));
+                }
                 videos.push(record(p)?);
             } else if matches!(p.get("type").and_then(Value::as_str), Some("image" | "image_url")) {
                 *images += 1;
@@ -110,7 +156,7 @@ pub async fn expand(req: &mut Value, addr: Option<&str>) -> Result<(), String> {
     if videos.len() > budget {
         return Err(invalid("at most 100 images and video frames combined per request"));
     }
-    let timeout = Duration::from_secs(90 + 80 * videos.len() as u64);
+    let timeout = Duration::from_secs((90 + 80 * videos.len() as u64).min(300));
     let (reply, _) = exchange(addr, &json!({"videos": videos, "frame_budget": budget}), timeout, 0).await?;
     let mut parts = replacements(&reply, videos.len(), budget)?.into_iter();
     for m in req["messages"].as_array_mut().unwrap() {
@@ -131,6 +177,21 @@ mod tests {
             assert!(record(&json!({"type":"video_url","video_url":{"url":"x","max_frames":n}})).is_err());
         }
         assert!(record(&json!({"type":"video_url"})).is_err());
+        // only the encoder's safe keys survive; arbitrary client keys are dropped
+        let r = record(&json!({"type":"video_url","video_url":{
+            "url":"https://example.com/a.mp4","path":"/etc/passwd","headers":{"Authorization":"x"},
+            "source":{"url":"http://evil","path":"/etc/shadow"},"max_frames":2,"detail":"low"
+        }}))
+        .unwrap();
+        let o = r.as_object().unwrap();
+        assert!(o.keys().all(|k| ["url", "data", "max_frames", "detail"].contains(&k.as_str())), "{r}");
+        assert_eq!(r["url"], "https://example.com/a.mp4");
+        assert_eq!(r["max_frames"], 2);
+        assert_eq!(r["detail"], "low");
+        assert!(r.get("path").is_none() && r.get("headers").is_none() && r.get("source").is_none());
+        // an empty or unsupported URL is refused, not forwarded
+        assert!(record(&json!({"type":"video_url","video_url":{"url":""}})).is_err());
+        assert!(record(&json!({"type":"video_url","video_url":{"url":"file:///etc/passwd"}})).is_err());
     }
 
     #[test]

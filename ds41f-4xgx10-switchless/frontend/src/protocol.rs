@@ -29,9 +29,9 @@ pub const FLAG_IMAGES: u32 = 8;
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
 pub const FLAG_PREDICTION: u32 = 16;
-/// Wave 11: force exact sampling (disable RELAX_P) for structured JSON response_format requests.
 pub const FLAG_EXACT: u32 = 32;
 pub const FLAG_LOOP: u32 = 64;
+pub const FLAG_GLP: u32 = 128;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -91,8 +91,9 @@ impl Submit {
             let start = u32::from_le_bytes(t[..4].try_into().unwrap());
             let rows = u32::from_le_bytes(t[4..8].try_into().unwrap());
             let hash = u64::from_le_bytes(t[8..].try_into().unwrap());
-            let (a, b) = (start as usize, start as usize + rows as usize);
-            if a < end || b > self.prompt.len() || self.prompt[a..b].iter().any(|&id| id != crate::vision::IMAGE_TOKEN_ID) {
+            let (a, b) = (start as usize, (start as usize).checked_add(rows as usize).ok_or("image span overflows")?);
+            // rank 0 requires start + rows < prompt.len(): the image-end token follows every span.
+            if rows == 0 || a < end || b >= self.prompt.len() || self.prompt[a..b].iter().any(|&id| id != crate::vision::IMAGE_TOKEN_ID) {
                 return Err(format!("image span {start}+{rows} is not on image placeholders of the prompt"));
             }
             end = b;
@@ -151,8 +152,8 @@ pub enum Frame {
 struct W(Vec<u8>);
 
 impl W {
-    fn with_capacity(ty: u16, payload_bytes: usize) -> W {
-        let mut v = Vec::with_capacity(8 + payload_bytes);
+    fn new(ty: u16) -> W {
+        let mut v = Vec::with_capacity(64);
         v.extend_from_slice(&0u32.to_le_bytes());
         v.extend_from_slice(&ty.to_le_bytes());
         v.extend_from_slice(&0u16.to_le_bytes());
@@ -178,8 +179,9 @@ impl W {
         self
     }
     fn finish(mut self) -> Vec<u8> {
-        let size = (self.0.len() - 8) as u32;
-        self.0[..4].copy_from_slice(&size.to_le_bytes());
+        let size = self.0.len() - 8;
+        assert!(size <= MAX_FRAME, "frame of {size} bytes exceeds MAX_FRAME");
+        self.0[..4].copy_from_slice(&(size as u32).to_le_bytes());
         self.0
     }
 }
@@ -188,17 +190,16 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Hello { version } => {
-                let mut w = W::with_capacity(T_HELLO, 8);
+                let mut w = W::new(T_HELLO);
                 w.u32(*version).u32(0);
                 w.finish()
             }
             Frame::Submit(s) => {
-                // Size the whole frame in a single exact allocation (no initial 64B alloc + realloc).
+                let mut w = W::new(T_SUBMIT);
+                // the whole frame at once: growing by doubling would hold up to twice an image part
                 let npred = if s.flags & FLAG_PREDICTION != 0 { s.prediction.len() as u32 } else { 0 };
-                let payload_len = SUBMIT_FIXED
-                    + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize)
-                    + s.images.as_ref().map_or(0, Vec::len);
-                let mut w = W::with_capacity(T_SUBMIT, payload_len);
+                let image_len = if s.flags & FLAG_IMAGES != 0 { s.images.as_ref().map_or(0, Vec::len) } else { 0 };
+                w.0.reserve_exact(SUBMIT_FIXED + 4 * (s.stop_ids.len() + s.prompt.len() + npred as usize) + image_len);
                 w.u64(s.req_id).u64(s.session_id).u64(s.base_session_id).u64(s.seed);
                 w.f32(s.temperature).f32(s.top_p).u32(s.top_k).u32(s.max_new_tokens);
                 w.u32(s.flags).u32(s.n_top_logprobs).u32(s.prefix_hint);
@@ -207,34 +208,32 @@ impl Frame {
                 if npred > 0 {
                     w.u32s(&s.prediction);
                 }
-                if let Some(img) = &s.images {
-                    w.0.extend_from_slice(img);
+                if s.flags & FLAG_IMAGES != 0 {
+                    if let Some(img) = &s.images {
+                        w.0.extend_from_slice(img);
+                    }
                 }
                 w.finish()
             }
             Frame::Cancel { req_id } => {
-                let mut w = W::with_capacity(T_CANCEL, 8);
+                let mut w = W::new(T_CANCEL);
                 w.u64(*req_id);
                 w.finish()
             }
             Frame::Release { session_id } => {
-                let mut w = W::with_capacity(T_RELEASE, 8);
+                let mut w = W::new(T_RELEASE);
                 w.u64(*session_id);
                 w.finish()
             }
             Frame::HelloEngine(h) => {
-                let mut w = W::with_capacity(T_HELLO_ENGINE, 24 + h.name.len());
+                let mut w = W::new(T_HELLO_ENGINE);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
                 w.finish()
             }
             Frame::Tokens(t) => {
-                let payload_len = 16
-                    + 4 * t.ids.len()
-                    + t.logprobs.as_ref().map_or(0, |v| 4 * v.len())
-                    + t.top.as_ref().map_or(0, |v| 8 * v.len());
-                let mut w = W::with_capacity(T_TOKENS, payload_len);
+                let mut w = W::new(T_TOKENS);
                 let flags = if t.logprobs.is_some() { TOK_LOGPROBS } else { 0 } | if t.top.is_some() { TOK_TOP } else { 0 };
                 w.u64(t.req_id).u32(t.ids.len() as u32).u32(flags).u32s(&t.ids);
                 if let Some(lp) = &t.logprobs {
@@ -250,7 +249,7 @@ impl Frame {
                 w.finish()
             }
             Frame::Done(d) => {
-                let mut w = W::with_capacity(T_DONE, 56 + d.error.len());
+                let mut w = W::new(T_DONE);
                 w.u64(d.req_id).u32(d.reason as u32).u32(d.prompt_tokens).u32(d.cached_tokens).u32(d.completion_tokens);
                 w.u64(d.queue_us).u64(d.prefill_us).u64(d.decode_us).u32(d.error.len() as u32).u32(0);
                 w.0.extend_from_slice(d.error.as_bytes());
@@ -261,7 +260,7 @@ impl Frame {
 
     /// Decode one frame's payload. `n_top` is the request's n_top_logprobs, needed to size the
     /// top-logprob array of a TOKENS frame (pass 0 if it is not known; such arrays are then rejected).
-    pub fn decode(ty: u16, p: &[u8], mut n_top: impl FnMut(u64) -> u32) -> Result<Frame, String> {
+    pub fn decode(ty: u16, p: &[u8], n_top: impl Fn(u64) -> u32) -> Result<Frame, String> {
         let mut r = R { p, i: 0 };
         let f = match ty {
             T_HELLO => {
@@ -406,35 +405,27 @@ impl<'a> R<'a> {
     }
 }
 
-/// Read one frame into a caller-owned reusable buffer: returns `Ok(Some(type))` or `Ok(None)` on clean EOF.
-pub async fn read_frame_into<Rd: AsyncRead + Unpin>(rd: &mut Rd, buf: &mut Vec<u8>) -> std::io::Result<Option<u16>> {
+/// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
+pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
     let mut h = [0u8; 8];
-    match rd.read_exact(&mut h).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    loop {
+        match rd.read(&mut h[..1]).await {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
+    // Anything after the first byte must be there: a truncated 1..7 byte header is an error, not EOF.
+    rd.read_exact(&mut h[1..]).await?;
     let size = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     let ty = u16::from_le_bytes(h[4..6].try_into().unwrap());
     if size > MAX_FRAME {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
     }
-    // Prevent a rare oversized frame from pinning megabytes forever on the reader buffer.
-    if buf.capacity() > (4 << 20) && size < (64 << 10) {
-        *buf = Vec::with_capacity(64 << 10);
-    }
-    buf.resize(size, 0);
-    rd.read_exact(buf).await?;
-    Ok(Some(ty))
-}
-
-/// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
-pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
-    let mut p = Vec::new();
-    match read_frame_into(rd, &mut p).await? {
-        Some(ty) => Ok(Some((ty, p))),
-        None => Ok(None),
-    }
+    let mut p = vec![0u8; size];
+    rd.read_exact(&mut p).await?;
+    Ok(Some((ty, p)))
 }
 
 #[cfg(test)]
@@ -571,5 +562,53 @@ mod tests {
         let t = Tokens { req_id: 2, ids: vec![5, 6], logprobs: Some(vec![-0.5, -1.0]), top: Some(vec![(5, -0.5), (6, -1.0)]) };
         let b = Frame::Tokens(t.clone()).encode();
         assert_eq!(Frame::decode(T_TOKENS, &b[8..], |_| 1).unwrap(), Frame::Tokens(t));
+    }
+
+    #[tokio::test]
+    async fn read_frame_distinguishes_clean_eof_from_a_truncated_header() {
+        let mut empty: &[u8] = &[];
+        assert!(read_frame(&mut empty).await.unwrap().is_none(), "0 bytes is a clean EOF between frames");
+        for n in 1..8usize {
+            let bytes = vec![0u8; n];
+            let mut s: &[u8] = &bytes;
+            assert!(read_frame(&mut s).await.is_err(), "a {n}-byte header is truncated, not EOF");
+        }
+        let bytes = {
+            let mut w = W::new(T_RELEASE);
+            w.u64(7);
+            w.finish()
+        };
+        let mut s: &[u8] = &bytes;
+        let (ty, p) = read_frame(&mut s).await.unwrap().unwrap();
+        assert_eq!(Frame::decode(ty, &p, |_| 0).unwrap(), Frame::Release { session_id: 7 });
+        assert!(read_frame(&mut s).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn images_are_encoded_only_with_flag_images() {
+        let img = vec![9u8; 4 + 16 + 3 * crate::vision::IMAGE_DIM * 2];
+        let s = Submit {
+            req_id: 1,
+            session_id: 2,
+            base_session_id: 0,
+            seed: 0,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 8,
+            flags: 0,
+            n_top_logprobs: 0,
+            prefix_hint: 0,
+            stop_ids: vec![1],
+            prompt: vec![5; 4],
+            images: Some(img),
+            prediction: Vec::new(),
+        };
+        let without = Frame::Submit(s.clone()).encode();
+        assert_eq!(without.len(), 8 + SUBMIT_FIXED + 4 + 16, "the image part is not written without FLAG_IMAGES");
+        let decoded = Frame::decode(T_SUBMIT, &without[8..], |_| 0).unwrap();
+        assert!(matches!(decoded, Frame::Submit(ref x) if x.images.is_none()));
+        let with = Frame::Submit(Submit { flags: FLAG_IMAGES, ..s }).encode();
+        assert!(with.len() > without.len());
     }
 }

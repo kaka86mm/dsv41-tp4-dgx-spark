@@ -7,7 +7,7 @@
 //! quoting it, anything else → a reply quoting the user.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame_into, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, VERSION};
+use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, VERSION};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
@@ -49,37 +49,12 @@ pub async fn run(cfg: MockConfig) -> std::io::Result<()> {
 }
 
 async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
-    let (rd_raw, mut wr) = stream.into_split();
-    let mut rd = BufReader::with_capacity(256 * 1024, rd_raw);
-    let mut payload = Vec::with_capacity(4096);
+    let (mut rd, mut wr) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
-        const MAX_COALESCE: usize = 256 * 1024;
-        let mut batch: Vec<u8> = Vec::new();
-        while let Some(first) = rx.recv().await {
-            match rx.try_recv() {
-                Err(_) => {
-                    if wr.write_all(&first).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(second) => {
-                    batch.clear();
-                    batch.extend_from_slice(&first);
-                    batch.extend_from_slice(&second);
-                    while batch.len() < MAX_COALESCE {
-                        match rx.try_recv() {
-                            Ok(next) => batch.extend_from_slice(&next),
-                            Err(_) => break,
-                        }
-                    }
-                    if wr.write_all(&batch).await.is_err() {
-                        break;
-                    }
-                    if batch.capacity() > 2 * MAX_COALESCE {
-                        batch = Vec::new();
-                    }
-                }
+        while let Some(b) = rx.recv().await {
+            if wr.write_all(&b).await.is_err() {
+                break;
             }
         }
     });
@@ -88,18 +63,18 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         max_context: cfg.max_context,
         vocab_size: cfg.tok.vocab_size() as u32,
         eos_id: 1,
-        max_sessions: 512,
+        max_sessions: 64,
         name: "mock".into(),
     };
     let _ = tx.send(Frame::HelloEngine(hello).encode());
     let cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut greeted = false;
     loop {
-        let ty = match read_frame_into(&mut rd, &mut payload).await {
-            Ok(Some(ty)) => ty,
+        let (ty, p) = match read_frame(&mut rd).await {
+            Ok(Some(f)) => f,
             _ => break,
         };
-        let frame = match Frame::decode(ty, &payload, |_| 0) {
+        let frame = match Frame::decode(ty, &p, |_| 0) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("mock engine: bad frame: {e}");
