@@ -224,19 +224,31 @@ impl Gate {
     }
 }
 
-/// Serve the admin socket (mode 600; one command per connection, one line back).
-pub async fn admin(gate: Arc<Gate>, engine: EngineClient, path: PathBuf) -> std::io::Result<()> {
+/// Bind the admin socket (mode 600; one command per connection, one line back).
+pub fn bind_admin(path: &std::path::Path) -> std::io::Result<UnixListener> {
     // a socket left by an earlier run goes; anything else there is an error
-    match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(&path)?,
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
         Ok(_) => return Err(std::io::Error::other(format!("{} exists and is not a socket", path.display()))),
         Err(_) => {}
     }
-    let l = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let l = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     eprintln!("admin socket {}", path.display());
+    Ok(l)
+}
+
+/// Serve the bound admin socket; transient accept errors are logged and retried.
+pub async fn serve_admin(gate: Arc<Gate>, engine: EngineClient, l: UnixListener) {
     loop {
-        let (s, _) = l.accept().await?;
+        let (s, _) = match l.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("admin socket accept error: {e}; retrying");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
         let (gate, engine) = (gate.clone(), engine.clone());
         tokio::spawn(async move {
             let (rd, mut wr) = s.into_split();
@@ -250,6 +262,13 @@ pub async fn admin(gate: Arc<Gate>, engine: EngineClient, path: PathBuf) -> std:
             let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
         });
     }
+}
+
+/// Bind and serve the admin socket: kept for callers that name the whole path themselves.
+pub async fn admin(gate: Arc<Gate>, engine: EngineClient, path: PathBuf) -> std::io::Result<()> {
+    let l = bind_admin(&path)?;
+    serve_admin(gate, engine, l).await;
+    Ok(())
 }
 
 #[cfg(test)]
