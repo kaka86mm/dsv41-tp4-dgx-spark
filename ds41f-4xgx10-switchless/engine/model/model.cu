@@ -134,7 +134,7 @@ bool l2pf_wide_on() {
 int bulk_n_colls(uint32_t cap, size_t nbytes, bool f32) {
   static const uint32_t env_c = [] {
     const char* e = std::getenv("DSGB10_BULK_CHUNK");
-    return e ? (uint32_t)std::atol(e) : 0u;
+    return e ? (uint32_t)std::strtoul(e, nullptr, 0) : 0u;
   }();
   const uint32_t mask = f32 ? 127u : 63u;
   uint32_t chunk = (env_c && env_c < cap) ? env_c : cap;
@@ -461,6 +461,7 @@ void Model::Impl::inject(Sink* sink, int L, const char* name, int pos0, int R, v
 // ---- weights ----------------------------------------------------------------------------------
 
 void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
+  this->ring = &ring;
   ch = ring.dev();
   auto need = [&](const std::string& n, dsw::DType t, std::initializer_list<int64_t> shape) -> uint8_t* {
     const dsw::DeviceTensor& d = wf[n];
@@ -674,7 +675,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
                 100 * code_share / (opt.n_layers - opt.first_layer));
   if (const char* ld = getenv("DSGB10_LOOP_ADAPTER")) {
     if (*ld && loop::load(loop_st, ld, rank, kRanks)) {
-      loop::ensure_scratch(loop_st, 8192 + 16);
+      loop::ensure_scratch(loop_st, std::max(std::max(opt.prefill_rows, 8192) + 16, kMaxRows));
       for (int i = 0; i < loop::kCoreLayers; ++i) {
         loop_ring_kv0[i] = dalloc<uint8_t>(nunits * kRingKvBytes);
         loop_ring_sc0[i] = dalloc<uint8_t>(nunits * kRingScBytes);
@@ -1279,6 +1280,7 @@ void Model::Impl::l2pf(int win, int L, int R, int n_colls) {
 
 void Model::Impl::loop_shared_expert(int L, int M, const bf16* y_in, const uint8_t* yq_in, const uint8_t* ys_in,
                                      bf16* shout, const loop::LayerLoRA& ll, bool prefill_sp, int Q, int r0, int n) {
+  if (M > loop_st.scratch_cap) loop::ensure_scratch(loop_st, M);
   const LayerW& w = lw[L];
   if (!prefill_sp && M <= kDecodeRows) {
     dsk::gemv_fp8(yq_in, ys_in, M, w.moe.sh_w1, w.moe.sh_s1, kInterPart, kDim, loop_st.sh_g1, c8, st);
@@ -1292,13 +1294,14 @@ void Model::Impl::loop_shared_expert(int L, int M, const bf16* y_in, const uint8
     loop::lora_add_bf16(loop_st.sh_g1, y_in, ll.sh_w1, loop_st.lora_mid, M, st);
     loop::lora_add_bf16(loop_st.sh_g3, y_in, ll.sh_w3, loop_st.lora_mid, M, st);
   } else {
-    const int rk = ll.sh_w1.rank;
     if (!ll.sh_w1.is_zero) {
+      const int rk = ll.sh_w1.rank;
       if (n > 0) loop::lora_proj_a(y_in, ll.sh_w1, loop_st.lora_mid + (size_t)r0 * rk, n, st);
       comm::allgather(ch, loop_st.lora_mid + (size_t)r0 * rk, loop_st.lora_mid_g, (size_t)Q * rk * 4, st);
       loop::lora_add_b_bf16(loop_st.sh_g1, loop_st.lora_mid_g, ll.sh_w1, M, st);
     }
     if (!ll.sh_w3.is_zero) {
+      const int rk = ll.sh_w3.rank;
       if (n > 0) loop::lora_proj_a(y_in, ll.sh_w3, loop_st.lora_mid + (size_t)r0 * rk, n, st);
       comm::allgather(ch, loop_st.lora_mid + (size_t)r0 * rk, loop_st.lora_mid_g, (size_t)Q * rk * 4, st);
       loop::lora_add_b_bf16(loop_st.sh_g3, loop_st.lora_mid_g, ll.sh_w3, M, st);
@@ -1972,13 +1975,13 @@ __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float*
   const float* c = C + (size_t)b * kVocabPart;
   float* l = logits + (size_t)b * kVocabPart;
   for (int i = t; i < kVocabPart; i += 1024) {
-    l[i] = (relax_ok && !use_gum) ? c[i] : -INFINITY;
+    l[i] = relax_ok ? c[i] : -INFINITY;
     const float score =
         use_gum ? (c[i] * invT + ops::gumbel_noise(ops::mix64(base + (uint64_t)(vocab0 + i) * 0xD1B54A32D192ED03ull)))
                 : c[i];
     if (all || !(score + nscale * B[i] + eps < T)) mask[i / kCertRowsCta] = 1;
   }
-  if (relax_ok && !use_gum && t == 0 && in_d && in_d->spec == ops::kSpecVerify && !in_d->sbatch && b + 1 < R) {
+  if (relax_ok && t == 0 && in_d && in_d->spec == ops::kSpecVerify && !in_d->sbatch && b + 1 < R) {
     const int d = in_d->tokens[b + 1];
     if (d >= vocab0 && d < vocab0 + kVocabPart) mask[(d - vocab0) / kCertRowsCta] = 1;
   }
@@ -2267,13 +2270,14 @@ __global__ void __launch_bounds__(320, 4)
 // initializes cand64[R_even], and decides device-side skip_coarse (CUDA-graph safe, identical on all 4 ranks).
 __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict__ xn, const float* __restrict__ xd,
                                                         int R, int R_even, const ops::StepIn* __restrict__ in_d,
-                                                        bool sampled, bool relax_ok, int force, bool allow_skip,
-                                                        dsk::CertWideRow* __restrict__ wrow,
+                                                        bool sampled, bool relax_solo, bool relax_batch, int force,
+                                                        bool allow_skip, dsk::CertWideRow* __restrict__ wrow,
                                                         uint64_t* __restrict__ cand64,
                                                         uint64_t* __restrict__ mask2d,
                                                         uint64_t* __restrict__ g64_mask,
                                                         CertWorkMeta* __restrict__ meta, uint32_t* __restrict__ stats) {
   const int t = threadIdx.x;
+  const bool relax_ok = (in_d && in_d->sbatch) ? relax_batch : relax_solo;
   __shared__ uint32_t s_forced, s_fb_cnt, s_gum_cnt, s_live_cnt;
   if (t == 0) {
     const uint32_t step = stats[0] + 1u;
@@ -2563,7 +2567,8 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, 2)
             const float lo0 = s0 - e0, lo1 = s1 - e1;
             if (lo0 > best_lo || (lo0 == best_lo && vocab0 + v0 < best_id)) best_lo = lo0, best_id = vocab0 + v0;
             if (lo1 > best_lo || (lo1 == best_lo && vocab0 + v0 + 1 < best_id)) best_lo = lo1, best_id = vocab0 + v0 + 1;
-            float hi_t = fmaxf(s0 + e0 + rm.eps, s1 + e1 + rm.eps);
+            const float h0 = s0 + e0 + rm.eps, h1 = s1 + e1 + rm.eps;
+            float hi_t = (isnan(h0) || isnan(h1)) ? INFINITY : fmaxf(h0, h1);
             hi_t = fmaxf(hi_t, __shfl_xor_sync(qmask, hi_t, 1));
             hi_t = fmaxf(hi_t, __shfl_xor_sync(qmask, hi_t, 2));
             if (t == 0) htile[(size_t)r * n_tiles_tot + nt_base + ni] = hi_t;
@@ -3083,7 +3088,8 @@ void Model::Impl::cert_head_wide(int R) {
     dsk::rmsnorm_5120_cert_fp8(yraw, norm_w, R, kNormEps, cert.bscale, hfin, yq, ys, cert.xn, cert.xd, st);
   }
   attn::launch(k_cert_wide_init, dim3(1), dim3(512), 0, st, false, (const float*)cert.xn, (const float*)cert.xd, R,
-               R_even, (const ops::StepIn*)in_d, cert.sampled, cert.relax_batch, cert.force, allow_skip, cert.wrow,
+               R_even, (const ops::StepIn*)in_d, cert.sampled, cert.relax_solo, cert.relax_batch, cert.force, allow_skip,
+               cert.wrow,
                cert.cand64, cert.mask2d, g64_mask, meta, cert.stats);
   float* clog_p = cert.check ? cert.clog : nullptr;
   if (use_2t) {

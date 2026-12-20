@@ -132,7 +132,7 @@ __device__ __forceinline__ uint32_t act_scale_byte_fp4(float amax) {
   float v = fmaxf(amax, 1e-6f) * (1.0f / 6.0f);
   uint32_t b = __float_as_uint(v);
   uint32_t e = ((b >> 23) & 0xFFu) + ((b & 0x7FFFFFu) != 0);
-  return e < 1u ? 1u : (e > 254u ? 254u : e);
+  return e < 1u ? 1u : (e > 253u ? 253u : e);
 }
 
 // Quantize 32 floats across one warp into 4 uint32_t packed e2m1 words matching MoE B-weight L3 layout:

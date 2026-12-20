@@ -492,7 +492,7 @@ constexpr size_t kRingBudget = 80 * 1024;  // the auto ring's shared memory per 
                                            // still fits beside it on the SM
 
 size_t fp8p_smem(int S, int wk, int M, int K, bool norm) {
-  return (size_t)wk * S * 516 + (size_t)2 * wk * 64 * sizeof(float) +
+  return (size_t)wk * S * 516 + (size_t)std::max(2 * wk * 64, 264) * sizeof(float) +
          (norm ? (size_t)M * (K + 32) + (size_t)M * (K / 32) : 0);
 }
 
@@ -506,7 +506,7 @@ __global__ void __launch_bounds__(512) k_gemv_fp8p(const uint8_t* __restrict__ x
   uint8_t* const ring = sm + (size_t)warp * S * 512 + 16 * lane;
   uint32_t* const ssc = reinterpret_cast<uint32_t*>(sm + (size_t)wk * S * 512) + warp * S;
   float* const red = reinterpret_cast<float*>(sm + (size_t)wk * S * 516);
-  uint8_t* const sq = reinterpret_cast<uint8_t*>(red + 2 * wk * 64);
+  uint8_t* const sq = reinterpret_cast<uint8_t*>(red + max(2 * wk * 64, 264));
   uint8_t* const ss = sq + (size_t)M * ldq;
   const int p0 = (P * warp) / wk, p1 = (P * (warp + 1)) / wk;
   const int t0 = (int)((long long)ntile * blockIdx.x / gridDim.x);
@@ -972,7 +972,8 @@ __device__ __forceinline__ void cp_async16_pred_cert(uint32_t dst, const void* s
 __device__ __forceinline__ void ldsm4_cert(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-               : "r"(addr));
+               : "r"(addr)
+               : "memory");
 }
 
 template <int BM, int BN, int WM, int WN, int STAGES>

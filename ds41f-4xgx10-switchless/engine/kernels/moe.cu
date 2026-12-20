@@ -132,7 +132,8 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
   if (tid < RB * kTopK) U.rows[tid] = 0;
   bool oea = a.logits && a.oea_k0 > 0 && M >= a.oea_min;  // uniform over the CTA
   if (oea && a.oea_sess) {  // exact: one session's rows are never re-routed (its text must not depend on its step's width)
-    const int n = min(max(*a.oea_rows - a.oea_row0, 1), M);
+    const int live_end = a.oea_rows ? *a.oea_rows : (a.oea_row0 + M);
+    const int n = min(max(live_end - a.oea_row0, 1), M);
     oea = a.oea_sess[a.oea_row0 + n - 1] != a.oea_sess[a.oea_row0];
   }
   if (oea) {
@@ -307,7 +308,8 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
       id = __ldcg(a.idx + tid);
       w = __ldcg(a.wts + tid);
     }
-    keep = (!(a.prune_tau > 0.f) && !(a.sing_tau > 0.f)) || (w > 0.f);
+    keep = ((!(a.prune_tau > 0.f) && !(a.sing_tau > 0.f)) || (w > 0.f)) &&
+           (unsigned)id < (unsigned)(32 * kMaskWords);
     if (keep) atomicOr(&U.mask[id >> 5], 1u << (id & 31));
   }
   __syncthreads();
@@ -2424,6 +2426,7 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   for (int i = tid; i < ne; i += nt) {
     const int id = __ldcg(a.idx + i);
     U.w[i] = __ldcg(a.wts + i);
+    if ((unsigned)id >= (unsigned)(32 * kMaskWords)) continue;
     atomicOr(&U.mask[id >> 5], 1u << (id & 31));
   }
   __syncthreads();
@@ -2440,6 +2443,7 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
     const int id = __ldcg(a.idx + i);
+    if ((unsigned)id >= (unsigned)(32 * kMaskWords)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     U.id[r] = id;
@@ -2453,6 +2457,7 @@ __device__ void build_union_w(UnionW& U, const Params& a, int M) {
   __syncthreads();
   for (int i = tid; i < ne; i += nt) {
     const int id = __ldcg(a.idx + i);
+    if ((unsigned)id >= (unsigned)(32 * kMaskWords)) continue;
     const int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     const int m = i / kTopK;
     const int below = m < 32 ? __popc(U.rlo[r] & ((1u << m) - 1)) : __popc(U.rlo[r]) + __popc(U.rhi[r] & ((1u << (m - 32)) - 1));
@@ -4359,12 +4364,12 @@ void launch_fused_r16(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
       if (sh4) launch_pdl(k_moe_fused_r16<true, true, true, true>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
       else launch_pdl(k_moe_fused_r16<true, true, true, false>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
     } else {
-      if (sh4) launch_pdl(k_moe_fused_r16<true, false, false, true>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
-      else launch_pdl(k_moe_fused_r16<true, false, false, false>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
+      if (sh4) launch_pdl(k_moe_fused_r16<true, false, true, true>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
+      else launch_pdl(k_moe_fused_r16<true, false, true, false>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
     }
   } else {
-    if (sh4) launch_pdl(k_moe_fused_r16<false, false, false, true>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
-    else launch_pdl(k_moe_fused_r16<false, false, false, false>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
+    if (sh4) launch_pdl(k_moe_fused_r16<false, false, true, true>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
+    else launch_pdl(k_moe_fused_r16<false, false, true, false>, dim3(grid), dim3(256), 0, st, cfg.pdl, p);
   }
 }
 

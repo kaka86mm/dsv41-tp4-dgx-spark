@@ -862,7 +862,7 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
   // Wave 10B: bit-exact short-context fast-path — when every row in the launch has <= kmax valid compressed
   // positions and callers do not request sort keys (out_key == nullptr), every valid position [0..slen[r]-1]
   // is selected in ascending order with zero scoring/histograms/barrier. Dynamic on device pos[], graph-safe.
-  if (!a.top.out_key && (!pool || !a.pool.out_key)) {
+  if (!a.top.out_key && (!pool || !a.pool.out_key) && !s.blocks) {
     int max_slen = 0;
 #pragma unroll
     for (int r = 0; r < kRows; ++r)
@@ -916,14 +916,17 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
       int S = 0, W = 0;
       for (int e, a0 = 0; a0 < R; a0 = e) {
         e = last_of(a0) + 1;
-        ++S;
+        S += (e - a0 + kDenseRows - 1) / kDenseRows;
         W += (e - a0) * ((slen[e - 1] + kDensePos - 1) / kDensePos);
       }
       Gs = 0;
       for (int e, a0 = 0, off = 0; a0 < R; a0 = e, off += Gs) {
         e = last_of(a0) + 1;
         n = slen[e - 1];
-        Gs = 1 + (W ? (G - S) * ((e - a0) * ((n + kDensePos - 1) / kDensePos)) / W : 0);
+        const int min_g = (e - a0 + kDenseRows - 1) / kDenseRows;
+        const int rem = max(0, G - S);
+        Gs = min_g + (W ? rem * ((e - a0) * ((n + kDensePos - 1) / kDensePos)) / W : 0);
+        if (off + Gs > G) Gs = max(0, G - off);
         if ((int)blockIdx.x < off + Gs) {
           s0 = a0, s1 = e, bl = blockIdx.x - off;
           break;
@@ -1421,14 +1424,17 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_overflow_kernel(Index
         int S = 0, W = 0;
         for (int e, a0 = 0; a0 < m; a0 = e) {
           e = last_of(a0) + 1;
-          ++S;
+          S += (e - a0 + kDenseRows - 1) / kDenseRows;
           W += (e - a0) * ((slen[e - 1] + kDensePos - 1) / kDensePos);
         }
         Gs = 0;
         for (int e, a0 = 0, off = 0; a0 < m; a0 = e, off += Gs) {
           e = last_of(a0) + 1;
           n = slen[e - 1];
-          Gs = 1 + (W ? (G - S) * ((e - a0) * ((n + kDensePos - 1) / kDensePos)) / W : 0);
+          const int min_g = (e - a0 + kDenseRows - 1) / kDenseRows;
+          const int rem = max(0, G - S);
+          Gs = min_g + (W ? rem * ((e - a0) * ((n + kDensePos - 1) / kDensePos)) / W : 0);
+          if (off + Gs > G) Gs = max(0, G - off);
           if ((int)blockIdx.x < off + Gs) {
             s0 = a0, s1 = e, bl = blockIdx.x - off;
             break;

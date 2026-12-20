@@ -254,6 +254,7 @@ struct Model::Impl {
   FILE* route_f = nullptr;
 
   // re-laying weights the file holds in their natural layout (freed after bind)
+  comm::Ring* ring = nullptr;
   uint8_t* scratch = nullptr;
   size_t scratch_bytes = 0;
 

@@ -2,6 +2,8 @@
 #include "comm/ring.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/time.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <infiniband/verbs.h>
@@ -207,17 +209,73 @@ int tcp_connect(const char* ip, int port, int timeout_s) {
   a.sin_family = AF_INET;
   a.sin_port = htons(port);
   if (inet_pton(AF_INET, ip, &a.sin_addr) != 1) die("bad address %s", ip);
-  auto t0 = std::chrono::steady_clock::now();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
   for (;;) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) die("comm: socket: %s", strerror(errno));
+    const int fl = fcntl(s, F_GETFL, 0);
+    if (fl < 0) {
+      const int err = errno;
+      close(s);
+      die("comm: fcntl: %s", strerror(err));
+    }
+    if (fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) {
+      const int err = errno;
+      close(s);
+      die("comm: fcntl O_NONBLOCK: %s", strerror(err));
+    }
+    auto restore_blocking = [&]() {
+      const int fl2 = fcntl(s, F_GETFL, 0);
+      if (fl2 >= 0) fcntl(s, F_SETFL, fl2 & ~O_NONBLOCK);
+    };
     if (!connect(s, (sockaddr*)&a, sizeof a)) {
+      restore_blocking();
       int one = 1;
       setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
       return s;
     }
+    int err = errno;
+    if (err == EINPROGRESS || err == EWOULDBLOCK || err == EINTR) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        close(s);
+        die("connect %s:%d: %s", ip, port, strerror(err));
+      }
+      int rem_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+      if (rem_ms < 1) rem_ms = 1;
+      pollfd pf{s, POLLOUT, 0};
+      int pr = poll(&pf, 1, rem_ms);
+      if (pr < 0) {
+        if (errno == EINTR) {
+          close(s);
+          continue;
+        }
+        err = errno;
+        close(s);
+        die("poll: %s", strerror(err));
+      }
+      if (pr == 0) {
+        close(s);
+        die("connect %s:%d: timed out after %d s", ip, port, timeout_s);
+      }
+      int soerr = 0;
+      socklen_t slen = sizeof soerr;
+      if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &slen)) {
+        err = errno;
+        close(s);
+        die("getsockopt SO_ERROR: %s", strerror(err));
+      }
+      if (soerr == 0) {
+        restore_blocking();
+        int one = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        return s;
+      }
+      err = soerr;
+    }
     close(s);
-    if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(timeout_s))
-      die("connect %s:%d: %s", ip, port, strerror(errno));
+    if (std::chrono::steady_clock::now() >= deadline)
+      die("connect %s:%d: %s", ip, port, strerror(err));
     usleep(100 * 1000);
   }
 }
@@ -245,12 +303,46 @@ int tcp_accept(int ls, int timeout_s) {
 void send_all(int fd, const void* p, size_t n) {
   const char* c = (const char*)p;
   while (n) {
-    ssize_t w = write(fd, c, n);
+    ssize_t w = send(fd, c, n, MSG_NOSIGNAL);
     if (w < 0 && errno == EINTR) continue;
     if (w <= 0) die("socket write: %s", strerror(errno));
     c += w;
     n -= w;
   }
+}
+
+void set_bootstrap_timeouts(int fd, int timeout_s) {
+  if (timeout_s <= 0) return;
+  timeval tv{};
+  tv.tv_sec = timeout_s;
+  tv.tv_usec = 0;
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) ||
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv))
+    die("comm: setsockopt bootstrap timeout: %s", strerror(errno));
+}
+
+void set_runtime_keepalive(int fd) {
+  timeval tv{};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+#ifdef TCP_KEEPIDLE
+  int idle = 15;
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+#endif
+#ifdef TCP_KEEPINTVL
+  int intvl = 5;
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+#endif
+#ifdef TCP_KEEPCNT
+  int cnt = 4;
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
+#ifdef TCP_USER_TIMEOUT
+  unsigned int uto = 30000;
+  setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &uto, sizeof uto);
+#endif
 }
 
 void recv_all(int fd, void* p, size_t n) {
@@ -841,7 +933,11 @@ const TraceRec* Ring::trace() const { return impl_->tr.empty() ? nullptr : impl_
 void Ring::Impl::bootstrap() {
   sock_listen = tcp_listen(F->rank[rank].prev_ip[0].c_str(), opt.port);
   sock_next = tcp_connect(F->rank[next].prev_ip[0].c_str(), opt.port, opt.bootstrap_timeout_s);
+  set_bootstrap_timeouts(sock_next, opt.bootstrap_timeout_s);
   sock_prev = tcp_accept(sock_listen, opt.bootstrap_timeout_s);
+  set_bootstrap_timeouts(sock_prev, opt.bootstrap_timeout_s);
+  close(sock_listen);
+  sock_listen = -1;
   PeerInfo mine_next[kDomains], mine_prev[kDomains], theirs_next[kDomains], theirs_prev[kDomains];
   for (int d = 0; d < kDomains; d++) {
     mine_next[d] = to_next[d].me;
@@ -885,6 +981,8 @@ void Ring::Impl::bootstrap() {
     recv_all(sock_prev, hop2, sizeof hop2);
     for (int d = 0; d < kDomains; d++) to_opp[d].peer = hop2[d];
   }
+  set_runtime_keepalive(sock_next);
+  set_runtime_keepalive(sock_prev);
 }
 
 // Token twice round the ring: the first lap proves everyone arrived, the second releases them.

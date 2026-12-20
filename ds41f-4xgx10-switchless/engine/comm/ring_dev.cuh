@@ -82,7 +82,8 @@ __device__ __forceinline__ void post_grid(const DevChannel& ch, uint64_t s, uint
     }
     if (last) {
       Flag* f = ch.post[slot(s)];
-      static_assert(offsetof(Flag, nbytes) == 8 && offsetof(Flag, op) == 12, "Flag nbytes/op must form an aligned u64");
+      static_assert(offsetof(Flag, nbytes) == 0 && offsetof(Flag, op) == 4 && offsetof(Flag, seq) == 8,
+                    "Flag nbytes/op must form an aligned u64 before seq");
       st_relaxed_sys_u64(reinterpret_cast<uint64_t*>(&f->nbytes), (uint64_t)nbytes | ((uint64_t)op << 32));
       st_release_sys(&f->seq, s);
     }

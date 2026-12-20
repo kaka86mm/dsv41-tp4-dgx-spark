@@ -2375,6 +2375,8 @@ bool try_index_topk_sublinear(const attn::IndexQ& q, const int* pos, int rows, i
                               int max_n, int batch, uint16_t* keys, int keys_stride, int kmax, int* out_pos,
                               uint16_t* out_key, cudaStream_t s, int prune_mode,
                               uint32_t* gh, uint16_t* bmax_scratch) {
+  const int nblk_req = (max_n + kSPos - 1) / kSPos;
+  if (keys_stride < nblk_req * kSPos || (keys_stride & 7) != 0) return false;
   const char* ne = std::getenv("DSGB10_PF_IDX_NTHRESH");
   const int n_thresh = ne && std::atoi(ne) > 0 ? std::atoi(ne) : 32768;
   if (prune_mode <= 0 || rows < 32 || max_n < n_thresh || max_n > 4194304 || kmax <= 0 || kmax > 512 || ik.slot)
@@ -2672,13 +2674,14 @@ void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, at
     index_score_p(qb, pos + r0, nr, ratio, ik, max_n, keys, keys_stride, bm, keys_stride / 8, s, gh, pin);
     if (gh)
       attn::index_topk_from_hist(keys, keys_stride, bm, keys_stride / 8, gh, pos + r0, nr, ratio, attn::IndexScan{},
-                                 max_n, false, kmax, out_pos + (size_t)r0 * kmax, out_key + (size_t)r0 * kmax, kmax, s);
+                                 max_n, false, kmax, out_pos + (size_t)r0 * kmax,
+                                 out_key ? out_key + (size_t)r0 * kmax : nullptr, kmax, s);
     else
       attn::index_topk(keys, keys_stride, pos + r0, nr, ratio, attn::IndexScan{}, max_n, false, kmax,
-                       out_pos + (size_t)r0 * kmax, out_key + (size_t)r0 * kmax, kmax, s);
+                       out_pos + (size_t)r0 * kmax, out_key ? out_key + (size_t)r0 * kmax : nullptr, kmax, s);
     if (bkeys)
       attn::index_topk(bkeys, keys_stride / 8, pos + r0, nr, ratio, attn::IndexScan{}, max_n, true, pool_k,
-                       pool_pos + (size_t)r0 * pool_k, pool_key + (size_t)r0 * pool_k, pool_k, s);
+                       pool_pos + (size_t)r0 * pool_k, pool_key ? pool_key + (size_t)r0 * pool_k : nullptr, pool_k, s);
   }
 }
 

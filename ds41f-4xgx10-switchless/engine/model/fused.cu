@@ -370,8 +370,7 @@ __global__ void __launch_bounds__(kWideThreads)
   const uint64_t s = comm::next_seq(ch);
   uint8_t* sb = comm::send_buf(ch, s);
   const int nitems = R * kItems;
-  for (int i = t - 32; i < nitems; i += kWideThreads - 32) {
-    if (i < 0) continue;
+  if (t >= 32) for (int i = t - 32; i < nitems; i += kWideThreads - 32) {
     const int r = i / kItems, d0 = blockIdx.x * kArCols + (i % kItems) * N;
     const size_t off = ((size_t)r * kDim + d0) * ES;
     *reinterpret_cast<uint4*>(sb + off) = *reinterpret_cast<const uint4*>(part + off);
@@ -402,8 +401,7 @@ __global__ void __launch_bounds__(kWideThreads)
   } else {
     comm::wait_all(ch, s);
   }
-  for (int i = t - 32; i < nitems; i += kWideThreads - 32) {
-    if (i < 0) continue;
+  if (t >= 32) for (int i = t - 32; i < nitems; i += kWideThreads - 32) {
     const int r = i / kItems, d0 = blockIdx.x * kArCols + (i % kItems) * N;
     const size_t off = ((size_t)r * kDim + d0) * ES;
     float v[N];

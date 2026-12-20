@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(256) k_quant_fp8_to_mxf4_l3(const uint8_t* __r
     const float sr = fmaxf(amax, 1e-30f) * (1.0f / 6.0f);
     const uint32_t fb = __float_as_uint(sr);
     uint32_t e0 = ((fb >> 23) & 0xFFu) + ((fb & 0x7FFFFFu) != 0);
-    e0 = e0 < 1u ? 1u : (e0 > 254u ? 254u : e0);
+    e0 = e0 < 1u ? 1u : (e0 > 253u ? 253u : e0);
     const uint32_t e1 = e0 > 1u ? e0 - 1u : 1u;
 
     auto eval_e = [&](uint32_t ex, uint32_t& nib_out) -> float {
@@ -842,7 +842,7 @@ void gemv_mxf4_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float e
 void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
                    int group_rows, uint8_t* oq, uint8_t* os, GemvCfg cfg, cudaStream_t st) {
   const int rows_cta = cfg.wn * 16 * cfg.mt;
-  if (M < 1 || M > kMaxRows || rows_cta != 32 || cfg.wn * cfg.wk > 16 || K % 64 || N % 32 || group_rows % 32)
+  if (M < 1 || M > kMaxRows || cfg.mt != 1 || rows_cta != 32 || cfg.wn * cfg.wk > 16 || K % 64 || N % 32 || group_rows % 32)
     die("gemv_mxf4_woa: M=%d N=%d K=%d gr=%d mt=%d wn=%d wk=%d", M, N, K, group_rows, cfg.mt, cfg.wn, cfg.wk);
   const bool hi = M > kLowRows;
   const size_t smem = (size_t)cfg.wk * (hi ? kMaxRows : kLowRows) * 32 * 4;
@@ -887,8 +887,8 @@ __global__ void __launch_bounds__(128, 3) k_gemm_mxf4_k64_p(
     const uint8_t* src = xq4 + (size_t)(gr < M ? gr : 0) * ldx + p * 32 + blk * 16;
     const uint32_t dst = sA_base + buf * 2048u + r * 32 + blk * 16;
     const int sz = gr < M ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(sz));
-    asm volatile("cp.async.commit_group;\n");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(sz) : "memory");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
     sS0[buf * 128 + tid] = (gr < M) ? __ldg(xs4 + (size_t)gr * KB + 2 * p + blk) : 127u;
   };
 
@@ -911,9 +911,9 @@ __global__ void __launch_bounds__(128, 3) k_gemm_mxf4_k64_p(
     if (p + 1 < P) {
       load_a(buf ^ 1, p + 1);
       load_w(p + 1, wb0, sb0, wb1, sb1);
-      asm volatile("cp.async.wait_group 1;\n");
+      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     }
     __syncthreads();
 
@@ -1032,8 +1032,8 @@ __global__ void __launch_bounds__(128, 4) k_gemm_mxf4_woa_p(
     const uint8_t* src = xq_g + (size_t)(gr < M ? gr : 0) * ldx + p * 32 + blk * 16;
     const uint32_t dst = sA_base + buf * 2048u + r * 32 + blk * 16;
     const int sz = gr < M ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(sz));
-    asm volatile("cp.async.commit_group;\n");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(sz) : "memory");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
     sS0[buf * 128 + tid] = (gr < M) ? __ldg(xs_g + (size_t)gr * lds + 2 * p + blk) : 127u;
   };
 
@@ -1054,9 +1054,9 @@ __global__ void __launch_bounds__(128, 4) k_gemm_mxf4_woa_p(
     if (p + 1 < P) {
       load_a(buf ^ 1, p + 1);
       load_w(p + 1, wb, sb);
-      asm volatile("cp.async.wait_group 1;\n");
+      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     }
     __syncthreads();
 
@@ -1139,8 +1139,8 @@ __global__ void __launch_bounds__(128, 3) k_gemm_mxf4_swiglu_p(
     const uint8_t* src = xq4 + (size_t)(gr < M ? gr : 0) * ldx + p * 32 + blk * 16;
     const uint32_t dst = sA_base + buf * 2048u + r * 32 + blk * 16;
     const int sz = gr < M ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(sz));
-    asm volatile("cp.async.commit_group;\n");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(sz) : "memory");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
     sS0[buf * 128 + tid] = (gr < M) ? __ldg(xs4 + (size_t)gr * KB + 2 * p + blk) : 127u;
   };
 
@@ -1163,9 +1163,9 @@ __global__ void __launch_bounds__(128, 3) k_gemm_mxf4_swiglu_p(
     if (p + 1 < P) {
       load_a(buf ^ 1, p + 1);
       load_w(p + 1, w1b, s1b, w3b, s3b);
-      asm volatile("cp.async.wait_group 1;\n");
+      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     }
     __syncthreads();
 
@@ -1249,8 +1249,8 @@ __global__ void __launch_bounds__(128, 4) k_gemm_mxf4_k64_f32_p(
     const uint8_t* src = xq4 + (size_t)(gr < M ? gr : 0) * ldx + p * 32 + blk * 16;
     const uint32_t dst = sA_base + buf * 2048u + r * 32 + blk * 16;
     const int sz = gr < M ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(sz));
-    asm volatile("cp.async.commit_group;\n");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(sz) : "memory");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
     sS0[buf * 128 + tid] = (gr < M) ? __ldg(xs4 + (size_t)gr * KB + 2 * p + blk) : 127u;
   };
 
@@ -1271,9 +1271,9 @@ __global__ void __launch_bounds__(128, 4) k_gemm_mxf4_k64_f32_p(
     if (p + 1 < P) {
       load_a(buf ^ 1, p + 1);
       load_w(p + 1, wb, sb);
-      asm volatile("cp.async.wait_group 1;\n");
+      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     }
     __syncthreads();
 
@@ -1358,7 +1358,8 @@ __device__ __forceinline__ void ldmatrix_x4_mxf4(uint32_t& r0, uint32_t& r1, uin
                                                  uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-               : "r"(addr));
+               : "r"(addr)
+               : "memory");
 }
 
 __global__ void __launch_bounds__(256, 2) k_gemm_mxf4_k128_p(
@@ -1423,18 +1424,18 @@ __global__ void __launch_bounds__(256, 2) k_gemm_mxf4_k128_p(
   auto load_ab = [&](int buf) {
     const uint32_t bA = sA_base + (uint32_t)buf * 8192u;
     const uint32_t bB = sB_base + (uint32_t)buf * 8192u;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst0_off), "l"(src0), "r"(sz0));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst1_off), "l"(src1), "r"(sz1));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u0_off), "l"(wp));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u1_off), "l"(wp + 512));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst0_off), "l"(src0), "r"(sz0) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst1_off), "l"(src1), "r"(sz1) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u0_off), "l"(wp) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u1_off), "l"(wp + 512) : "memory");
     if (tid < 128)
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sSA_base + (uint32_t)buf * 512u + (uint32_t)(tid * 4)), "l"(xs_p), "r"(sz_s));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sSA_base + (uint32_t)buf * 512u + (uint32_t)(tid * 4)), "l"(xs_p), "r"(sz_s) : "memory");
     if (t == 0) {
       const uint32_t bSB = sSB_base + (uint32_t)buf * 512u;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u0_off), "l"(sp));
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u1_off), "l"(sp + 32));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u0_off), "l"(sp) : "memory");
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u1_off), "l"(sp + 32) : "memory");
     }
-    asm volatile("cp.async.commit_group;\n");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
     src0 += 64; src1 += 64; xs_p += 4;
     wp += 1024; sp += 64;
   };
@@ -1492,12 +1493,12 @@ __global__ void __launch_bounds__(256, 2) k_gemm_mxf4_k128_p(
   for (int p2 = 0; p2 < P2 - 1; ++p2) {
     const int cur = p2 & 1;
     load_ab(cur ^ 1);
-    asm volatile("cp.async.wait_group 1;\n");
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     __syncthreads();
     compute_buf(cur);
     __syncthreads();
   }
-  asm volatile("cp.async.wait_group 0;\n");
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
   __syncthreads();
   compute_buf((P2 - 1) & 1);
 
@@ -1592,18 +1593,18 @@ __global__ void __launch_bounds__(256, 2) k_gemm_mxf4_woa_128_p(
   auto load_ab = [&](int buf) {
     const uint32_t bA = sA_base + (uint32_t)buf * 8192u;
     const uint32_t bB = sB_base + (uint32_t)buf * 8192u;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst0_off), "l"(src0), "r"(sz0));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst1_off), "l"(src1), "r"(sz1));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u0_off), "l"(wp));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u1_off), "l"(wp + 512));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst0_off), "l"(src0), "r"(sz0) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst1_off), "l"(src1), "r"(sz1) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u0_off), "l"(wp) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u1_off), "l"(wp + 512) : "memory");
     if (tid < 128)
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sSA_base + (uint32_t)buf * 512u + (uint32_t)(tid * 4)), "l"(xs_p), "r"(sz_s));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sSA_base + (uint32_t)buf * 512u + (uint32_t)(tid * 4)), "l"(xs_p), "r"(sz_s) : "memory");
     if (t == 0) {
       const uint32_t bSB = sSB_base + (uint32_t)buf * 512u;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u0_off), "l"(sp));
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u1_off), "l"(sp + 32));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u0_off), "l"(sp) : "memory");
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u1_off), "l"(sp + 32) : "memory");
     }
-    asm volatile("cp.async.commit_group;\n");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
     src0 += 64; src1 += 64; xs_p += 4;
     wp += 1024; sp += 64;
   };
@@ -1661,12 +1662,12 @@ __global__ void __launch_bounds__(256, 2) k_gemm_mxf4_woa_128_p(
   for (int p2 = 0; p2 < P2 - 1; ++p2) {
     const int cur = p2 & 1;
     load_ab(cur ^ 1);
-    asm volatile("cp.async.wait_group 1;\n");
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     __syncthreads();
     compute_buf(cur);
     __syncthreads();
   }
-  asm volatile("cp.async.wait_group 0;\n");
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
   __syncthreads();
   compute_buf((P2 - 1) & 1);
 
@@ -1755,18 +1756,18 @@ __global__ void __launch_bounds__(256, 2) k_gemm_mxf4_swiglu_128_p(
   auto load_ab = [&](int buf) {
     const uint32_t bA = sA_base + (uint32_t)buf * 8192u;
     const uint32_t bB = sB_base + (uint32_t)buf * 8192u;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst0_off), "l"(src0), "r"(sz0));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst1_off), "l"(src1), "r"(sz1));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u0_off), "l"(wp));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u1_off), "l"(wp + 512));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst0_off), "l"(src0), "r"(sz0) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst1_off), "l"(src1), "r"(sz1) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u0_off), "l"(wp) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u1_off), "l"(wp + 512) : "memory");
     if (tid < 128)
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sSA_base + (uint32_t)buf * 512u + (uint32_t)(tid * 4)), "l"(xs_p), "r"(sz_s));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sSA_base + (uint32_t)buf * 512u + (uint32_t)(tid * 4)), "l"(xs_p), "r"(sz_s) : "memory");
     if (t == 0) {
       const uint32_t bSB = sSB_base + (uint32_t)buf * 512u;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u0_off), "l"(sp));
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u1_off), "l"(sp + 32));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u0_off), "l"(sp) : "memory");
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u1_off), "l"(sp + 32) : "memory");
     }
-    asm volatile("cp.async.commit_group;\n");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
     src0 += 64; src1 += 64; xs_p += 4;
     wp += 1024; sp += 64;
   };
@@ -1824,12 +1825,12 @@ __global__ void __launch_bounds__(256, 2) k_gemm_mxf4_swiglu_128_p(
   for (int p2 = 0; p2 < P2 - 1; ++p2) {
     const int cur = p2 & 1;
     load_ab(cur ^ 1);
-    asm volatile("cp.async.wait_group 1;\n");
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     __syncthreads();
     compute_buf(cur);
     __syncthreads();
   }
-  asm volatile("cp.async.wait_group 0;\n");
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
   __syncthreads();
   compute_buf((P2 - 1) & 1);
 
@@ -1930,18 +1931,18 @@ __global__ void __launch_bounds__(256, 2) k_gemm_mxf4_k128_f32_p(
   auto load_ab = [&](int buf) {
     const uint32_t bA = sA_base + (uint32_t)buf * 8192u;
     const uint32_t bB = sB_base + (uint32_t)buf * 8192u;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst0_off), "l"(src0), "r"(sz0));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst1_off), "l"(src1), "r"(sz1));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u0_off), "l"(wp));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u1_off), "l"(wp + 512));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst0_off), "l"(src0), "r"(sz0) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bA + dst1_off), "l"(src1), "r"(sz1) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u0_off), "l"(wp) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(bB + sb_u1_off), "l"(wp + 512) : "memory");
     if (tid < 128)
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sSA_base + (uint32_t)buf * 512u + (uint32_t)(tid * 4)), "l"(xs_p), "r"(sz_s));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sSA_base + (uint32_t)buf * 512u + (uint32_t)(tid * 4)), "l"(xs_p), "r"(sz_s) : "memory");
     if (t == 0) {
       const uint32_t bSB = sSB_base + (uint32_t)buf * 512u;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u0_off), "l"(sp));
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u1_off), "l"(sp + 32));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u0_off), "l"(sp) : "memory");
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(bSB + ssb_u1_off), "l"(sp + 32) : "memory");
     }
-    asm volatile("cp.async.commit_group;\n");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
     src0 += 64; src1 += 64; xs_p += 4;
     wp += 1024; sp += 64;
   };
@@ -1999,12 +2000,12 @@ __global__ void __launch_bounds__(256, 2) k_gemm_mxf4_k128_f32_p(
   for (int p2 = 0; p2 < P2 - 1; ++p2) {
     const int cur = p2 & 1;
     load_ab(cur ^ 1);
-    asm volatile("cp.async.wait_group 1;\n");
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
     __syncthreads();
     compute_buf(cur);
     __syncthreads();
   }
-  asm volatile("cp.async.wait_group 0;\n");
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
   __syncthreads();
   compute_buf((P2 - 1) & 1);
 
