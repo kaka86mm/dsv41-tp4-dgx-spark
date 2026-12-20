@@ -715,11 +715,23 @@ void mem_report(int rank, const char* when) {
 
 static void crash_handler(int sig) {
   alarm(3);
-  void* bt[48];
-  int n = backtrace(bt, 48);
-  const char msg[] = "\n=== FATAL SIGNAL BACKTRACE ===\n";
-  (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
-  backtrace_symbols_fd(bt, n, STDERR_FILENO);
+  char msg[64] = "\n=== FATAL SIGNAL ";
+  size_t pos = 18;
+  int v = sig < 0 ? 0 : sig;
+  char digits[16];
+  size_t nd = 0;
+  do {
+    digits[nd++] = char('0' + (v % 10));
+    v /= 10;
+  } while (v > 0 && nd < sizeof digits);
+  while (nd > 0) msg[pos++] = digits[--nd];
+  const char tail[] = " ===\n";
+  for (size_t i = 0; i < sizeof(tail) - 1; ++i) msg[pos++] = tail[i];
+  const ssize_t wn = ::write(STDERR_FILENO, msg, pos);
+  (void)wn;
+  // Async-signal-safe and aarch64 PAC+LTO safe: avoid libgcc_s _Unwind_Backtrace inside signal handler.
+  // SA_RESETHAND restored default disposition, so raise(sig) exits with 128+sig and allows core dumps.
+  raise(sig);
   _exit(128 + sig);
 }
 
@@ -737,7 +749,8 @@ int main(int argc, char** argv) {
         const long v = std::strtol(buf, &end, 10);
         if (end != buf && v < 0) {
           (void)::lseek(ofd, 0, SEEK_SET);
-          (void)::write(ofd, "0\n", 2);
+          const ssize_t wn = ::write(ofd, "0\n", 2);
+          (void)wn;
         }
       }
       ::close(ofd);
@@ -745,8 +758,6 @@ int main(int argc, char** argv) {
   }
 #endif
   {
-    void* warm[2];
-    (void)backtrace(warm, 2);  // load libgcc_s while locks are free
     static char altstack[64 * 1024];
     stack_t ss{};
     ss.ss_sp = altstack;
