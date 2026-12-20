@@ -1520,6 +1520,18 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
         mk4(bw.moe.sh_w1, bw.moe.sh_s1, 576, kDim, bw.moe.sh_w1_4, bw.moe.sh_s1_4);
         mk4(bw.moe.sh_w3, bw.moe.sh_s3, 576, kDim, bw.moe.sh_w3_4, bw.moe.sh_s3_4);
         mk4(bw.moe.sh_w2, bw.moe.sh_s2, kDim, 576, bw.moe.sh_w2_4, bw.moe.sh_s2_4);
+        const size_t sn13 = dsk::scale_code_words(1, 576, kDim / 32);
+        const size_t sn2 = dsk::scale_code_words(1, kDim, 576 / 32);
+        uint32_t* scode = nullptr;
+        CUDA_CHECK(cudaMalloc(&scode, (2 * sn13 + sn2) * sizeof(uint32_t)));
+        b.fp4_allocs.push_back(scode);
+        int sb1 = 0, sb3 = 0, sb2 = 0;
+        dsk::scale_code(bw.moe.sh_s1_4, 1, 576, kDim / 32, scode, &sb1, nullptr);
+        dsk::scale_code(bw.moe.sh_s3_4, 1, 576, kDim / 32, scode + sn13, &sb3, nullptr);
+        dsk::scale_code(bw.moe.sh_s2_4, 1, kDim, 576 / 32, scode + 2 * sn13, &sb2, nullptr);
+        bw.moe.sh_c1 = {scode, (uint32_t)sb1 * 0x01010101u};
+        bw.moe.sh_c3 = {scode + sn13, (uint32_t)sb3 * 0x01010101u};
+        bw.moe.sh_c2 = {scode + 2 * sn13, (uint32_t)sb2 * 0x01010101u};
       }
       if (dfp4 & 2) mk4(bw.wo_b, bw.wo_b_s, kDim, 2048, bw.wo_b_4, bw.wo_b_4s);
       if (dfp4 & 4) mk4(bw.wo_a, bw.wo_a_s, 2048, 4096, bw.wo_a_4, bw.wo_a_4s);

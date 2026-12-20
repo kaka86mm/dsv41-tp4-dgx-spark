@@ -2950,7 +2950,8 @@ void launch_up(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
     else if constexpr (RB == kLowRows) return k_moe_up<NT, WK, KU, CC, true>;
     else return k_moe_up_r16<NT, WK, KU, true>;
   }();
-  const bool cs = kCs && p.w.c1.code && p.w.c3.code;
+  const bool sh4_up = p.w.sh_w1_4 != nullptr;
+  const bool cs = kCs && p.w.c1.code && p.w.c3.code && (!sh4_up || (p.w.sh_c1.code && p.w.sh_c3.code));
   static const int resident = resident_ctas(kernel, threads, 0);
   static const int resident_cs = resident_ctas(kernel_cs, threads, 0);
   const int sms = moe_sm_count();
@@ -3002,23 +3003,24 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
       CUDA_CHECK(cudaFuncSetAttribute(kernel_cs, cudaFuncAttributeMaxDynamicSharedMemorySize, most));
       attr = true;
     }
+    const bool sh4_dn = p.w.sh_w2_4 != nullptr;
+    const bool cs_dn = kCs && p.w.c2.code && (!sh4_dn || (p.w.sh_s2_4 && p.w.sh_c2.code));
     if constexpr (kCs) {
-      const bool sh4 = p.w.sh_w2_4 != nullptr;
-      if (p.w.c2.code && moe_dn_opt() > 0 && (!sh4 || (p.w.sh_s2_4 && p.w.sh_c2.code))) {
+      if (cs_dn && moe_dn_opt() > 0) {
         if constexpr (W == 4 && R == 1) {
-          if (sh4) launch_down_custom<4, 1, false, true>(p, cfg, st);
+          if (sh4_dn) launch_down_custom<4, 1, false, true>(p, cfg, st);
           else launch_down_custom<4, 1, false, false>(p, cfg, st);
           return;
         } else if constexpr (W == 16 && R == 4) {
           if (p.M <= moe_dn_max_m()) {
-            if (sh4) launch_down_custom<8, 4, true, true>(p, cfg, st);
+            if (sh4_dn) launch_down_custom<8, 4, true, true>(p, cfg, st);
             else launch_down_custom<8, 4, true, false>(p, cfg, st);
             return;
           }
         }
       }
     }
-    launch_pdl(kCs && p.w.c2.code ? kernel_cs : k_moe_down<W, R>, dim3(kDim / 16 / R), dim3(32 * W), smem, st, cfg.pdl,
+    launch_pdl(cs_dn ? kernel_cs : k_moe_down<W, R>, dim3(kDim / 16 / R), dim3(32 * W), smem, st, cfg.pdl,
                p);
   } else {
     constexpr bool kCs = W == 8 && R == 4;  // the engine's (down16 2)
@@ -3026,7 +3028,8 @@ void launch_down(const Params& p, const MoeCfg& cfg, cudaStream_t st) {
       if constexpr (kCs) return k_moe_down_r16<W, R, true>;
       else return k_moe_down_r16<W, R>;
     }();
-    launch_pdl(kCs && p.w.c2.code ? kernel_cs : k_moe_down_r16<W, R>, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl,
+    const bool cs_dn16 = kCs && p.w.c2.code && (!p.w.sh_w2_4 || (p.w.sh_s2_4 && p.w.sh_c2.code));
+    launch_pdl(cs_dn16 ? kernel_cs : k_moe_down_r16<W, R>, dim3(kDim / 16 / R), dim3(32 * W), 0, st, cfg.pdl,
                p);
   }
 }
