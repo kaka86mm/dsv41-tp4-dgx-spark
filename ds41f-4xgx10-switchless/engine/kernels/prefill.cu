@@ -6741,7 +6741,7 @@ void prefill_tune_poll() {
 size_t moe_prefill_workspace_bytes(int M, int E) {
   size_t b = carve(nullptr, M, E).bytes;
   if (pf_lean_mem_on() && pf_moe_at_env() > 0 && !moe_prefill_fuses(M)) {
-    constexpr int kMaxFuseM = (12u << 20) / (kTopK * (256 + kInterP));  // 2730
+    constexpr int kMaxFuseM = (12u << 20) / (kTopK * (256 + kInterP));  // 2520
     const size_t fb = carve(nullptr, std::min(M, kMaxFuseM), E).bytes;
     if (fb > b) b = fb;
   }
@@ -6987,6 +6987,21 @@ static void ensure_up_v7_attrs() {
   (void)once;
 }
 
+static void ensure_up_v3_attrs() {
+  static const bool once = [] {
+    auto reg = [](auto k) {
+      CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, kUpV3Smem));
+      CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    };
+    reg(k_moe_up_v3<false, false>);
+    reg(k_moe_up_v3<false, true>);
+    reg(k_moe_up_v3<true, false>);
+    reg(k_moe_up_v3<true, true>);
+    return true;
+  }();
+  (void)once;
+}
+
 void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
                         const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg, int ag_slices,
                         int ag_q) {
@@ -7083,6 +7098,7 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
       a128.ntiles = b.ntiles128;
       a128.tiles = b.tiles128;
       if (up_v2 == 2) {
+        ensure_up_v3_attrs();
         auto k = cs13 ? (h ? k_moe_up_v3<true, true> : k_moe_up_v3<false, true>)
                       : (h ? k_moe_up_v3<true, false> : k_moe_up_v3<false, false>);
         launch_pdl(k, dim3(kInterP / 64, maxt128), dim3(256), kUpV3Smem, st, true, a128);

@@ -64,16 +64,120 @@ bump_hairpin_queues() {
     fi
   done
   if [ "$reloaded" -eq 1 ]; then
-    echo "[$HOST] Waiting for all 4 ring interfaces to regain carrier + IPv4..."
-    for _ in $(seq 1 20); do
+    echo "[$HOST] Waiting for all 4 ring interfaces (IPv4 + carrier) and 4 IB ports ACTIVE..."
+    for _ in $(seq 1 60); do
       ok=1
       for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
-        ip -4 addr show dev "$dev" | grep -q "inet " || ok=0
+        ip -4 addr show dev "$dev" 2>/dev/null | grep -q "inet " || ok=0
+        [ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null || echo 0)" = 1 ] || ok=0
+      done
+      for ib in "$IB_D0_F0" "$IB_D0_F1" "$IB_D1_F0" "$IB_D1_F1"; do
+        ib_port_active "$ib" || ok=0
       done
       [ "$ok" -eq 1 ] && break
       sleep 0.5
     done
+    if [ "$ok" -ne 1 ]; then
+      echo "[$HOST] ERROR: timeout (30s) waiting for ring interfaces/IB ports after hairpin_queue_size reload:" >&2
+      for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
+        ip -4 addr show dev "$dev" 2>/dev/null | grep -q "inet " || echo "  $dev: no IPv4 address" >&2
+        [ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null || echo 0)" = 1 ] || echo "  $dev: carrier down" >&2
+      done
+      for ib in "$IB_D0_F0" "$IB_D0_F1" "$IB_D1_F0" "$IB_D1_F1"; do
+        ib_port_active "$ib" || echo "  $ib: port 1 not ACTIVE" >&2
+      done
+      exit 1
+    fi
   fi
+}
+
+ib_port_active() {
+  local ib="$1" st
+  if [ -r "/sys/class/infiniband/$ib/ports/1/state" ]; then
+    st=$(cat "/sys/class/infiniband/$ib/ports/1/state" 2>/dev/null || echo "")
+    [[ "$st" == *ACTIVE* ]]
+  else
+    ibv_devinfo -d "$ib" 2>/dev/null | grep -q "state:.*ACTIVE"
+  fi
+}
+
+set_host_params() {
+  case "$HOST" in
+    "$R0_HOST")
+      # Rank 0 <-> Rank 2 (D0 via R1, D1 via R3); Rank 0 hairpins R1 <-> R3 on D1
+      ROUTE_IPS=("$R2_D0_F1_IP" "$R2_D1_F0_IP")
+      ROUTE_VIAS=("$R1_D0_F1_IP" "$R3_D1_F0_IP")
+      ROUTE_DEVS=("$D0_F0" "$D1_F1")
+      ROUTE_SRCS=("$R0_D0_F0_IP" "$R0_D1_F1_IP")
+      INGRESS_DEVS=("$D1_F0" "$D1_F1")
+      TX_TAG_ARGS=("${IB_D0_F0}:${R2_D0_F1_IP}" "${IB_D1_F1}:${R2_D1_F0_IP}")
+      ;;
+    "$R1_HOST")
+      # Rank 1 <-> Rank 3 (D0 via R2, D1 via R0); Rank 1 hairpins R0 <-> R2 on D0
+      ROUTE_IPS=("$R3_D0_F1_IP" "$R3_D1_F0_IP")
+      ROUTE_VIAS=("$R2_D0_F1_IP" "$R0_D1_F0_IP")
+      ROUTE_DEVS=("$D0_F0" "$D1_F1")
+      ROUTE_SRCS=("$R1_D0_F0_IP" "$R1_D1_F1_IP")
+      INGRESS_DEVS=("$D0_F1" "$D0_F0")
+      TX_TAG_ARGS=("${IB_D0_F0}:${R3_D0_F1_IP}" "${IB_D1_F1}:${R3_D1_F0_IP}")
+      ;;
+    "$R2_HOST")
+      # Rank 2 <-> Rank 0 (D0 via R1, D1 via R3); Rank 2 hairpins R1 <-> R3 on D0
+      ROUTE_IPS=("$R0_D0_F0_IP" "$R0_D1_F1_IP")
+      ROUTE_VIAS=("$R1_D0_F0_IP" "$R3_D1_F1_IP")
+      ROUTE_DEVS=("$D0_F1" "$D1_F0")
+      ROUTE_SRCS=("$R2_D0_F1_IP" "$R2_D1_F0_IP")
+      INGRESS_DEVS=("$D0_F1" "$D0_F0")
+      TX_TAG_ARGS=("${IB_D0_F1}:${R0_D0_F0_IP}" "${IB_D1_F0}:${R0_D1_F1_IP}")
+      ;;
+    "$R3_HOST")
+      # Rank 3 <-> Rank 1 (D0 via R2, D1 via R0); Rank 3 hairpins R0 <-> R2 on D1
+      ROUTE_IPS=("$R1_D0_F0_IP" "$R1_D1_F1_IP")
+      ROUTE_VIAS=("$R2_D0_F0_IP" "$R0_D1_F1_IP")
+      ROUTE_DEVS=("$D0_F1" "$D1_F0")
+      ROUTE_SRCS=("$R3_D0_F1_IP" "$R3_D1_F0_IP")
+      INGRESS_DEVS=("$D1_F0" "$D1_F1")
+      TX_TAG_ARGS=("${IB_D0_F1}:${R1_D0_F0_IP}" "${IB_D1_F0}:${R1_D1_F1_IP}")
+      ;;
+    *)
+      echo "Unknown host: $HOST (expected one of: $R0_HOST $R1_HOST $R2_HOST $R3_HOST)" >&2
+      exit 2
+      ;;
+  esac
+}
+
+do_up_net() {
+  if [ "$(id -u)" -ne 0 ]; then echo "Run with sudo"; exit 1; fi
+  set_host_params
+  sysctl -qw net.ipv4.ip_forward=1
+  sysctl -qw net.ipv4.conf.all.rp_filter=0
+  sysctl -qw net.ipv4.conf.default.rp_filter=0
+  for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
+    sysctl -qw "net.ipv4.conf.${dev}.rp_filter=0"
+  done
+  bump_hairpin_queues
+  clear_tc
+  for i in 0 1; do
+    ip route replace "${ROUTE_IPS[$i]}/32" via "${ROUTE_VIAS[$i]}" dev "${ROUTE_DEVS[$i]}" src "${ROUTE_SRCS[$i]}"
+  done
+  case "$HOST" in
+    "$R0_HOST")
+      add_hairpin_pair "$D1_F0" "$D1_F1" "$R0_D1_F1_MAC" "$R3_D1_F0_MAC"
+      add_hairpin_pair "$D1_F1" "$D1_F0" "$R0_D1_F0_MAC" "$R1_D1_F1_MAC"
+      ;;
+    "$R1_HOST")
+      add_hairpin_pair "$D0_F1" "$D0_F0" "$R1_D0_F0_MAC" "$R2_D0_F1_MAC"
+      add_hairpin_pair "$D0_F0" "$D0_F1" "$R1_D0_F1_MAC" "$R0_D0_F0_MAC"
+      ;;
+    "$R2_HOST")
+      add_hairpin_pair "$D0_F1" "$D0_F0" "$R2_D0_F0_MAC" "$R3_D0_F1_MAC"
+      add_hairpin_pair "$D0_F0" "$D0_F1" "$R2_D0_F1_MAC" "$R1_D0_F0_MAC"
+      ;;
+    "$R3_HOST")
+      add_hairpin_pair "$D1_F0" "$D1_F1" "$R3_D1_F1_MAC" "$R2_D1_F0_MAC"
+      add_hairpin_pair "$D1_F1" "$D1_F0" "$R3_D1_F0_MAC" "$R0_D1_F1_MAC"
+      ;;
+  esac
 }
 
 stop_tx_tag() {
@@ -108,47 +212,48 @@ clear_tc() {
 }
 
 case "$ACTION" in
-  up)
-    if [ "$(id -u)" -ne 0 ]; then echo "Run with sudo"; exit 1; fi
-    sysctl -qw net.ipv4.ip_forward=1
-    sysctl -qw net.ipv4.conf.all.rp_filter=0
-    sysctl -qw net.ipv4.conf.default.rp_filter=0
-    for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
-      sysctl -qw "net.ipv4.conf.${dev}.rp_filter=0"
+  up-net)
+    do_up_net
+    echo "[$HOST] Hardware ConnectX-7 hairpin UP (net)"
+    ;;
+  exec-tx-tag)
+    set_host_params
+    if [ ! -x "$TX_TAG_BIN" ]; then
+      echo "[$HOST] ERROR: $TX_TAG_BIN missing; compile cx7_tx_tag.c first" >&2
+      exit 1
+    fi
+    exec "$TX_TAG_BIN" "${TX_TAG_ARGS[@]}"
+    ;;
+  verify)
+    set_host_params
+    bad=0
+    if ! pgrep -x cx7_tx_tag >/dev/null; then
+      echo "[$HOST] missing: cx7_tx_tag process not running" >&2
+      bad=1
+    fi
+    routes=$(ip -4 route show 2>/dev/null || true)
+    for i in 0 1; do
+      if ! grep -F "${ROUTE_IPS[$i]}/32 via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" <<< "$routes" >/dev/null; then
+        echo "[$HOST] missing: route ${ROUTE_IPS[$i]}/32 via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" >&2
+        bad=1
+      fi
     done
-    bump_hairpin_queues
-    clear_tc
-    if [ "$HOST" = "$R0_HOST" ]; then
-      # Rank 0 <-> Rank 2 (D0 via R1, D1 via R3); Rank 0 hairpins R1 <-> R3 on D1
-      ip route replace "${R2_D0_F1_IP}/32" via "$R1_D0_F1_IP" dev "$D0_F0" src "$R0_D0_F0_IP"
-      ip route replace "${R2_D1_F0_IP}/32" via "$R3_D1_F0_IP" dev "$D1_F1" src "$R0_D1_F1_IP"
-      add_hairpin_pair "$D1_F0" "$D1_F1" "$R0_D1_F1_MAC" "$R3_D1_F0_MAC"
-      add_hairpin_pair "$D1_F1" "$D1_F0" "$R0_D1_F0_MAC" "$R1_D1_F1_MAC"
-      start_tx_tag "${IB_D0_F0}:${R2_D0_F1_IP}" "${IB_D1_F1}:${R2_D1_F0_IP}"
-    elif [ "$HOST" = "$R1_HOST" ]; then
-      # Rank 1 <-> Rank 3 (D0 via R2, D1 via R0); Rank 1 hairpins R0 <-> R2 on D0
-      ip route replace "${R3_D0_F1_IP}/32" via "$R2_D0_F1_IP" dev "$D0_F0" src "$R1_D0_F0_IP"
-      ip route replace "${R3_D1_F0_IP}/32" via "$R0_D1_F0_IP" dev "$D1_F1" src "$R1_D1_F1_IP"
-      add_hairpin_pair "$D0_F1" "$D0_F0" "$R1_D0_F0_MAC" "$R2_D0_F1_MAC"
-      add_hairpin_pair "$D0_F0" "$D0_F1" "$R1_D0_F1_MAC" "$R0_D0_F0_MAC"
-      start_tx_tag "${IB_D0_F0}:${R3_D0_F1_IP}" "${IB_D1_F1}:${R3_D1_F0_IP}"
-    elif [ "$HOST" = "$R2_HOST" ]; then
-      # Rank 2 <-> Rank 0 (D0 via R1, D1 via R3); Rank 2 hairpins R1 <-> R3 on D0
-      ip route replace "${R0_D0_F0_IP}/32" via "$R1_D0_F0_IP" dev "$D0_F1" src "$R2_D0_F1_IP"
-      ip route replace "${R0_D1_F1_IP}/32" via "$R3_D1_F1_IP" dev "$D1_F0" src "$R2_D1_F0_IP"
-      add_hairpin_pair "$D0_F1" "$D0_F0" "$R2_D0_F0_MAC" "$R3_D0_F1_MAC"
-      add_hairpin_pair "$D0_F0" "$D0_F1" "$R2_D0_F1_MAC" "$R1_D0_F0_MAC"
-      start_tx_tag "${IB_D0_F1}:${R0_D0_F0_IP}" "${IB_D1_F0}:${R0_D1_F1_IP}"
-    elif [ "$HOST" = "$R3_HOST" ]; then
-      # Rank 3 <-> Rank 1 (D0 via R2, D1 via R0); Rank 3 hairpins R0 <-> R2 on D1
-      ip route replace "${R1_D0_F0_IP}/32" via "$R2_D0_F0_IP" dev "$D0_F1" src "$R3_D0_F1_IP"
-      ip route replace "${R1_D1_F1_IP}/32" via "$R0_D1_F1_IP" dev "$D1_F0" src "$R3_D1_F0_IP"
-      add_hairpin_pair "$D1_F0" "$D1_F1" "$R3_D1_F1_MAC" "$R2_D1_F0_MAC"
-      add_hairpin_pair "$D1_F1" "$D1_F0" "$R3_D1_F0_MAC" "$R0_D1_F1_MAC"
-      start_tx_tag "${IB_D0_F1}:${R1_D0_F0_IP}" "${IB_D1_F0}:${R1_D1_F1_IP}"
+    for dev in "${INGRESS_DEVS[@]}"; do
+      out=$(tc -s filter show dev "$dev" ingress 2>/dev/null || true)
+      if [[ "$out" != *88b5* ]] || [[ "$out" != *in_hw* ]]; then
+        echo "[$HOST] missing: ingress tc flower 0x88b5 in_hw on $dev" >&2
+        bad=1
+      fi
+    done
+    [ "$bad" -eq 0 ] || exit 1
+    exit 0
+    ;;
+  up)
+    do_up_net
+    if systemctl cat cx7-tx-tag.service >/dev/null 2>&1 || [ -f /etc/systemd/system/cx7-tx-tag.service ]; then
+      systemctl start cx7-tx-tag.service
     else
-      echo "Unknown host: $HOST (expected one of: $R0_HOST $R1_HOST $R2_HOST $R3_HOST)"
-      exit 2
+      start_tx_tag "${TX_TAG_ARGS[@]}"
     fi
     echo "[$HOST] Hardware ConnectX-7 hairpin UP"
     ;;
@@ -165,7 +270,10 @@ case "$ACTION" in
     ;;
   status)
     echo "=== [$HOST] cx7_tx_tag daemon ==="
-    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    if pgrep -x cx7_tx_tag >/dev/null; then
+      echo "running (pid $(pgrep -x cx7_tx_tag | tr '\n' ' ' | sed 's/ $//'))"
+      cat "$LOG_FILE" 2>/dev/null || true
+    elif [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
       echo "running (pid $(cat "$PID_FILE"))"
       cat "$LOG_FILE" 2>/dev/null || true
     else
@@ -189,7 +297,7 @@ case "$ACTION" in
     done
     ;;
   *)
-    echo "Usage: sudo bash $0 {up|down|status}"
+    echo "Usage: sudo bash $0 {up|up-net|exec-tx-tag|down|status|verify}"
     exit 2
     ;;
 esac

@@ -11,6 +11,54 @@ fn invalid(msg: &str) -> String {
     format!("cannot read the video: {msg}")
 }
 
+fn url_host(url: &str) -> Option<&str> {
+    let after = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
+    let auth = after.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    if let Some(rest) = hostport.strip_prefix('[') {
+        return rest.find(']').map(|end| &rest[..end]);
+    }
+    Some(hostport.split(':').next().unwrap_or(""))
+}
+
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || o[0] >= 240
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        }
+        IpAddr::V6(v) => {
+            v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_unicast_link_local()
+                || (v.segments()[0] & 0xfe00) == 0xfc00
+                || v.to_ipv4_mapped().map_or(false, |m| is_non_public_ip(IpAddr::V4(Ipv4Addr::from(m))))
+        }
+    }
+}
+
+/// Refuse literal private/loopback/link-local/CGNAT/etc. hosts before any fetch can happen.
+fn reject_non_public_host(url: &str) -> Result<(), String> {
+    let Some(host) = url_host(url) else { return Ok(()) };
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else { return Ok(()) };
+    if is_non_public_ip(ip) {
+        return Err(invalid(&format!("video URL host {host} is not a public address")));
+    }
+    Ok(())
+}
+
 /// The most videos one request may forward to the encoder.
 const MAX_VIDEOS: usize = 8;
 
@@ -43,6 +91,10 @@ fn sanitized(obj: Option<&Map<String, Value>>, url: Option<String>, data: Option
         Some(s) if s.is_empty() => return Err(invalid("video URL must not be empty")),
         Some(s) if !(s.starts_with("data:") || s.starts_with("http://") || s.starts_with("https://")) => {
             return Err(invalid("video URL must be a data: URL or http(s)"));
+        }
+        Some(s) if s.starts_with("http://") || s.starts_with("https://") => {
+            reject_non_public_host(&s)?;
+            Some(s)
         }
         other => other,
     };
@@ -192,6 +244,13 @@ mod tests {
         // an empty or unsupported URL is refused, not forwarded
         assert!(record(&json!({"type":"video_url","video_url":{"url":""}})).is_err());
         assert!(record(&json!({"type":"video_url","video_url":{"url":"file:///etc/passwd"}})).is_err());
+        // literal private/loopback/link-local/CGNAT hosts are refused before fetch (SSRF guard)
+        for host in ["127.0.0.1", "10.220.0.2", "192.168.1.10", "169.254.169.254", "[::1]", "0.0.0.0", "100.64.0.1"] {
+            let url = format!("http://{host}/clip.mp4");
+            let err = record(&json!({"type":"video_url","video_url":{"url":url}})).unwrap_err();
+            assert!(err.contains("not a public address"), "{host}: {err}");
+        }
+        assert!(record(&json!({"type":"video_url","video_url":{"url":"https://8.8.8.8/a.mp4"}})).is_ok());
     }
 
     #[test]

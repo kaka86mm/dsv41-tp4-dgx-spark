@@ -614,7 +614,10 @@ pub(crate) async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, bo
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid JSON: {e}")),
     };
     drop(body);
-    let (resp_model, is_glp) = resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str));
+    let (resp_model, is_glp) = match resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str)) {
+        Ok(v) => v,
+        Err(e) => return anthropic_error(e.0, &anthropic_error_type(e.0), e.2),
+    };
     let oai = match anthropic_to_openai(&req) {
         Ok(v) => v,
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
@@ -1087,9 +1090,9 @@ mod tests {
         let p = prepare(&cfg(), &anthropic_to_openai(&base(json!({"thinking": {"type": "disabled"}, "stop_sequences": ["x"]}))).unwrap()).unwrap();
         assert_eq!(p.mode, ThinkingMode::Chat);
         assert_eq!(p.stops, vec!["x".to_string()]);
-        // max_tokens omitted defaults to the server cap; bad max_tokens is rejected
+        // max_tokens omitted defaults to the server default; bad max_tokens is rejected
         let p = prepare(&cfg(), &anthropic_to_openai(&json!({"messages": [{"role": "user", "content": "hi"}]})).unwrap()).unwrap();
-        assert_eq!(p.max_tokens, cfg().max_tokens_cap);
+        assert_eq!(p.max_tokens, cfg().default_max_tokens);
         for bad in [json!(0), json!(-1), json!("5"), json!(1.5)] {
             assert!(anthropic_to_openai(&base(json!({"max_tokens": bad.clone()}))).is_err(), "max_tokens {bad}");
         }

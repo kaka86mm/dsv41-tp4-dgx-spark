@@ -134,6 +134,8 @@
 #include "server/serve.h"
 #include "weights/loader.h"
 
+extern char** environ;
+
 namespace {
 
 using namespace srv;
@@ -580,6 +582,17 @@ uint64_t run_id(const Args& a) {
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
   h = keepfile::fnv(o, sizeof o, h);
+  static const char* const kRunEnv[] = {
+      "DSGB10_DEC_FP4",       "DSGB10_DEC_FP4_SKIP",  "DSGB10_DEC_GATE",      "DSGB10_WIDE_FP4",
+      "DSGB10_PF_DENSE_FP4",  "DSGB10_PF_MOE_FP4",    "DSGB10_OEA",           "DSGB10_PF_ATTN32",
+      "DSGB10_PF_MOE_AT_BF16", "DSGB10_PF_MOE_BF16RS", "DSGB10_WIDE_BF16RS",   "DSGB10_PF_WOA_FP8"};
+  for (const char* name : kRunEnv) {
+    h = keepfile::fnv(name, std::strlen(name), h);
+    const char* v = std::getenv(name);
+    const uint8_t has = v ? 1 : 0;
+    h = keepfile::fnv(&has, 1, h);
+    if (v) h = keepfile::fnv(v, std::strlen(v), h);
+  }
   uint32_t alpha_bits = 0;
   std::memcpy(&alpha_bits, &a.glp_alpha, sizeof alpha_bits);
   return keepfile::fnv(&alpha_bits, sizeof alpha_bits, h);
@@ -588,33 +601,45 @@ uint64_t run_id(const Args& a) {
 // Deterministic 64-bit FNV-1a of the DSGB10_* control-flow variables that must be identical on every
 // rank: all four ranks compare it right after the ring connects (before any weights load).
 uint64_t env_parity_hash() {
-  static const char* const kNames[] = {
-      "DSGB10_DEC_FP4",       "DSGB10_DEC_FP4_SKIP", "DSGB10_DEC_GATE",      "DSGB10_WIDE_FP4",
-      "DSGB10_WIDE",          "DSGB10_WIDE_EXACT",   "DSGB10_WIDE_DENSE_RG", "DSGB10_WIDE_DENSE_RG_HI",
-      "DSGB10_EXACT_SOLO",    "DSGB10_NORM_EXACT",   "DSGB10_COPY",          "DSGB10_COPY_SAM",
-      "DSGB10_OEA",           "DSGB10_PLD",          "DSGB10_DRAFT1",        "DSGB10_DRAFT_MAX",
-      "DSGB10_DRAFT_MAXB",    "DSGB10_DRAFT_FP4",    "DSGB10_PF_DENSE_FP4",  "DSGB10_PF_MOE_FP4",
-      "DSGB10_PF_ATTN32",     "DSGB10_PF_ATTN_V3",   "DSGB10_PF_ATTN_V32",   "DSGB10_PF_UP_V2",
-      "DSGB10_PF_DOWN_V2",    "DSGB10_PF_WOA_VAR",   "DSGB10_PF_HC_V2",      "DSGB10_PF_LEAN_MEM",
-      "DSGB10_PF_MISC_V2",    "DSGB10_PF_QNORM_FUSE","DSGB10_PF_AG_COMP",    "DSGB10_PF_AG_KVQ",
-      "DSGB10_PF_PACK_V2",    "DSGB10_PF_L2_PIN",    "DSGB10_PF_FP8_SWZ",    "DSGB10_PF_FP8_TILE",   "DSGB10_MOE_UP_OPT",
-      "DSGB10_MOE_UP16_OPT",  "DSGB10_MOE_DN_OPT",   "DSGB10_MOE_DN_M",      "DSGB10_FUSED_MOE",
-      "DSGB10_FUSED_MOE_OPT", "DSGB10_FUSED_MOE_R8", "DSGB10_DRAFT_SC",      "DSGB10_WIDE_BF16RS",
-      "DSGB10_WIDE_ATTN_PIPE","DSGB10_WIDE_PIPE",    "DSGB10_GSAMPLE",
-      "DSGB10_CERT",          "DSGB10_WIDE_CERT",    "DSGB10_RING_RQP",      "DSGB10_RING_PIPE",
-      "DSGB10_RING_RSLACK",   "DSGB10_BULK_CHUNK",   "DSGB10_SPILL_URING",   "DSGB10_PARTIAL_UNSPILL",
-      "DSGB10_WIDE_OPT",      "DSGB10_DRAFT_OEA",    "DSGB10_DRAFT_GATE_FP8", "DSGB10_ATTN_SPLITS_AUTO",
-      "DSGB10_FUSE_MIX_AR",   "DSGB10_BATCH_CERT",   "DSGB10_CERT_2T_128",   "DSGB10_L2PF_WIDE",
-      "DSGB10_WIDE_DENSE_RG_MAXR", "DSGB10_DRAFT_AR_BULK", "DSGB10_WIDE_MOE_BM", "DSGB10_RING_DIRECT",
-      "DSGB10_RING_RSBAL",    "DSGB10_BULK_PDL",     "DSGB10_DRAFT_WIDE_SH_SIDE", "DSGB10_DRAFT_WIDE_OPT",
-  };
+  static const char* const kLocalExact[] = {
+      "DSGB10_HOME",          "DSGB10_BIN",           "DSGB10_FRONT_BIN",     "DSGB10_ADDR",
+      "DSGB10_PORT",          "DSGB10_KEY_FILE",      "DSGB10_PROD",          "DSGB10_MODE",
+      "DSGB10_ENCODING",      "DSGB10_ENGINE_ARGS",   "DSGB10_FRONT_ARGS",    "DSGB10_STORE_RAM_GIB",
+      "DSGB10_STORE_MIN_AVAIL_GIB", "DSGB10_KEEP_GIB", "DSGB10_SESSION_MARGIN_GIB", "DSGB10_PF_PROF",
+      "DSGB10_TRACE",         "DSGB10_DUMP",          "DSGB10_LOG",           "DSGB10_FLEET"};
+  static const char* const kLocalPrefix[] = {"DSGB10_TRACE", "DSGB10_DUMP", "DSGB10_LOG"};
+  std::vector<std::string> entries;
+  if (environ)
+    for (char** e = environ; *e; ++e) {
+      const char* s = *e;
+      const char* eq = std::strchr(s, '=');
+      if (!eq) continue;
+      const size_t klen = (size_t)(eq - s);
+      if (klen < 7 || std::strncmp(s, "DSGB10_", 7) != 0) continue;
+      bool skip = false;
+      for (const char* p : kLocalPrefix) {
+        const size_t pl = std::strlen(p);
+        if (klen >= pl && std::strncmp(s, p, pl) == 0) {
+          skip = true;
+          break;
+        }
+      }
+      if (skip) continue;
+      for (const char* n : kLocalExact) {
+        if (std::strlen(n) == klen && std::strncmp(s, n, klen) == 0) {
+          skip = true;
+          break;
+        }
+      }
+      if (skip) continue;
+      entries.emplace_back(s);
+    }
+  std::sort(entries.begin(), entries.end());
   uint64_t h = 1469598103934665603ull;
-  for (const char* name : kNames) {
-    h = keepfile::fnv(name, std::strlen(name), h);
-    const char* v = std::getenv(name);
-    const uint8_t has = v ? 1 : 0;
-    h = keepfile::fnv(&has, 1, h);
-    if (v) h = keepfile::fnv(v, std::strlen(v), h);
+  for (const std::string& e : entries) {
+    h = keepfile::fnv(e.data(), e.size(), h);
+    const char z = '\0';
+    h = keepfile::fnv(&z, 1, h);
   }
   return h;
 }
@@ -709,19 +734,21 @@ int main(int argc, char** argv) {
   const uint64_t mine[4] = {glp_ok ? 1ull : 0ull, m.glp_fingerprint(), env_hash, flags_bits};
   uint64_t parity[4][4];
   ring.allgather_host(mine, parity, sizeof mine);
-  bool glp_all_ok = true, glp_fp_same = true, env_same = true;
+  bool glp_all_ok = true, glp_fp_same = true, env_same = true, flags_same = true;
   for (int r = 0; r < 4; ++r) {
     glp_all_ok = glp_all_ok && parity[r][0] != 0;
     glp_fp_same = glp_fp_same && parity[r][1] == parity[0][1];
     env_same = env_same && parity[r][2] == parity[0][2];
+    flags_same = flags_same && parity[r][3] == parity[0][3];
   }
-  if (!glp_all_ok || !glp_fp_same || !env_same) {
+  if (!glp_all_ok || !glp_fp_same || !env_same || !flags_same) {
     std::fprintf(stderr,
-                 "rank %d: GLP/env parity mismatch across ranks (%s%s%s): glp_ok=[%llu %llu %llu %llu] "
+                 "rank %d: GLP/env parity mismatch across ranks (%s%s%s%s): glp_ok=[%llu %llu %llu %llu] "
                  "glp_fingerprint=[%016llx %016llx %016llx %016llx] env_hash=[%016llx %016llx %016llx %016llx] "
                  "flags=[%llu %llu %llu %llu]%s%s\n",
                  a.rank, !glp_all_ok ? "glp_ok " : "", !glp_fp_same ? "glp_fingerprint " : "",
-                 !env_same ? "env_hash" : "", (unsigned long long)parity[0][0], (unsigned long long)parity[1][0],
+                 !env_same ? "env_hash " : "", !flags_same ? "flags" : "", (unsigned long long)parity[0][0],
+                 (unsigned long long)parity[1][0],
                  (unsigned long long)parity[2][0], (unsigned long long)parity[3][0], (unsigned long long)parity[0][1],
                  (unsigned long long)parity[1][1], (unsigned long long)parity[2][1], (unsigned long long)parity[3][1],
                  (unsigned long long)parity[0][2], (unsigned long long)parity[1][2], (unsigned long long)parity[2][2],

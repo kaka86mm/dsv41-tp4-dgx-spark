@@ -78,7 +78,10 @@ pub(crate) async fn completions(State(app): State<Arc<App>>, headers: HeaderMap,
     drop(body);
     let Some(r) = req.as_object() else { return bad_request("the request body must be a JSON object") };
     let extra = r.get("extra_body").and_then(Value::as_object);
-    let (resp_model, is_glp) = resolve_model_glp(&app.cfg, r.get("model").and_then(Value::as_str));
+    let (resp_model, is_glp) = match resolve_model_glp(&app.cfg, r.get("model").and_then(Value::as_str)) {
+        Ok(v) => v,
+        Err(e) => return e.response(),
+    };
 
     if let Some(n) = r.get("n").filter(|v| !v.is_null()) {
         if num_i64(n) != Some(1) {
@@ -152,7 +155,7 @@ pub(crate) async fn completions(State(app): State<Arc<App>>, headers: HeaderMap,
     let prompt_text_for_session = app.tok.decode(&ids);
 
     let max_tokens = match r.get("max_tokens").filter(|v| !v.is_null()) {
-        None => 16u32.min(app.cfg.max_tokens_cap),
+        None => app.cfg.default_max_tokens.min(app.cfg.max_tokens_cap),
         Some(v) => match num_i64(v) {
             Some(n) if n >= 1 => (n as u64).min(app.cfg.max_tokens_cap as u64) as u32,
             _ => return bad_request("max_tokens must be a positive integer"),

@@ -69,7 +69,7 @@ SOCK=$RUN/engine.sock ADMIN=$RUN/front.admin
 OWNERF=$RING_OWNER
 WS=("${FLEET_WORKERS[@]}")  # ranks 1-3
 MOCK=${DSGB10_MOCK:-0}
-SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
 KEEP=${KEEP:-5} LOG_MIB=${LOG_MIB:-64}
 READY_S=${READY_S:-600}           # rank 0 must be listening this long after it starts (it takes ~60 s)
 MAX_FAILS=${MAX_FAILS:-5}         # more failures than this within FAIL_WINDOW s: give up, stop everything
@@ -208,6 +208,53 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
 
 avail_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
 
+hairpin_preflight() {  # DSGB10_RING_DIRECT=3: verify (and once heal) CX-7 HW hairpin on all 4 nodes
+  local hp_cmd_v hp_cmd_h idx name target out rc failed=0 w r=1
+  local -a names=() targets=() bad=()
+  hp_cmd_v='[ -f /opt/dsgb10-hairpin/setup-nic-hairpin.sh ] || exit 0; sudo -n /opt/dsgb10-hairpin/setup-nic-hairpin.sh verify'
+  hp_cmd_h='[ -f /opt/dsgb10-hairpin/setup-nic-hairpin.sh ] || exit 0; if systemctl cat cx7-tx-tag.service >/dev/null 2>&1 || [ -f /etc/systemd/system/cx7-tx-tag.service ]; then sudo -n systemctl restart cx7-hairpin.service cx7-tx-tag.service; else sudo -n /opt/dsgb10-hairpin/setup-nic-hairpin.sh up; fi'
+  names+=("${FLEET_RANK0_NAME:-rank 0}") targets+=(local)
+  for w in "${WS[@]}"; do names+=("$w") targets+=("$w"); done
+  for idx in "${!names[@]}"; do
+    rc=0
+    if [ "${targets[$idx]}" = local ]; then
+      out=$(bash -c "$hp_cmd_v" 2>&1) || rc=$?
+    else
+      out=$("${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1) || rc=$?
+    fi
+    if [ "$rc" != 0 ]; then
+      log "CX-7 hairpin verify failed on ${names[$idx]} (rc=$rc): $(tr '\n' '|' <<< "${out:-no output}")"
+      bad+=("$idx")
+    fi
+  done
+  if [ ${#bad[@]} -gt 0 ]; then
+    for idx in "${bad[@]}"; do
+      log "CX-7 hairpin: attempting automatic heal on ${names[$idx]}"
+      if [ "${targets[$idx]}" = local ]; then
+        bash -c "$hp_cmd_h" >/dev/null 2>&1 || log "CX-7 hairpin heal command failed on ${names[$idx]}"
+      else
+        "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_h" >/dev/null 2>&1 || log "CX-7 hairpin heal command failed on ${names[$idx]}"
+      fi
+    done
+    sleep 2
+    for idx in "${bad[@]}"; do
+      rc=0
+      if [ "${targets[$idx]}" = local ]; then
+        out=$(bash -c "$hp_cmd_v" 2>&1) || rc=$?
+      else
+        out=$("${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1) || rc=$?
+      fi
+      if [ "$rc" != 0 ]; then
+        log "not starting: CX-7 hairpin broken on ${names[$idx]} after heal (verify rc=$rc): $(tr '\n' '|' <<< "${out:-no output}")"
+        failed=1
+      fi
+    done
+    [ "$failed" = 0 ] || return 1
+    log "CX-7 hairpin healed and verified on all nodes"
+  fi
+  return 0
+}
+
 start_engine() {  # strays out, the model files' page cache dropped, memory checked; ranks 1-3, then rank 0
   local ps=() w r a low= old n
   local -a scrub=()
@@ -219,6 +266,9 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     echo "$R0" > "$RUN/rank0.pid"
     log "engine started: the mock, pid $R0, dsfront mock-engine $EARGS"
     return 0
+  fi
+  if [[ $EARGS == *DSGB10_RING_DIRECT=3* ]]; then
+    hairpin_preflight || return 1
   fi
   reap_all 0
   bash -c "python3 '$H/bin/evict_cache.py' $(fleet_model_files 0)" &
@@ -529,8 +579,8 @@ supervise() {
         ppids=()
         r=1
         for w in "${WS[@]}"; do
-          rcmd="pgrep -x $NAME > /dev/null; rc=\$?; f=$RH/logs/rank.$r.log; if [ -s \"\$f\" ]; then sz=\$(stat -c %s \"\$f\" 2>/dev/null || echo 0); if [ \"\$sz\" -gt 104857600 ]; then for i in $old_rot; do [ -f \"\$f.\$i\" ] && mv -f \"\$f.\$i\" \"\$f.\$((i + 1))\" 2>/dev/null; done; cp \"\$f\" \"\$f.1\" 2>/dev/null && : > \"\$f\" 2>/dev/null; fi; fi; exit \$rc"
-          ( exec 6>&- 8>&- 9>&-; "${SSH[@]}" "$w" "$rcmd" ) &
+          rcmd="pgrep -x $NAME > /dev/null; rc=\$?; f=$RH/logs/rank.$r.log; if [ -s \"\$f\" ]; then sz=\$(stat -c %s \"\$f\" 2>/dev/null || echo 0); if [ \"\$sz\" -gt $((LOG_MIB * 1048576)) ]; then for i in $old_rot; do [ -f \"\$f.\$i\" ] && mv -f \"\$f.\$i\" \"\$f.\$((i + 1))\" 2>/dev/null; done; cp \"\$f\" \"\$f.1\" 2>/dev/null && : > \"\$f\" 2>/dev/null; fi; fi; exit \$rc"
+          ( exec 6>&- 8>&- 9>&-; timeout 25 "${SSH[@]}" "$w" "$rcmd" ) &
           ppids+=($!)
           r=$((r + 1))
         done
@@ -629,12 +679,12 @@ cmd_stop() {
   if p=$(sup_pid); then
     echo "service.sh: stopping (supervisor pid $p)"
     kill -TERM "$p"
-    for ((i = 0; i < 240; i++)); do
+    for ((i = 0; i < 360; i++)); do
       kill -0 "$p" 2> /dev/null || break
       sleep 0.5
     done
     if kill -0 "$p" 2> /dev/null; then
-      echo "service.sh: the supervisor still runs after 120 s (pid $p)" >&2
+      echo "service.sh: the supervisor still runs after 180 s (pid $p)" >&2
       return 1
     fi
     echo "service.sh: stopped ($(cut -d' ' -f3- "$RUN/state" 2> /dev/null))"
