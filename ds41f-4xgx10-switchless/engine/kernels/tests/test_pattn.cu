@@ -637,13 +637,14 @@ void test_indexer_blocks_wide_over64k() {
         for (int r = 0; r < R; ++r)
           for (int j = 0; j < nblocks; ++j) hb[(size_t)r * nblocks + j] = j;  // entries [0, nblocks) stay in-bounds of cap=n
         Dev<int> blocks(hb.data(), hb.size());
-        Dev<uint16_t> keys((size_t)R * n);
+        const int kstride = (n + 15) & ~15;
+        Dev<uint16_t> keys((size_t)R * kstride);
         Dev<int> top((size_t)R * K);
         Dev<uint16_t> tkey((size_t)R * K);
         Dev<uint32_t> scratch(attn::index_dense_scratch() / sizeof(uint32_t));
         attn::IndexSel sel{K, top.p, tkey.p, K};
         for (int rep = 0; rep < 2; ++rep) {
-          attn::index_dense_blocks(iq.p, wp.p, pos.p, table.p, R, ratio, ik, blocks.p, nblocks, keys.p, n, sel,
+          attn::index_dense_blocks(iq.p, wp.p, pos.p, table.p, R, ratio, ik, blocks.p, nblocks, keys.p, kstride, sel,
                                    scratch.p, false, 0);
           CUDA_CHECK(cudaDeviceSynchronize());
         }
@@ -664,7 +665,7 @@ void test_indexer_blocks_wide_over64k() {
             if (rv[i] == rv[i - 1]) ++dup;
         }
         int parity_bad = 0;
-        if (nblocks == 1024 && ratio == 1) {
+        if ((nblocks == 1024 || nblocks == 1025) && ratio == 1) {
           // Reference: one row per call takes index_dense_blocks' non-wide dense path; compare top-K sets.
           Dev<int> rtop(K);
           Dev<uint16_t> rkey(K);
@@ -679,7 +680,7 @@ void test_indexer_blocks_wide_over64k() {
             }
             attn::index_dense_blocks(iq.p + (size_t)r * attn::kIdxHeads * attn::kIdxDim, wp.p + (size_t)r * attn::kIdxHeads,
                                      pos.p + r, table.p, 1, ratio, rik, blocks.p + (size_t)r * nblocks, nblocks, keys.p,
-                                     n, rsel, rscratch.p, false, 0);
+                                     kstride, rsel, rscratch.p, false, 0);
             CUDA_CHECK(cudaDeviceSynchronize());
             const std::vector<int> hrt = rtop.host();
             std::vector<int> got, ref;
