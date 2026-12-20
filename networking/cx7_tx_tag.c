@@ -220,9 +220,28 @@ int main(int argc, char** argv) {
       }
       if (pr == 0) continue;
       for (int i = 0; i < nr; ++i) {
+        if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+          fprintf(stderr,
+                  "cx7_tx_tag: poll error/hangup (revents=0x%x) on %s (rule %d); exiting 3 so systemd restarts\n",
+                  (unsigned)pfds[i].revents, ibv_get_device_name(rules[i].ctx->device), i);
+          rc = 3;
+          g_stop = 1;
+          break;
+        }
         if (!(pfds[i].revents & POLLIN)) continue;
         struct ibv_async_event ev;
-        while (ibv_get_async_event(rules[i].ctx, &ev) == 0) {
+        for (;;) {
+          errno = 0;
+          int er = ibv_get_async_event(rules[i].ctx, &ev);
+          if (er != 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            fprintf(stderr,
+                    "cx7_tx_tag: ibv_get_async_event failed on %s (rule %d): %s (errno=%d); exiting 3 so systemd restarts\n",
+                    ibv_get_device_name(rules[i].ctx->device), i, strerror(errno), errno);
+            rc = 3;
+            g_stop = 1;
+            break;
+          }
           enum ibv_event_type et = ev.event_type;
           ibv_ack_async_event(&ev);
           const char* es = ibv_event_type_str(et);
@@ -238,7 +257,7 @@ int main(int argc, char** argv) {
         }
         if (rc != 0) break;
       }
-      if (rc == 3) break;
+      if (rc != 0) break;
     }
     free(pfds);
   }

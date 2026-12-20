@@ -584,8 +584,9 @@ uint64_t run_id(const Args& a) {
   h = keepfile::fnv(o, sizeof o, h);
   static const char* const kRunEnv[] = {
       "DSGB10_DEC_FP4",       "DSGB10_DEC_FP4_SKIP",  "DSGB10_DEC_GATE",      "DSGB10_WIDE_FP4",
-      "DSGB10_PF_DENSE_FP4",  "DSGB10_PF_MOE_FP4",    "DSGB10_OEA",           "DSGB10_PF_ATTN32",
-      "DSGB10_PF_MOE_AT_BF16", "DSGB10_PF_MOE_BF16RS", "DSGB10_WIDE_BF16RS",   "DSGB10_PF_WOA_FP8"};
+      "DSGB10_DRAFT_FP4",     "DSGB10_WIDE_OEA",      "DSGB10_PF_DENSE_FP4",  "DSGB10_PF_MOE_FP4",
+      "DSGB10_OEA",           "DSGB10_PF_ATTN32",     "DSGB10_PF_MOE_AT_BF16", "DSGB10_PF_MOE_BF16RS",
+      "DSGB10_WIDE_BF16RS",   "DSGB10_PF_WOA_FP8"};
   for (const char* name : kRunEnv) {
     h = keepfile::fnv(name, std::strlen(name), h);
     const char* v = std::getenv(name);
@@ -606,8 +607,12 @@ uint64_t env_parity_hash() {
       "DSGB10_PORT",          "DSGB10_KEY_FILE",      "DSGB10_PROD",          "DSGB10_MODE",
       "DSGB10_ENCODING",      "DSGB10_ENGINE_ARGS",   "DSGB10_FRONT_ARGS",    "DSGB10_STORE_RAM_GIB",
       "DSGB10_STORE_MIN_AVAIL_GIB", "DSGB10_KEEP_GIB", "DSGB10_SESSION_MARGIN_GIB", "DSGB10_PF_PROF",
-      "DSGB10_TRACE",         "DSGB10_DUMP",          "DSGB10_LOG",           "DSGB10_FLEET"};
+      "DSGB10_TRACE",         "DSGB10_DUMP",          "DSGB10_LOG",           "DSGB10_FLEET",
+      "DSGB10_COMM_STATS",    "DSGB10_CF_DBG",        "DSGB10_HANG_TAG",       "DSGB10_YIELD_IDLE_S",
+      "DSGB10_HOLD_S",        "DSGB10_NOTE",          "DSGB10_MOCK",           "DSGB10_STORE_MAX_HIST_MIB",
+      "DSGB10_SPILL_BUFFERED"};
   static const char* const kLocalPrefix[] = {"DSGB10_TRACE", "DSGB10_DUMP", "DSGB10_LOG"};
+  static const char* const kLocalSuffix[] = {"_LOG", "_DUMP", "_RANK"};
   std::vector<std::string> entries;
   if (environ)
     for (char** e = environ; *e; ++e) {
@@ -620,6 +625,14 @@ uint64_t env_parity_hash() {
       for (const char* p : kLocalPrefix) {
         const size_t pl = std::strlen(p);
         if (klen >= pl && std::strncmp(s, p, pl) == 0) {
+          skip = true;
+          break;
+        }
+      }
+      if (skip) continue;
+      for (const char* suf : kLocalSuffix) {
+        const size_t sl = std::strlen(suf);
+        if (klen >= sl && std::strncmp(s + klen - sl, suf, sl) == 0) {
           skip = true;
           break;
         }

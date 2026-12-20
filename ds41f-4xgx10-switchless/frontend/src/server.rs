@@ -1319,6 +1319,7 @@ pub(crate) struct Gen {
     gen_bytes: Vec<u8>,
     gen_ends: Vec<usize>,
     stopped: Option<Finish>,
+    user_stopped: bool,
     done: bool,
     eos_id: u32,
     t0: Instant,
@@ -1384,6 +1385,9 @@ impl Gen {
                         if self.stop_ids.contains(&id) {
                             // a stop id ends the output; its text is not part of the answer
                             self.flush(out);
+                            if id != self.eos_id {
+                                self.user_stopped = true;
+                            }
                             self.stopped = Some(Finish::Stop);
                             continue;
                         }
@@ -1424,6 +1428,7 @@ impl Gen {
                         self.release_logprobs(pass_len, hit);
                         if hit {
                             self.matched_stop = self.stopper.matched().map(str::to_string);
+                            self.user_stopped = true;
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
                         }
@@ -1436,6 +1441,7 @@ impl Gen {
                             let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
                             if let Some(keep) = g.check(out_ids, &tail) {
                                 eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
+                                self.user_stopped = true;
                                 self.stopped = Some(Finish::Stop);
                                 self.flush(out);
                                 self.app.engine.cancel(self.req_id);
@@ -1463,6 +1469,8 @@ impl Gen {
                     self.finish_logprobs(self.matched_stop.is_some());
                     let finish = if self.stopped.is_none() && matches!(d.reason, DoneReason::Length | DoneReason::Context) {
                         Finish::Length
+                    } else if self.user_stopped {
+                        self.stopped.unwrap_or(Finish::Stop)
                     } else if !self.raw && self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
                     } else if let Some(f) = self.stopped {
@@ -1590,6 +1598,7 @@ impl Gen {
         self.release_logprobs(pass_len, hit);
         if hit && self.matched_stop.is_none() {
             self.matched_stop = self.stopper.matched().map(str::to_string);
+            self.user_stopped = true;
         }
         if !hit {
             let tail = self.stopper.finish();
@@ -1823,6 +1832,7 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
+        user_stopped: false,
         done: false,
         eos_id: info.eos_id,
         t0: Instant::now(),
@@ -1944,6 +1954,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
+        user_stopped: false,
         done: false,
         eos_id: info.eos_id,
         t0: Instant::now(),
@@ -2127,7 +2138,9 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
         }
         let mut out = Vec::new();
         let mut pending_lps: Vec<TokenLogprob> = Vec::new();
-        let mut tool_calls_seen = 0usize;
+        let think_end_bytes = app.think_end_id.map(|id| app.tok.token_bytes(id).to_vec());
+        let eos_bytes = app.tok.token_bytes(gen.eos_id).to_vec();
+        let mut in_reasoning = p.prompt.ends_with(crate::encoding::THINK_START) && think_end_bytes.is_some();
         loop {
             let end = tokio::select! {
                 biased;
@@ -2135,32 +2148,41 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
                 r = gen.next_stream(&mut out) => r,
             };
             pending_lps.extend(gen.take_logprobs());
-            let batch_all_content = !out.is_empty() && out.iter().all(|d| matches!(d, StreamDelta::Content(_)));
-            let think_end_bytes = app.think_end_id.map(|id| app.tok.token_bytes(id).to_vec());
-            let mut after_think = false;
+            if p.logprobs && in_reasoning {
+                if let Some(te) = think_end_bytes.as_deref() {
+                    if let Some(pos) = pending_lps.iter().position(|t| t.bytes == te) {
+                        pending_lps.drain(..=pos);
+                        in_reasoning = false;
+                    } else {
+                        pending_lps.clear();
+                    }
+                } else {
+                    pending_lps.clear();
+                }
+            }
+            if p.logprobs && !eos_bytes.is_empty() {
+                while pending_lps.last().map_or(false, |t| t.bytes == eos_bytes) {
+                    pending_lps.pop();
+                }
+            }
+            let batch_has_tool = out.iter().any(|d| {
+                matches!(d, StreamDelta::ToolCallStart { .. } | StreamDelta::ToolCallArgs { .. } | StreamDelta::ToolCallDone { .. })
+            });
+            if batch_has_tool {
+                pending_lps.clear();
+            }
             for d in out.drain(..) {
                 match d {
                     StreamDelta::Reasoning(s) => {
-                        if let Some(te) = think_end_bytes.as_deref() {
-                            if let Some(pos) = pending_lps.iter().position(|t| t.bytes == te) {
-                                pending_lps.drain(..=pos);
-                                after_think = true;
-                            } else {
-                                pending_lps.clear();
-                            }
-                        } else {
-                            pending_lps.clear();
-                        }
                         if send(chunk(json!({"reasoning_content": s}), Value::Null, None)).await.is_err() {
                             return;
                         }
                     }
                     StreamDelta::Content(s) => {
-                        let lp = if p.logprobs && (batch_all_content || after_think) && !pending_lps.is_empty() {
+                        let lp = if p.logprobs && !in_reasoning && !batch_has_tool && !pending_lps.is_empty() {
                             let content: Vec<Value> = pending_lps.drain(..).map(|t| t.json()).collect();
                             json!({"content": content})
                         } else {
-                            pending_lps.clear();
                             Value::Null
                         };
                         if send(chunk(json!({"content": s}), lp, None)).await.is_err() {
@@ -2169,7 +2191,6 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
                     }
                     StreamDelta::ToolCallStart { index, name } => {
                         pending_lps.clear();
-                        tool_calls_seen += 1;
                         let tool_id = format!("call_{}", app.random_hex(24));
                         let call = json!({
                             "index": index, "id": tool_id, "type": "function",
@@ -2190,14 +2211,13 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
                     }
                     StreamDelta::ToolCallDone { .. } => {
                         pending_lps.clear();
-                        tool_calls_seen += 1;
                     }
                 }
             }
             match end {
                 Ok(None) => continue,
                 Ok(Some((finish, usage))) => {
-                    if p.logprobs && !pending_lps.is_empty() {
+                    if p.logprobs && !in_reasoning && !pending_lps.is_empty() {
                         let content: Vec<Value> = pending_lps.drain(..).map(|t| t.json()).collect();
                         let _ = send(chunk(json!({}), json!({"content": content}), None)).await;
                     }
@@ -2215,7 +2235,6 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
                 }
             }
         }
-        let _ = tool_calls_seen;
         let _ = tx.send(Event::default().data("[DONE]")).await;
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -3586,16 +3605,20 @@ pub(crate) mod tests {
     #[derive(Clone)]
     struct ScriptReply {
         tokens: Vec<u32>,
+        batches: Vec<Vec<u32>>,
         reason: DoneReason,
         wait_cancel: bool,
     }
 
     impl ScriptReply {
         fn tokens(ids: Vec<u32>, reason: DoneReason) -> Self {
-            ScriptReply { tokens: ids, reason, wait_cancel: false }
+            ScriptReply { tokens: ids, batches: Vec::new(), reason, wait_cancel: false }
+        }
+        fn batches(batches: Vec<Vec<u32>>, reason: DoneReason) -> Self {
+            ScriptReply { tokens: Vec::new(), batches, reason, wait_cancel: false }
         }
         fn wait() -> Self {
-            ScriptReply { tokens: Vec::new(), reason: DoneReason::Cancelled, wait_cancel: true }
+            ScriptReply { tokens: Vec::new(), batches: Vec::new(), reason: DoneReason::Cancelled, wait_cancel: true }
         }
     }
 
@@ -3654,11 +3677,25 @@ pub(crate) mod tests {
                                     continue;
                                 }
                                 let mut ok = true;
-                                for id in &reply.tokens {
-                                    let t = Tokens { req_id: s.req_id, ids: vec![*id], logprobs: Some(vec![-0.25]), top: None };
-                                    if stream.write_all(&Frame::Tokens(t).encode()).await.is_err() {
-                                        ok = false;
-                                        break;
+                                let mut sent_n = 0u32;
+                                if !reply.batches.is_empty() {
+                                    for batch in &reply.batches {
+                                        sent_n += batch.len() as u32;
+                                        let lps = vec![-0.25f32; batch.len()];
+                                        let t = Tokens { req_id: s.req_id, ids: batch.clone(), logprobs: Some(lps), top: None };
+                                        if stream.write_all(&Frame::Tokens(t).encode()).await.is_err() {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    for id in &reply.tokens {
+                                        sent_n += 1;
+                                        let t = Tokens { req_id: s.req_id, ids: vec![*id], logprobs: Some(vec![-0.25]), top: None };
+                                        if stream.write_all(&Frame::Tokens(t).encode()).await.is_err() {
+                                            ok = false;
+                                            break;
+                                        }
                                     }
                                 }
                                 if !ok {
@@ -3669,7 +3706,7 @@ pub(crate) mod tests {
                                     reason: reply.reason,
                                     prompt_tokens: s.prompt.len() as u32,
                                     cached_tokens: 0,
-                                    completion_tokens: reply.tokens.len() as u32,
+                                    completion_tokens: sent_n,
                                     queue_us: 0,
                                     prefill_us: 0,
                                     decode_us: 0,
@@ -4602,6 +4639,132 @@ pub(crate) mod tests {
         let parsed: Value = serde_json::from_str(&args).unwrap_or_else(|e| panic!("truncated args must be closed valid JSON {args:?}: {e}"));
         assert!(parsed.get("x").is_some(), "{parsed}");
         assert_eq!(finish.as_deref(), Some("length"));
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn stream_logprobs_across_think_end_handles_multi_token_and_boundary_batches() {
+        let b2u = crate::tokenizer::bytes_to_unicode();
+        let mut vocab = Map::new();
+        for b in 0..256usize {
+            vocab.insert(b2u[b].to_string(), json!(b as u32 + 2));
+        }
+        let j = json!({
+            "added_tokens": [
+                {"id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false},
+                {"id": 1, "content": "<｜end▁of▁sentence｜>", "special": true, "normalized": false},
+                {"id": 258, "content": "</think>", "special": false, "normalized": false}
+            ],
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+        let tok = Arc::new(Tokenizer::from_json(&j.to_string()).unwrap());
+        let te = tok.token_id(crate::encoding::THINK_END).expect("think end token");
+        let id = |ch: char| tok.encode(&ch.to_string())[0];
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            // 1. Multi-token reasoning batch: [r1, r2, </think>, 'O', 'K'] in one speculative batch
+            ScriptReply::batches(vec![vec![id('a'), id('b'), te, id('O'), id('K')]], DoneReason::Stop),
+            // 2. [</think>, 'H', 'i'] with no preceding Reasoning delta
+            ScriptReply::batches(vec![vec![te, id('H'), id('i')]], DoneReason::Stop),
+            // 3. Split across batches: [</think>] then ['Y', 'o']
+            ScriptReply::batches(vec![vec![te], vec![id('Y'), id('o')]], DoneReason::Stop),
+            // 4. [</think>] immediately followed by empty-content EOS
+            ScriptReply::batches(vec![vec![te]], DoneReason::Stop),
+        ])));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        let srv = serve_app(app).await;
+        let hdr = [("Content-Type", "application/json")];
+
+        let expected: &[(&str, Vec<&str>)] = &[
+            ("OK", vec!["O", "K"]),
+            ("Hi", vec!["H", "i"]),
+            ("Yo", vec!["Y", "o"]),
+            ("", vec![]),
+        ];
+        for (i, (want_text, want_lp_toks)) in expected.iter().enumerate() {
+            let req = json!({
+                "messages": [{"role": "user", "content": format!("case {i}")}],
+                "chat_template_kwargs": {"thinking": true},
+                "stream": true,
+                "logprobs": true,
+                "max_tokens": 64
+            })
+            .to_string();
+            let (st, _, body) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&req)).await;
+            assert_eq!(st, 200, "case {i}: {body}");
+            let mut got_text = String::new();
+            let mut got_lp_toks: Vec<String> = Vec::new();
+            for d in sse_data(&body) {
+                if d == "[DONE]" { continue; }
+                let v: Value = serde_json::from_str(&d).unwrap();
+                for ch in v["choices"].as_array().unwrap() {
+                    if let Some(c) = ch["delta"].get("content").and_then(Value::as_str) {
+                        got_text.push_str(c);
+                    }
+                    if let Some(arr) = ch["logprobs"].get("content").and_then(Value::as_array) {
+                        for item in arr {
+                            got_lp_toks.push(item["token"].as_str().unwrap().to_string());
+                        }
+                    }
+                }
+            }
+            assert_eq!(&got_text, want_text, "case {i} content");
+            assert_eq!(got_lp_toks, *want_lp_toks, "case {i} logprobs tokens (must never wipe content or leak </think>)");
+        }
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn aborted_mid_tool_call_on_stop_does_not_report_tool_calls() {
+        let tok = synthetic_tokenizer();
+        let complete = format!(
+            "Calling.{}",
+            crate::encoding::render_tool_calls(&[(json!("f"), json!({"x": "hello_world"}))])
+        );
+        let cut = complete.find("hello_world").expect("arg") + 5;
+        let ids_eos = tok.encode(&complete[..cut]);
+        let ids_stop = tok.encode(&complete);
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            // Case 1: premature EOS mid-tool-call
+            ScriptReply::tokens(ids_eos, DoneReason::Stop),
+            // Case 2: user stop sequence mid-tool-call
+            ScriptReply::tokens(ids_stop, DoneReason::Stop),
+        ])));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        let srv = serve_app(app).await;
+        let hdr = [("Content-Type", "application/json")];
+
+        for (i, stop) in [Value::Null, json!(["hello"])].into_iter().enumerate() {
+            let mut body = json!({
+                "messages": [{"role": "user", "content": format!("call f {i}")}],
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+                "stream": true,
+                "max_tokens": 512
+            });
+            if !stop.is_null() {
+                body["stop"] = stop;
+            }
+            let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body.to_string())).await;
+            assert_eq!(st, 200, "case {i}: {resp}");
+            let mut finish = None;
+            for d in sse_data(&resp) {
+                if d == "[DONE]" { continue; }
+                let v: Value = serde_json::from_str(&d).unwrap();
+                for ch in v["choices"].as_array().unwrap() {
+                    if let Some(f) = ch.get("finish_reason").and_then(Value::as_str) {
+                        finish = Some(f.to_string());
+                    }
+                }
+            }
+            assert_eq!(finish.as_deref(), Some("stop"), "case {i} aborted tool call must not report tool_calls");
+        }
         eng_handle.abort();
         let _ = std::fs::remove_file(&sock);
     }

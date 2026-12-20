@@ -209,7 +209,7 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
 avail_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
 
 hairpin_preflight() {  # DSGB10_RING_DIRECT=3: verify (and once heal) CX-7 HW hairpin on all 4 nodes
-  local hp_cmd_v hp_cmd_h idx name target out rc failed=0 w r=1
+  local hp_cmd_v hp_cmd_h idx name target out rc hrc hout failed=0 w r=1
   local -a names=() targets=() bad=()
   hp_cmd_v='[ -f /opt/dsgb10-hairpin/setup-nic-hairpin.sh ] || exit 0; sudo -n /opt/dsgb10-hairpin/setup-nic-hairpin.sh verify'
   hp_cmd_h='[ -f /opt/dsgb10-hairpin/setup-nic-hairpin.sh ] || exit 0; if systemctl cat cx7-tx-tag.service >/dev/null 2>&1 || [ -f /etc/systemd/system/cx7-tx-tag.service ]; then sudo -n systemctl restart cx7-hairpin.service cx7-tx-tag.service; else sudo -n /opt/dsgb10-hairpin/setup-nic-hairpin.sh up; fi'
@@ -218,31 +218,40 @@ hairpin_preflight() {  # DSGB10_RING_DIRECT=3: verify (and once heal) CX-7 HW ha
   for idx in "${!names[@]}"; do
     rc=0
     if [ "${targets[$idx]}" = local ]; then
-      out=$(bash -c "$hp_cmd_v" 2>&1) || rc=$?
+      out=$(timeout 20 bash -c "$hp_cmd_v" 2>&1) || rc=$?
     else
-      out=$("${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1) || rc=$?
+      out=$(timeout 20 "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1) || rc=$?
     fi
     if [ "$rc" != 0 ]; then
       log "CX-7 hairpin verify failed on ${names[$idx]} (rc=$rc): $(tr '\n' '|' <<< "${out:-no output}")"
+      if [ "${targets[$idx]}" != local ] && { [ "$rc" = 255 ] || [ "$rc" = 124 ]; }; then
+        log "not starting: node ${names[$idx]} is unreachable (verify rc=$rc, ssh transport error or timeout)"
+        failed=1
+        continue
+      fi
       bad+=("$idx")
     fi
   done
   if [ ${#bad[@]} -gt 0 ]; then
     for idx in "${bad[@]}"; do
       log "CX-7 hairpin: attempting automatic heal on ${names[$idx]}"
+      hrc=0
       if [ "${targets[$idx]}" = local ]; then
-        bash -c "$hp_cmd_h" >/dev/null 2>&1 || log "CX-7 hairpin heal command failed on ${names[$idx]}"
+        hout=$(timeout 90 bash -c "$hp_cmd_h" 2>&1) || hrc=$?
       else
-        "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_h" >/dev/null 2>&1 || log "CX-7 hairpin heal command failed on ${names[$idx]}"
+        hout=$(timeout 90 "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_h" 2>&1) || hrc=$?
+      fi
+      if [ "$hrc" != 0 ]; then
+        log "CX-7 hairpin heal command failed on ${names[$idx]} (rc=$hrc): $(tr '\n' '|' <<< "${hout:-no output}")"
       fi
     done
     sleep 2
     for idx in "${bad[@]}"; do
       rc=0
       if [ "${targets[$idx]}" = local ]; then
-        out=$(bash -c "$hp_cmd_v" 2>&1) || rc=$?
+        out=$(timeout 20 bash -c "$hp_cmd_v" 2>&1) || rc=$?
       else
-        out=$("${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1) || rc=$?
+        out=$(timeout 20 "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1) || rc=$?
       fi
       if [ "$rc" != 0 ]; then
         log "not starting: CX-7 hairpin broken on ${names[$idx]} after heal (verify rc=$rc): $(tr '\n' '|' <<< "${out:-no output}")"
@@ -252,6 +261,7 @@ hairpin_preflight() {  # DSGB10_RING_DIRECT=3: verify (and once heal) CX-7 HW ha
     [ "$failed" = 0 ] || return 1
     log "CX-7 hairpin healed and verified on all nodes"
   fi
+  [ "$failed" = 0 ] || return 1
   return 0
 }
 

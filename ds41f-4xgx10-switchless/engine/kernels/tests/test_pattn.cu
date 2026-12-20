@@ -607,7 +607,7 @@ void test_index_synth(int R, int ctx, int ratio, bool pool, int batch) {
 // store (__stcs) to the shared-memory skeys buffer. Covers both wide block kernels: n = 8192 (<= 16384, 512-thread
 // kernel) and n = 16800 (> 16384, kSelThreads kernel), with pos = 70000 -> len = 70001.
 void test_indexer_blocks_wide_over64k() {
-  const int R = 20, ratio = 1, pos0 = 70000, K = 512;
+  const int R = 20, pos0 = 70000, K = 512;
   std::vector<int> ph(R, pos0);
   Dev<int> pos(ph.data(), R);
   Dev<float2> table((size_t)(pos0 + 1) * 32);
@@ -616,39 +616,90 @@ void test_indexer_blocks_wide_over64k() {
   Dev<float> wp((size_t)R * attn::kIdxHeads);
   rnd_bf16(iq, 1.0f);
   fill_w<<<512, 256>>>(wp.p, wp.n, g_seed++);
-  for (const int nblocks : {1024, 2100}) {
-    const int n = nblocks * 8;
-    Dev<uint8_t> kk((size_t)n * 64), ksc((size_t)n * 4);
-    rnd_u8(kk, 0xFF, 0);
-    rnd_u8(ksc, 7, 120);
-    attn::IndexKeys ik{kk.p, ksc.p, n};
-    std::vector<int> hb((size_t)R * nblocks);
-    for (int r = 0; r < R; ++r)
-      for (int j = 0; j < nblocks; ++j) hb[(size_t)r * nblocks + j] = j;  // entries [0, nblocks) stay in-bounds of cap=n
-    Dev<int> blocks(hb.data(), hb.size());
-    Dev<uint16_t> keys((size_t)R * n);
-    Dev<int> top((size_t)R * K);
-    Dev<uint16_t> tkey((size_t)R * K);
-    Dev<uint32_t> scratch(attn::index_dense_scratch() / sizeof(uint32_t));
-    attn::IndexSel sel{K, top.p, tkey.p, K};
-    for (int rep = 0; rep < 2; ++rep) {
-      attn::index_dense_blocks(iq.p, wp.p, pos.p, table.p, R, ratio, ik, blocks.p, nblocks, keys.p, n, sel, scratch.p,
-                               false, 0);
-      CUDA_CHECK(cudaDeviceSynchronize());
-    }
-    const std::vector<int> ht = top.host();
-    int bad = 0, valid = 0;
-    for (int r = 0; r < R; ++r)
-      for (int i = 0; i < K; ++i) {
-        const int v = ht[(size_t)r * K + i];
-        if (v == -1) continue;
-        ++valid;
-        if (v < 0 || v >= n) ++bad;
+  for (const int ratio : {1, 2}) {
+    for (const int nblocks : {1024, 1025, 2100}) {
+      const int n = nblocks * 8;
+      for (int slots_mode = 0; slots_mode < 2; ++slots_mode) {
+        const int nslots = slots_mode ? 2 : 1;
+        Dev<uint8_t> kk((size_t)nslots * n * 64), ksc((size_t)nslots * n * 4);
+        rnd_u8(kk, 0xFF, 0);
+        rnd_u8(ksc, 7, 120);
+        std::vector<int> hsl(R);
+        for (int r = 0; r < R; ++r) hsl[r] = slots_mode ? (r % nslots) : 0;
+        Dev<int> slot(hsl.data(), R);
+        attn::IndexKeys ik{kk.p, ksc.p, n};
+        if (slots_mode) {
+          ik.slot = slot.p;
+          ik.k_stride = (size_t)n * 64;
+          ik.sc_stride = (size_t)n * 4;
+        }
+        std::vector<int> hb((size_t)R * nblocks);
+        for (int r = 0; r < R; ++r)
+          for (int j = 0; j < nblocks; ++j) hb[(size_t)r * nblocks + j] = j;  // entries [0, nblocks) stay in-bounds of cap=n
+        Dev<int> blocks(hb.data(), hb.size());
+        Dev<uint16_t> keys((size_t)R * n);
+        Dev<int> top((size_t)R * K);
+        Dev<uint16_t> tkey((size_t)R * K);
+        Dev<uint32_t> scratch(attn::index_dense_scratch() / sizeof(uint32_t));
+        attn::IndexSel sel{K, top.p, tkey.p, K};
+        for (int rep = 0; rep < 2; ++rep) {
+          attn::index_dense_blocks(iq.p, wp.p, pos.p, table.p, R, ratio, ik, blocks.p, nblocks, keys.p, n, sel,
+                                   scratch.p, false, 0);
+          CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        const std::vector<int> ht = top.host();
+        int bad = 0, valid = 0, dup = 0;
+        for (int r = 0; r < R; ++r) {
+          std::vector<int> rv;
+          rv.reserve(K);
+          for (int i = 0; i < K; ++i) {
+            const int v = ht[(size_t)r * K + i];
+            if (v == -1) continue;
+            ++valid;
+            if (v < 0 || v >= n) ++bad;
+            else rv.push_back(v);
+          }
+          std::sort(rv.begin(), rv.end());
+          for (size_t i = 1; i < rv.size(); ++i)
+            if (rv[i] == rv[i - 1]) ++dup;
+        }
+        int parity_bad = 0;
+        if (nblocks == 1024 && ratio == 1) {
+          // Reference: one row per call takes index_dense_blocks' non-wide dense path; compare top-K sets.
+          Dev<int> rtop(K);
+          Dev<uint16_t> rkey(K);
+          Dev<uint32_t> rscratch(attn::index_dense_scratch() / sizeof(uint32_t));
+          attn::IndexSel rsel{K, rtop.p, rkey.p, K};
+          for (int r = 0; r < R; ++r) {
+            attn::IndexKeys rik{kk.p, ksc.p, n};
+            if (slots_mode) {
+              rik.slot = slot.p + r;
+              rik.k_stride = (size_t)n * 64;
+              rik.sc_stride = (size_t)n * 4;
+            }
+            attn::index_dense_blocks(iq.p + (size_t)r * attn::kIdxHeads * attn::kIdxDim, wp.p + (size_t)r * attn::kIdxHeads,
+                                     pos.p + r, table.p, 1, ratio, rik, blocks.p + (size_t)r * nblocks, nblocks, keys.p,
+                                     n, rsel, rscratch.p, false, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const std::vector<int> hrt = rtop.host();
+            std::vector<int> got, ref;
+            got.reserve(K), ref.reserve(K);
+            for (int i = 0; i < K; ++i) {
+              const int gv = ht[(size_t)r * K + i], rv = hrt[i];
+              if (gv != -1) got.push_back(gv);
+              if (rv != -1) ref.push_back(rv);
+            }
+            std::sort(got.begin(), got.end());
+            std::sort(ref.begin(), ref.end());
+            if (got != ref) ++parity_bad;
+          }
+        }
+        const bool pass = bad == 0 && valid == R * K && dup == 0 && parity_bad == 0;
+        if (!pass) ++g_failures;
+        std::printf("indexer blocks wide over64k nblocks=%d ratio=%d slots=%d (n=%d, pos=%d): valid=%d bad=%d dup=%d parity_bad=%d %s\n",
+                    nblocks, ratio, slots_mode, n, pos0, valid, bad, dup, parity_bad, pass ? "ok" : "FAIL");
       }
-    const bool pass = bad == 0 && valid > 0;
-    if (!pass) ++g_failures;
-    std::printf("indexer blocks wide over64k nblocks=%d (n=%d, pos=%d): valid=%d bad=%d %s\n", nblocks, n, pos0,
-                valid, bad, pass ? "ok" : "FAIL");
+    }
   }
 }
 

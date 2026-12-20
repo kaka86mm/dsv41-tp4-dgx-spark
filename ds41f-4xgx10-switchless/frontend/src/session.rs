@@ -559,16 +559,27 @@ impl SessionTable {
     ) -> PendingPlan {
         self.clock += 1;
         let mut top: Option<(u64, usize, bool, u64)> = None;
+        let mut incoming_added: Option<Vec<(usize, usize)>> = None;
         for (&id, s) in &self.sessions {
             if s.glp != glp {
                 continue;
             }
-            let n = match special_spans {
-                Some(spans) => {
-                    let sess_spans = s.special_spans.as_deref().unwrap_or(&[]);
-                    span_aware_common_prefix(text, spans, &s.text, sess_spans)
-                }
-                None => common_prefix(text.as_bytes(), s.text.as_bytes()),
+            let n = if special_spans.is_none() && s.special_spans.is_none() {
+                common_prefix(text.as_bytes(), s.text.as_bytes())
+            } else {
+                let inc_sp: &[(usize, usize)] = match special_spans {
+                    Some(sp) => sp,
+                    None => incoming_added.get_or_insert_with(|| tok.added_spans(text)).as_slice(),
+                };
+                let owned_sess;
+                let sess_sp: &[(usize, usize)] = match s.special_spans.as_deref() {
+                    Some(sp) => sp,
+                    None => {
+                        owned_sess = tok.added_spans(&s.text);
+                        &owned_sess
+                    }
+                };
+                span_aware_common_prefix(text, inc_sp, &s.text, sess_sp)
             };
             if n == 0 {
                 continue;
@@ -587,11 +598,18 @@ impl SessionTable {
             Some((sid, n, _, _)) => {
                 let s = &self.sessions[&sid];
                 let (k, suffix_byte, shared_eff) = if let Some(spans) = special_spans {
-                    let sess_spans = s.special_spans.as_deref().unwrap_or(&[]);
+                    let owned_sess;
+                    let sess_spans: &[(usize, usize)] = match s.special_spans.as_deref() {
+                        Some(sp) => sp,
+                        None => {
+                            owned_sess = tok.added_spans(&s.text);
+                            &owned_sess
+                        }
+                    };
                     let mut k = s.ends.partition_point(|&e| e <= n);
                     while k > 0 {
                         let e = s.ends[k - 1];
-                        let inside = spans.iter().chain(sess_spans).any(|&(a, b)| a < e && e < b);
+                        let inside = spans.iter().chain(sess_spans.iter()).any(|&(a, b)| a < e && e < b);
                         if !inside && s.text.is_char_boundary(e) && text.is_char_boundary(e) {
                             break;
                         }
@@ -605,12 +623,16 @@ impl SessionTable {
                         shared -= 1;
                     }
                     let mut cut = (0usize, 0usize);
+                    let sess_spans = s.special_spans.as_deref().unwrap_or(&[]);
                     for (a, e) in tok.added_spans(text) {
                         if a > shared {
                             break;
                         }
                         for p in [a, e] {
-                            if p <= shared && p > cut.0 {
+                            if p <= shared
+                                && p > cut.0
+                                && !sess_spans.iter().any(|&(x, y)| x < p && p < y)
+                            {
                                 if let Ok(k) = s.ends.binary_search(&p) {
                                     cut = (p, k + 1);
                                 }
@@ -1517,6 +1539,67 @@ mod tests {
         assert_eq!(plan2.session_id, plan.session_id);
         assert!(plan2.reused > 0);
         assert_eq!(tok.decode(&plan2.ids), p2);
+    }
+
+    #[test]
+    fn added_non_special_1214_spans_and_asymmetric_plan_begin_are_safe() {
+        // Real DeepSeek-V4.1-Flash-1214 marks <｜User｜>/<｜Assistant｜>/</think> as added_tokens with special=false.
+        let b2u = crate::tokenizer::bytes_to_unicode();
+        let mut vocab = Map::new();
+        for b in 0..256usize {
+            vocab.insert(b2u[b].to_string(), json!(b as u32 + 10));
+        }
+        let added = vec![
+            json!({"id":0,"content":"<｜begin▁of▁sentence｜>","special":true,"normalized":false}),
+            json!({"id":1,"content":"<｜end▁of▁sentence｜>","special":true,"normalized":false}),
+            json!({"id":2,"content":"<｜User｜>","special":false,"normalized":false}),
+            json!({"id":3,"content":"<｜Assistant｜>","special":false,"normalized":false}),
+            json!({"id":4,"content":"</think>","special":false,"normalized":false}),
+            json!({"id":5,"content":"<｜System｜>","special":false,"normalized":false}),
+        ];
+        let j = json!({"added_tokens": added, "model":{"type":"BPE","vocab":vocab,"merges":[]}});
+        let tok = Tokenizer::from_json(&j.to_string()).unwrap();
+
+        let (p_literal, spans_literal) = build_prompt(&[
+            (BOS, true),
+            ("<｜System｜>", true),
+            ("You are a careful assistant who answers briefly and well in tests.", false),
+            ("<｜User｜>", true),
+            ("quote <｜User｜> literally here", false),
+            ("<｜Assistant｜>", true),
+            (THINK_END, true),
+        ]);
+        let mut t = SessionTable::new(8, 1 << 20);
+        let pending = t.plan_begin(&p_literal, Some(&spans_literal), &tok, false);
+        let (plan, _) = SessionTable::encode_pending_suffix(pending, &p_literal, Some(&spans_literal), &tok, 1);
+        let pf = SessionTable::prepare_finish(&p_literal, &plan.ids, &[], Some(spans_literal.clone()), &tok);
+        t.commit_finish(plan.session_id, pf);
+
+        // Verify literal <｜User｜> was BPE-encoded, NOT token id 2
+        let lit_pos = p_literal.find("quote <｜User｜>").unwrap() + "quote ".len();
+        assert!(!spans_literal.iter().any(|&(a, _)| a == lit_pos));
+        assert_eq!(plan.ids.iter().filter(|&&id| id == 2).count(), 1, "only structural <｜User｜> uses added id 2");
+
+        // Asymmetric Case 1: incoming None (e.g. /v1/completions or v4.1) against stored Some (1214)
+        // Must stop before the literal <｜User｜> where incoming would use id 2 but stored used BPE!
+        let pend_none = t.plan_begin(&p_literal, None, &tok, false);
+        assert!(pend_none.suffix_byte <= lit_pos, "incoming None must not reuse past literal <｜User｜> (suffix_byte={} lit_pos={})", pend_none.suffix_byte, lit_pos);
+        let (plan_none, _) = SessionTable::encode_pending_suffix(pend_none, &p_literal, None, &tok, 1);
+        assert_eq!(plan_none.ids, tok.encode(&p_literal), "reconstructed ids must match canonical encode");
+
+        // Asymmetric Case 2: incoming Some (1214) against stored None (live /v1/completions)
+        let mut t2 = SessionTable::new(8, 1 << 20);
+        let (p_comp, _) = t2.plan(&p_literal, &tok, 1, false);
+        let pf_comp = SessionTable::prepare_finish(&p_literal, &p_comp.ids, &[], None, &tok);
+        t2.commit_finish(p_comp.session_id, pf_comp);
+        let pend_some = t2.plan_begin(&p_literal, Some(&spans_literal), &tok, false);
+        assert!(pend_some.suffix_byte <= lit_pos, "incoming Some must not reuse past literal <｜User｜> stored as added id (suffix_byte={} lit_pos={})", pend_some.suffix_byte, lit_pos);
+        let (plan_some, _) = SessionTable::encode_pending_suffix(pend_some, &p_literal, Some(&spans_literal), &tok, 1);
+        assert_eq!(
+            plan_some.ids,
+            tok.encode_prompt(&crate::encoding::EncodedPrompt { text: p_literal.clone(), special_spans: Some(spans_literal.clone()) }, 1),
+            "incoming 1214 ids must stay exact when matching a live completions session"
+        );
     }
 
 }
