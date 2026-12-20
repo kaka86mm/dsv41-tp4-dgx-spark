@@ -54,6 +54,18 @@ This repository combines and builds directly on several open-source projects and
 - **4-Spark DSpark Self-Distillation & Gate Recalibration (`training/`, `cfmlp_wave3.bin`):** Parallel FP8-STE input-bridge drafter distillation pipeline and Wave-3 confidence MLP (`Val BCE 0.592 → 0.371`).
 - **5-Section 0K–1M Benchmark Suite (`bench/`, `results/`):** End-to-end speed/goodput, 0K–1M prefill/decode, Thinking ON/OFF, RULER 16K–256K, exact GPU LM-head KL/perplexity, JSON/tool adherence, and 8K+ degeneration verification.
 
+## Unified TP=4 Hardened Fork (`kaka86mm/dsv41-tp4-dgx-spark`)
+
+### `tu95/tu95-dgx-ds4.1` (MIT)
+- Repository: https://github.com/tu95/tu95-dgx-ds4.1 (MIT)
+- Source of surgical lossless Pure-FP8 prefill kernels (`attn_p32_kernel`, `attn_p_v34`/`v35`, `k_moe_up_v7`, `k_moe_down_l2_v4/v5`, `PF_LEAN_MEM`, `PF_MISC_V2`, `PF_QNORM_FUSE`, `PF_AG_COMP`), decode MoE optimizations (`k_moe_up_v2`/`up16`, `k_moe_down_v2_54`, `k_moe_fused_r16`, `WIDE_OPT`, `WIDE_DENSE_RG`), Consensus PLD, multi-QP cut-through RoCEv2 ring (`rqp=2`, `kSlots=4`, `nslice_ax/rs`), and high-QD `io_uring` SSD KV spill + partial unspill.
+
+### `kaka86mm` — Unified `lossless`/`speed` Serving, GLP-40 & 3-Layer Hardening
+- Unified `bonellisystems` Pico v2 (`spark-max` Wave 4 + CX-7 HW Hairpin) with `tu95` lossless Pure-FP8 prefill/decode kernels, multi-QP RDMA ring, and `io_uring` partial-unspill KV tiering under a single CUDA 13.5 Full-LTO binary with atomic `pico-ctl.sh switch {lossless|speed}`.
+- Integrated GLP v3 (`hc_fold_pre_engram`) 30-layer residual-stream steering (`glp.cu`/`glp.h`) with mandatory SHA-256 fail-closed verification, per-request `kFlagGlp`/`kSampGlp` masking, and dual-model prefix-cache-isolated routing in `dsfront`.
+- Hardened the Rust `dsfront` frontend across OpenAI Chat/Completions, OpenAI Responses API, Anthropic Messages API, and Vision/Video SSRF & bomb defenses (`172/172` unit tests).
+- Completed 3-layer adversarial security, correctness, and performance hardening across scheduler/KV/SSD spill, `io_uring`/Engram, CX-7 hairpin systemd persistence, RDMA bootstrap/ordering, sampling/cert-head numerics, 1M indexer, and sm_121a MXFP4/FP8 CUDA kernels.
+
 ## Licenses
 
 - All upstream `dsgx10` / `pico-dgx-ds4` code and all `spark-max` engine additions, recipe scripts, networking tools, training scripts, and docs in this repository are **MIT licensed** ([LICENSE](LICENSE)).
