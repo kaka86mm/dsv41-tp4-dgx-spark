@@ -599,6 +599,7 @@ bool load(State& st, const char* dir, int rank, int tp_size) {
 
   if (st.trained_passes < 2 || st.trained_passes > kMaxTrainedPasses)
     die("loop: unsupported passes=%d", st.trained_passes);
+  if (st.lora_rank < 1 || st.lora_rank > 64) die("loop: unsupported lora_rank=%d (must be in 1..64)", st.lora_rank);
 
   SafeTensors ent_st, core_st, coda_st;
   if (!ent_st.open(root + "/entry.safetensors")) die("loop: cannot open %s/entry.safetensors", dir);

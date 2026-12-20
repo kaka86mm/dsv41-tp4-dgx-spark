@@ -154,7 +154,7 @@ __global__ void __launch_bounds__(512, 1) k_router_topk_oea(const float* __restr
   const int tid = threadIdx.x, lane = tid & 31;
   pdl_wait();
   if (tid < 16) cmask[tid] = 0;
-  const bool multi = !sess || sess[min(max(*rows, 1), M) - 1] != sess[0];
+  const bool multi = !sess || sess[min(max((rows ? *rows : M), 1), M) - 1] != sess[0];
   const bool check_think = think_guard || think_k0 > 0;
   __syncthreads();
   for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(32 * WPC) k_oea_pass1_384(const float* __restr
   for (int j = 0; j < kPer; ++j) breg[j] = __ldg(bias + lane + 32 * j);
   if (tid < 12) s_cmask[tid] = 0u;
   pdl_wait();
-  const bool multi = !sess || sess[min(max(*rows, 1), M) - 1] != sess[0];
+  const bool multi = !sess || sess[min(max((rows ? *rows : M), 1), M) - 1] != sess[0];
   if (!multi) {
     pdl_launch_dependents();
     return;
@@ -335,16 +335,19 @@ __global__ void __launch_bounds__(32 * WPC) k_oea_pass2_384(const float* __restr
   if (tid < 12) cmask[tid] = __ldcg(&g_oea_cmask[tid]);
   __syncthreads();
   // Last CTA to finish reading g_oea_cmask zeroes it for the next launch (race-free, graph-replay safe).
-  __threadfence();
-  if (tid == 0 && atomicAdd(&g_oea_done, 1u) == gridDim.x - 1u) {
+  if (tid == 0) {
+    uint32_t prev;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(&g_oea_done) : "memory");
+    if (prev == gridDim.x - 1u) {
 #pragma unroll
-    for (int i = 0; i < 12; ++i) g_oea_cmask[i] = 0u;
-    g_oea_done = 0u;
-    __threadfence();
+      for (int i = 0; i < 12; ++i) g_oea_cmask[i] = 0u;
+      g_oea_done = 0u;
+      __threadfence();
+    }
   }
   const int r = (blockIdx.x * blockDim.x + tid) >> 5;
   if (r < M) {
-    const bool multi = !sess || sess[min(max(*rows, 1), M) - 1] != sess[0];
+    const bool multi = !sess || sess[min(max((rows ? *rows : M), 1), M) - 1] != sess[0];
     const int fl = oea_row_flags(r, M, sess, rows, tok, pos, slot, state, max_units, dsml_guard, think_guard || think_k0 > 0);
     const bool dsml_ex = (fl & 1) != 0;
     const bool in_think = (fl & 2) != 0;
@@ -481,7 +484,7 @@ __global__ void __launch_bounds__(128) k_oea_pass1(const float* __restrict__ log
                                                    const int* sess, const int* rows, const int32_t* tok,
                                                    const int32_t* pos, const int32_t* slot, const int32_t* state,
                                                    int max_units) {
-  const bool multi = !sess || sess[min(max(*rows, 1), M) - 1] != sess[0];
+  const bool multi = !sess || sess[min(max((rows ? *rows : M), 1), M) - 1] != sess[0];
   if (!multi) return;
   const int r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = threadIdx.x & 31;
@@ -508,12 +511,23 @@ __global__ void __launch_bounds__(128) k_oea_pass2(const float* __restrict__ log
   const int tid = threadIdx.x, lane = tid & 31;
   if (tid < 16) cmask[tid] = g_oea_cmask[tid];
   __syncthreads();
+  // Last CTA to finish copying g_oea_cmask into shared zeroes it for the next launch, so a later
+  // E=384 k_oea_pass1_384 never inherits stale bits from a non-384 pass2.
+  if (tid == 0) {
+    uint32_t prev;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prev) : "l"(&g_oea_done) : "memory");
+    if (prev == gridDim.x - 1u) {
+      for (int i = 0; i < 16; ++i) g_oea_cmask[i] = 0u;
+      g_oea_done = 0u;
+      __threadfence();
+    }
+  }
   const int r = (blockIdx.x * blockDim.x + tid) >> 5;
   if (r >= M) {
     pdl_launch_dependents();
     return;
   }
-  const bool multi = !sess || sess[min(max(*rows, 1), M) - 1] != sess[0];
+  const bool multi = !sess || sess[min(max((rows ? *rows : M), 1), M) - 1] != sess[0];
   const int fl = oea_row_flags(r, M, sess, rows, tok, pos, slot, state, max_units, dsml_guard, think_guard || think_k0 > 0);
   const bool dsml_ex = (fl & 1) != 0;
   const bool in_think = (fl & 2) != 0;

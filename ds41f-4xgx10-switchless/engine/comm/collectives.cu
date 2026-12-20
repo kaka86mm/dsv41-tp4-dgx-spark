@@ -607,11 +607,12 @@ static bool ring_pipe_enabled() {
 static uint32_t bulk_chunk_for(uint32_t cap, uint32_t mask) {
   static const uint32_t env_c = [] {
     const char* e = std::getenv("DSGB10_BULK_CHUNK");
-    return e ? (uint32_t)std::atol(e) : 0u;
+    return e ? (uint32_t)std::strtoul(e, nullptr, 0) : 0u;
   }();
   uint32_t c = (env_c && env_c < cap) ? env_c : cap;
   c &= ~mask;
-  return c ? c : (cap & ~mask);
+  if (c < 128u) c = cap & ~mask;
+  return c;
 }
 
 template <bool kBf16>

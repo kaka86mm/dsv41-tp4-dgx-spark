@@ -184,7 +184,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       const float e[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        if (e[c] > -INFINITY) z += expf((e[c] - m) * invT);
+        if (e[c] > -INFINITY) z += (e[c] == m) ? 1.f : expf((e[c] - m) * invT);
         if (!greedy) {
           const int id = vocab0 + 4 * i + c;
           const float g = e[c] > -INFINITY
@@ -351,30 +351,36 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         if (better(all_[r].gv, all_[r].gi, Gv, Gi)) Gv = all_[r].gv, Gi = all_[r].gi, Gl = all_[r].gl;
         Dl = fmaxf(Dl, all_[r].dl);
       }
+      if (Mi < 0 || Mi >= kVocab) Mi = 0;
+      if (Gi < 0 || Gi >= kVocab) Gi = 0;
       for (int r = 0; r < kRanks; ++r)
-        if (all_[r].z > 0.f) Z += all_[r].z * expf((all_[r].m - M) * invT);
-      const float logZ = M * invT + logf(Z);
+        if (all_[r].z > 0.f)
+          Z += all_[r].z * (all_[r].m == M ? 1.f : expf((all_[r].m - M) * invT));
+      const float logZ_s = logf(Z);
       int tok = Mi;
-      float val = M, lp = M * invT - logZ;
+      float val = M, lp = -logZ_s;
       uint32_t fl = 0;
       if (!greedy && (!trunc || nu == 0)) {  // Gumbel-max over the whole vocabulary
-        tok = Gi, val = Gv, lp = Gl * invT - logZ;
+        tok = Gi, val = Gv, lp = (Gl == M ? 0.f : (Gl - M) * invT) - logZ_s;
         if (trunc) fl |= kSampApprox;
       } else if (trunc) {  // temperature -> top-k -> top-p over the union, one uniform from (seed, position)
         int exact = 0;
         while (exact < nu && uv[exact] > tx) ++exact;
         int K = nu;
         if (top_k > 0 && top_k < K) K = top_k;
-        float lz = logZ;
+        float lz_s = logZ_s;
+        float base_m = M;
         if (top_k > 0) {  // renormalised over the top k
           float zz = 0.f;
-          for (int i = 0; i < K; ++i) zz += expf((uv[i] - uv[0]) * invT);
-          lz = uv[0] * invT + logf(zz);
+          for (int i = 0; i < K; ++i)
+            zz += (uv[i] == uv[0]) ? 1.f : expf((uv[i] - uv[0]) * invT);
+          lz_s = logf(zz);
+          base_m = uv[0];
         }
         int keep = K;
         float cum = 0.f;
         for (int i = 0; i < K; ++i) {
-          cum += expf(uv[i] * invT - lz);
+          cum += expf((uv[i] == base_m ? 0.f : (uv[i] - base_m) * invT) - lz_s);
           if (cum >= sp.top_p) {
             keep = i + 1;
             break;
@@ -390,23 +396,25 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           float bg = -INFINITY;
           int bid = INT_MAX;
           for (int i = 0; i < keep; ++i) {
-            const float g = uv[i] * invT + gumbel_noise(mix64(base + (uint64_t)ui[i] * 0xD1B54A32D192ED03ull));
+            const float g = (uv[i] == uv[0] ? 0.f : (uv[i] - uv[0]) * invT) +
+                            gumbel_noise(mix64(base + (uint64_t)ui[i] * 0xD1B54A32D192ED03ull));
             if (better(g, ui[i], bg, bid)) bg = g, bid = ui[i], pick = i;
           }
         } else {
           float tot = 0.f;
-          for (int i = 0; i < keep; ++i) tot += expf(uv[i] * invT - lz);
+          for (int i = 0; i < keep; ++i)
+            tot += expf((uv[i] == base_m ? 0.f : (uv[i] - base_m) * invT) - lz_s);
           const float target = unit(mix64(mix64(sp.seed ^ 0x5851F42D4C957F2Dull) + (uint64_t)(uint32_t)pos)) * tot;
           float acc = 0.f;
           for (int i = 0; i < keep; ++i) {
-            acc += expf(uv[i] * invT - lz);
+            acc += expf((uv[i] == base_m ? 0.f : (uv[i] - base_m) * invT) - lz_s);
             if (acc > target) {
               pick = i;
               break;
             }
           }
         }
-        tok = ui[pick], val = uv[pick], lp = uv[pick] * invT - logZ;
+        tok = ui[pick], val = uv[pick], lp = (uv[pick] == M ? 0.f : (uv[pick] - M) * invT) - logZ_s;
       }
       // c1fast + Wave 7A-2 (DSGB10_RELAX / DSGB10_RELAX_BATCH, lossy): row b + 1's draft becomes row b's
       // token when within the relax floor and passing the per-slot NOREP trigram + bigram-32 guard
@@ -417,7 +425,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
       if (relax_row && has_next_draft && (!greedy || tok == Mi)) {
         const float D = Dl;
-        const bool pass_floor = (greedy || !(relax_tgap > 0.f)) ? (D * invT - logZ >= eff_lpmin) : (M - D <= relax_tgap);
+        const bool pass_floor = (greedy || !(relax_tgap > 0.f))
+                                    ? (((D == M ? 0.f : (D - M) * invT) - logZ_s) >= eff_lpmin)
+                                    : (M - D <= relax_tgap);
         if (D > -INFINITY && M - D <= eff_relax && pass_floor) {
           const int d = in->tokens[b + 1];
           // Never relax-accept or override control/special tokens (BOS/EOS, <think>, </think>, ｜DSML｜, etc.),
@@ -453,7 +463,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
               in_think = th;
             }
           }
-          const bool think_ok = !in_think || (think_gap > 0.f && (M - D <= think_gap) && (D * invT - logZ >= think_lpmin));
+          const bool think_ok =
+              !in_think ||
+              (think_gap > 0.f && (M - D <= think_gap) &&
+               (((D == M ? 0.f : (D - M) * invT) - logZ_s) >= think_lpmin));
           if (d != tok && !special_tok && !in_dsml && think_ok) {
             bool rep = false;
             if (norep > 0) {
@@ -500,15 +513,16 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
                 }
               }
             }
-            if (!rep) tok = d, val = D, lp = D * invT - logZ;
+            if (!rep) tok = d, val = D, lp = (D == M ? 0.f : (D - M) * invT) - logZ_s;
           }
         }
       }
+      if (tok < 0 || tok >= kVocab) tok = 0;
       o.row[b] = SampleRow{tok, lp, val, fl};
       fb[b] = tok;
       for (int i = 0; i < n_top; ++i) {
         o.top_id[b][i] = i < nu ? ui[i] : -1;
-        o.top_lp[b][i] = i < nu ? uv[i] * invT - logZ : -INFINITY;
+        o.top_lp[b][i] = i < nu ? (uv[i] == M ? 0.f : (uv[i] - M) * invT) - logZ_s : -INFINITY;
       }
     }
   }

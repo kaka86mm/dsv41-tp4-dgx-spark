@@ -203,6 +203,7 @@ void compressor_project_p(const uint16_t* x, const attn::CompressorWeights& w, f
 void compressor_emit_p(const float* kv, const float* score, const int* pos, int rows, const attn::CompressorWeights& w,
                        attn::CompressorCarry carry, const float2* table, attn::Compressed ckv, attn::IndexKeys ik,
                        cudaStream_t s) {
+  if (carry.slot || ckv.slot || ik.slot) die("compressor_emit_p: session slots unsupported");
   if (rows < 1 || (w.ratio != 1 && w.ratio != 2)) die("compressor_emit_p: rows %d ratio %d", rows, w.ratio);
   const int per = kEE * w.ratio;
   emit_p_kernel<<<(rows + per - 1) / per, kEThreads, 0, s>>>(kv, score, pos, rows, w, carry, table, ckv, ik);

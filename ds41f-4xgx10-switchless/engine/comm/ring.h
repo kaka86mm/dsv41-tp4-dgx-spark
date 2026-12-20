@@ -27,9 +27,9 @@ namespace comm {
 
 // One cache line per flag. Writers set nbytes and op, then seq; waiters compare seq for equality.
 struct alignas(64) Flag {
-  uint64_t seq;
   uint32_t nbytes;
   uint32_t op;  // Op
+  uint64_t seq;
   uint32_t pad[12];
 };
 

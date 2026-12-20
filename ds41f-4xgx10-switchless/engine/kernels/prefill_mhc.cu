@@ -1214,6 +1214,7 @@ HcV2State& hc_v2_state(cudaStream_t s) {
     CUDA_CHECK(cudaMalloc(&st.x_tmp, kV2ScratchElems * sizeof(uint16_t)));
     CUDA_CHECK(cudaMalloc(&st.ctr, 2 * sizeof(int)));
     CUDA_CHECK(cudaMemset(st.ctr, 0, 2 * sizeof(int)));
+    CUDA_CHECK(cudaStreamSynchronize(0));
     if (cap == cudaStreamCaptureStatusActive) CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
   }
   return st;
@@ -1254,7 +1255,7 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
   const int cj = lane >> 3, ec = lane & 7;
   const int pj = warp >> 1, ph = warp & 1;
   const bool proj = a.fn_parts != nullptr;
-  const bool write_x_out = !a.skip_x_out;
+  const bool write_x_out = !(a.skip_x_out && (a.xq || a.xq4));
   const uint64_t pol_stream = policy_evict_first();
   const uint64_t pol_persist = policy_evict_last();
   uint16_t* const x_tmp_cta = x_tmp + (size_t)blockIdx.x * R * kDim;
@@ -1710,6 +1711,7 @@ void hc_boundary_split(int max_rows, int rows_per_cta) {
     CUDA_CHECK(cudaMalloc(&g_split_scr, sizeof(float) * kSMaxRows * kSScr));
     CUDA_CHECK(cudaMalloc(&g_split_cnt, sizeof(int) * kSMaxRows));
     CUDA_CHECK(cudaMemset(g_split_cnt, 0, sizeof(int) * kSMaxRows));
+    CUDA_CHECK(cudaStreamSynchronize(0));
   }
   g_split_max = max_rows, g_split_rows = rows_per_cta;
 }
@@ -1729,7 +1731,13 @@ void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s) {
     else launch_bsplit<16>(a, rows, s);
     return;
   }
-  if (hc_v2_mode() == 6 && a.norm_w && a.xq4 == nullptr && a.fn_parts != nullptr) {
+  static const int mhc_parts = [] {
+    const char* e = std::getenv("DSGB10_PF_MHC_PARTS");
+    int v = e ? std::atoi(e) : 3;
+    if (v < 1 || v > 3) v = 3;
+    return v;
+  }();
+  if (hc_v2_mode() == 6 && mhc_parts == 3 && a.norm_w && a.xq4 == nullptr && a.fn_parts != nullptr) {
     launch_boundary_v5(a, rows, s);
     return;
   }

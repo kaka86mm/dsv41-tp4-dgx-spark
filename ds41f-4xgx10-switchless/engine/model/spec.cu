@@ -356,6 +356,26 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
                        (P + base_k + 1 < in->pos_end);
   if (!can_ext) return;
 
+  auto agree_valid = [&](int bj1, int bj2, int lim) {
+    int agree = 0;
+    while (agree < lim) {
+      const int t1 = pld_hist[(bj1 + 1 + agree) & kMask];
+      if (t1 < 0 || t1 >= kVocab) break;
+      if (t1 != pld_hist[(bj2 + 1 + agree) & kMask]) break;
+      ++agree;
+    }
+    return agree;
+  };
+  auto trunc_valid = [&](int bj, int n) {
+    int v = 0;
+    while (v < n) {
+      const int tk = pld_hist[(bj + 1 + v) & kMask];
+      if (tk < 0 || tk >= kVocab) break;
+      ++v;
+    }
+    return v;
+  };
+
   auto ins2 = [](unsigned long long& b1, unsigned long long& b2, unsigned long long sc) {
     if (sc == 0ull) return;
     const int sj = (int)(sc & 0xFFFFFFFFu);
@@ -429,8 +449,7 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
         if (valid_pair) {
           const int bj2 = (int)(b2 & 0xFFFFFFFFu);
           const int lim = min(max_lim, P - bj2);
-          int agree = 0;
-          while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+          const int agree = agree_valid(bj1, bj2, lim);
           if (agree >= 2) {
             avail = agree;
             decay = 0.96f;
@@ -445,6 +464,7 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
           avail = min(4, max_lim);
           decay = 0.88f;
         }
+        avail = trunc_valid(bj1, avail);
         if (avail >= 3 || (avail == 2 && csurv[base_k - 1] >= 0.40f)) {
           float p = fmaxf(csurv[base_k - 1], 0.25f);
           for (int q = 0; q < avail; ++q) {
@@ -462,7 +482,7 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
             if (ng1 == 3) max_ext = min(max_ext, 4);
             else if (ng1 == 4) max_ext = min(max_ext, 6);
           }
-          const int avail = min(max_ext, max_lim);
+          const int avail = trunc_valid(bj1, min(max_ext, max_lim));
           if (avail >= 1) {
             const float decay = (ng1 >= 6) ? 0.96f : ((ng1 == 5) ? 0.92f : ((ng1 == 4) ? 0.85f : 0.78f));
             float p = csurv[base_k - 1];
@@ -515,8 +535,8 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
         const int bj1 = (int)(o1 & 0xFFFFFFFFu);
         const int bj2 = (int)(o2 & 0xFFFFFFFFu);
         const int lim = min(min(min(cap - base_k, P - bj1), P - bj2), in->pos_end - 1 - (P + base_k));
-        int agree = 0;
-        while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+        int agree = agree_valid(bj1, bj2, lim);
+        agree = trunc_valid(bj1, agree);
         if (agree >= 3 || (agree == 2 && csurv[base_k - 1] >= 0.45f)) {
           float p = fmaxf(csurv[base_k - 1], 0.25f);
           for (int q = 0; q < agree; ++q) {
@@ -536,8 +556,8 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
         const int bj1 = (int)(n1 & 0xFFFFFFFFu);
         const int bj2 = (int)(n2 & 0xFFFFFFFFu);
         const int lim = min(min(min(cap - base_k, P - bj1), P - bj2), in->pos_end - 1 - (P + base_k));
-        int agree = 0;
-        while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+        int agree = agree_valid(bj1, bj2, lim);
+        agree = trunc_valid(bj1, agree);
         if (agree >= 3) {
           float p = fmaxf(csurv[base_k - 1], 0.25f);
           for (int q = 0; q < agree; ++q) {
@@ -560,8 +580,8 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
         if (ng2 >= min(ng1, 4)) {
           const int bj1 = (int)(r1 & 0xFFFFFFFFu), bj2 = (int)(r2 & 0xFFFFFFFFu);
           const int lim = min(min(min(cap - ek6, P - bj1), P - bj2), in->pos_end - 1 - (P + ek6));
-          int agree = 0;
-          while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+          int agree = agree_valid(bj1, bj2, lim);
+          agree = trunc_valid(bj1, agree);
           if (agree >= 4) {
             float p = fmaxf(csurv[ek6 - 1], 0.30f);
             for (int q = 0; q < agree; ++q) {
@@ -583,8 +603,8 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
           if (ng2 >= min(ng1, 4)) {
             const int bj1 = (int)(k1 & 0xFFFFFFFFu), bj2 = (int)(k2 & 0xFFFFFFFFu);
             const int lim = min(min(min(cap - kTrainedK, P - bj1), P - bj2), in->pos_end - 1 - (P + kTrainedK));
-            int agree = 0;
-            while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+            int agree = agree_valid(bj1, bj2, lim);
+            agree = trunc_valid(bj1, agree);
             if (agree >= 5) {
               float p = fmaxf(csurv[kTrainedK - 1], 0.30f);
               for (int q = 0; q < agree; ++q) {
@@ -607,8 +627,8 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
       if (tid == 0 && r1 > 0ull && r2 > 0ull) {
         const int bj1 = (int)(r1 & 0xFFFFFFFFu), bj2 = (int)(r2 & 0xFFFFFFFFu);
         const int lim = min(min(min(cap - kTrainedK, P - bj1), P - bj2), in->pos_end - 1 - (P + kTrainedK));
-        int agree = 0;
-        while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
+        int agree = agree_valid(bj1, bj2, lim);
+        agree = trunc_valid(bj1, agree);
         if (agree >= 3) {
           float p = csurv[kTrainedK - 1];
           for (int q = 0; q < agree; ++q) {
@@ -633,11 +653,12 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
       if (consensus && b2 > 0ull) {
         const int bj2 = (int)(b2 & 0xFFFFFFFFu);
         const int lim = min(max_lim, P - bj2);
-        while (avail < lim && pld_hist[(bj1 + 1 + avail) & kMask] == pld_hist[(bj2 + 1 + avail) & kMask]) ++avail;
+        avail = agree_valid(bj1, bj2, lim);
       } else if (!consensus || ng1 >= 5) {
         const int max_ext = (ng1 >= 5) ? (cap - kTrainedK) : min(cap - kTrainedK, 6);
         avail = min(max_ext, max_lim);
       }
+      avail = trunc_valid(bj1, avail);
       if (avail >= 2) {
         const float decay = (ng1 >= 5) ? 0.94f : 0.88f;
         float p = csurv[kTrainedK - 1];
@@ -724,9 +745,16 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
     }
   }
   const int ntok = pld ? kDecodeRows : ops::kSessTok;
+  int k_ok = 0;
+  for (int j = 1; j <= k; ++j) {
+    const int tk = drafts[j - 1];
+    if (tk < 0 || tk >= kVocab) break;
+    k_ok = j;
+  }
+  k = k_ok;
   ss->next_rows = 1 + k;
   ss->next_pos0 = P;
-  ss->next_tok[0] = ss->bonus;
+  ss->next_tok[0] = (ss->bonus >= 0 && ss->bonus < kVocab) ? ss->bonus : 0;
   for (int j = 1; j < ntok; ++j) ss->next_tok[j] = j <= k ? drafts[j - 1] : 0;
   o.next_rows = 1 + k;
   o.next_pos0 = P;
@@ -770,11 +798,14 @@ WideNd parse_wide_nd(int def_nd) {
     int th = 0, nd = 0, used = 0;
     if (std::sscanf(p, "%d:%d%n", &th, &nd, &used) != 2 || th < 1 || nd < 1 || nd > def_nd)
       die("spec: DSGB10_DRAFT_WIDE_ND=%s (expected T1:N1[,T2:N2] with 1 <= N <= %d)", e, def_nd);
+    if (w.n > 0 && th <= w.t[w.n - 1])
+      die("spec: DSGB10_DRAFT_WIDE_ND=%s: thresholds must be strictly increasing", e);
     w.t[w.n] = th, w.nd[w.n] = nd, ++w.n;
     p += used;
     if (*p == ',') ++p;
     else if (*p) die("spec: DSGB10_DRAFT_WIDE_ND=%s", e);
   }
+  if (*p != '\0') die("spec: DSGB10_DRAFT_WIDE_ND=%s: too many entries or trailing text", e);
   return w;
 }
 __global__ void k_accept_wide_prep(const ops::StepIn* in, const ops::SpecState* ss, int* acc_pos, int* bstart,
@@ -1697,8 +1728,19 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     const size_t n = f ? std::fread(w.data(), 4, w.size(), f) : 0;
     if (f) std::fclose(f);
     if (n != (size_t)dspark::kCfWords) die("spec: DSGB10_CF_MLP=%s: %zu words, not %d", path.c_str(), n, dspark::kCfWords);
+    for (int i = 0; i < dspark::kCfWords; ++i)
+      if (!std::isfinite(w[i])) die("spec: DSGB10_CF_MLP=%s: non-finite weight at %d", path.c_str(), i);
+    for (int j = 0; j < dspark::kCfIn; ++j)
+      if (!(w[dspark::kCfIn + j] > 0.f))
+        die("spec: DSGB10_CF_MLP=%s: non-positive sd[%d]=%g", path.c_str(), j, w[dspark::kCfIn + j]);
     uint32_t h = 2166136261u;
     for (size_t i = 0; i < n * 4; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(w.data())[i]) * 16777619u;
+    if (ring != nullptr) {
+      uint32_t all[4] = {};
+      ring->allgather_host(&h, all, sizeof h);
+      if (all[0] != all[1] || all[0] != all[2] || all[0] != all[3])
+        die("spec: DSGB10_CF_MLP hash mismatch across ranks (%08x %08x %08x %08x)", all[0], all[1], all[2], all[3]);
+    }
     const int dbg = getenv("DSGB10_CF_DBG") ? atoi(getenv("DSGB10_CF_DBG")) : 0;
     sp.draft->enable_cf(w.data(), dbg);
     std::fprintf(stderr, "spec: rank %d: confidence MLP %s (hash %08x, dbg %d) for one-session drafts\n", rank, path.c_str(), h, dbg);
@@ -2401,7 +2443,10 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     const int n_avail = (int)std::min<size_t>(hist.size(), (size_t)pos0);
     const int lo = std::max(0, n_avail - 4096);
     if (n_avail == pos0 && n_avail > lo) {
-      for (int p = lo; p < n_avail; ++p) spec->pld_stage_h[p & 8191] = hist[p];
+      for (int p = lo; p < n_avail; ++p) {
+        const int tk = hist[p];
+        spec->pld_stage_h[p & 8191] = (tk >= 0 && tk < kVocab) ? tk : -1;
+      }
       spec->pld_stage_h[8192] = lo;
       const int i0 = lo & 8191, i1 = (n_avail - 1) & 8191;
       if (i0 <= i1) {

@@ -1,4 +1,5 @@
 // DSpark draft module: kernels and host side (dspark.h, README.md).
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include "dspark/dspark.h"
@@ -181,6 +182,7 @@ __global__ void __launch_bounds__(32 * kDraft) router3_kernel(const float* logit
       const int oe = __shfl_xor_sync(0xffffffffu, be, o);
       if (better(ov, oe, bv, be)) bv = ov, be = oe;
     }
+    if (be < 0 || be >= kExperts) be = k;
     ids[k] = be;
     float s = 0.f;
 #pragma unroll
@@ -243,6 +245,7 @@ __global__ void __launch_bounds__(512) router3_oea_kernel(int R, int oea_k0, int
 #pragma unroll
         for (int j = 0; j < 4; ++j)
           if (lane + 32 * j == be) key[j] = -INFINITY;
+        if (be < 0 || be >= kExperts) be = k;
         if (lane == 0 && be < kExperts) atomicOr(&cmask[be >> 5], 1u << (be & 31));
       }
     }
@@ -275,6 +278,7 @@ __global__ void __launch_bounds__(512) router3_oea_kernel(int R, int oea_k0, int
       for (int j = 0; j < 4; ++j)
         if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
       const float ps = __shfl_sync(0xffffffffu, s, be & 31);
+      if (be < 0 || be >= kExperts) be = k;
       if (lane == 0) {
         s_ids[warp][k] = be;
         s_picked[warp][k] = ps;
@@ -300,6 +304,7 @@ __global__ void __launch_bounds__(512) router3_oea_kernel(int R, int oea_k0, int
         for (int j = 0; j < 4; ++j)
           if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
         const float ps = __shfl_sync(0xffffffffu, s, be & 31);
+        if (be < 0 || be >= kExperts) be = p;
         if (lane == 0) {
           s_cand_id[warp][p] = be;
           s_cand_sc[warp][p] = ps;
@@ -465,7 +470,8 @@ __global__ void __launch_bounds__(256, 3) markov_kernel(int j, const int* ids, c
       w[kc] = mk_ldg_u4(mhead + (size_t)g * 4096 + kc * 512 + lane * 16, pol_last);
   }
   pdl_wait();
-  const int tok = forced ? forced[j] : j == 0 ? ids[0] : gcand[(j - 1) * cs + q].id;
+  int tok = forced ? forced[j] : j == 0 ? ids[0] : gcand[(j - 1) * cs + q].id;
+  if (tok < 0 || tok >= kVocab) tok = 0;
   if (threadIdx.x < kMarkov / 2) {
     const uint32_t v = reinterpret_cast<const uint32_t*>(membed + (size_t)tok * kMarkov)[threadIdx.x];
     e[2 * threadIdx.x] = bf2f(v & 0xFFFF);
@@ -609,6 +615,7 @@ __global__ void __launch_bounds__(256, 3) markov_kernel(int j, const int* ids, c
   if (threadIdx.x == 0) {
     for (int i = 1; i < 8; ++i)
       if (better(red[i].v, red[i].id, b.v, b.id)) b = red[i];
+    if (b.id < 0 || b.id >= kVocab) b.id = 0;
     cand[j * cs + q] = b;
     if (do_cf) {
       CfStat cs_f = s_cf[0];
@@ -747,7 +754,8 @@ __global__ void __launch_bounds__(256, 3) markov_wide_kernel(int j, int q0, int 
       if (lq < wm) {
         const int q = q0 + w0 + lq;
         const int en = ent[q];
-        const int tok = j == 0 ? ids[8 * en] : gcand[(j - 1) * kCandStride + q].id;
+        int tok = j == 0 ? ids[8 * en] : gcand[(j - 1) * kCandStride + q].id;
+        if (tok < 0 || tok >= kVocab) tok = 0;
         const uint32_t v = __ldg(reinterpret_cast<const uint32_t*>(membed + (size_t)tok * kMarkov) + k2);
         reinterpret_cast<uint32_t*>(s_emb[lq])[k2] = v;
         if (blockIdx.x == 0) reinterpret_cast<uint32_t*>(emb + (size_t)(q * g_ndb + j) * kMarkov)[k2] = v;
@@ -849,6 +857,7 @@ __global__ void __launch_bounds__(256, 3) markov_wide_kernel(int j, int q0, int 
       }
     }
     if (lane == 0) {
+      if (b.id < 0 || b.id >= kVocab) b.id = 0;
       cand[j * kCandStride + q] = b;
       if (do_cf) {
         float* dst = cf_rec + (q * cf_nd + j) * 4;
@@ -1069,10 +1078,12 @@ __global__ void __launch_bounds__(32) cf_mlp_kernel(const float* grec, const flo
       if (av == M && !skipped) skipped = true;
       else S2 = fmaxf(S2, av);
       S2 = fmaxf(S2, rec(r)[1]);
-      s = __fmaf_rn(rec(r)[2], expf(av - M), s);
+      const float e = (isfinite(M) && av > -INFINITY) ? expf(av - M) : 0.f;
+      s = __fmaf_rn(rec(r)[2], e, s);
     }
     s_raw[j] = s_c[j];
-    s_raw[kCfD + j] = M - S2;
+    const float gap = (isfinite(M) && isfinite(S2)) ? (M - S2) : 0.f;
+    s_raw[kCfD + j] = gap;
     s_raw[2 * kCfD + j] = -logf(fmaxf(s, 1.f));
   }
   __syncwarp();
@@ -1153,10 +1164,12 @@ __global__ void __launch_bounds__(32) cf_mlp_batch_kernel(const float* grec, int
         if (a_r == M && !skipped) skipped = true;
         else S2 = fmaxf(S2, a_r);
         S2 = fmaxf(S2, rec(r)[1]);
-        s = __fmaf_rn(rec(r)[2], expf(a_r - M), s);
+        const float e = (isfinite(M) && a_r > -INFINITY) ? expf(a_r - M) : 0.f;
+        s = __fmaf_rn(rec(r)[2], e, s);
       }
       s_raw[j] = s_c[j];
-      s_raw[kCfD + j] = M - S2;
+      const float gap = (isfinite(M) && isfinite(S2)) ? (M - S2) : 0.f;
+      s_raw[kCfD + j] = gap;
       s_raw[2 * kCfD + j] = -logf(fmaxf(s, 1.f));
     } else {
       s_raw[j] = mu[j];

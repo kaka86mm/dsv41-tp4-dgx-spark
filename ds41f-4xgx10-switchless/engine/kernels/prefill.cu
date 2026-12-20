@@ -226,7 +226,8 @@ __device__ __forceinline__ void stg_f8(float* p, const float (&s)[8], uint64_t p
 __device__ __forceinline__ void ldsm4(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-               : "r"(addr));
+               : "r"(addr)
+               : "memory");
 }
 
 // 8 e4m3 bytes (k = 0..7) times 2^(s-127) -> 4 bf16x2 words (k pairs 01, 23, 45, 67), exact for s <= 134.
@@ -4421,7 +4422,9 @@ __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, Com
       for (int k = 0; k < kTopK; ++k) pos[k] = __ldg(a.pos_srt + m * kTopK + k);
       uint2 v[kTopK];
 #pragma unroll
-      for (int k = 0; k < kTopK; ++k) v[k] = __ldcs(reinterpret_cast<const uint2*>(a.dout + (size_t)pos[k] * kDimP + col));
+      for (int k = 0; k < kTopK; ++k)
+        v[k] = pos[k] >= 0 ? __ldcs(reinterpret_cast<const uint2*>(a.dout + (size_t)pos[k] * kDimP + col))
+                           : make_uint2(0, 0);
 #pragma unroll
       for (int k = 0; k < kTopK; ++k)
         s[0] += bf16_lo(v[k].x), s[1] += bf16_hi(v[k].x), s[2] += bf16_lo(v[k].y), s[3] += bf16_hi(v[k].y);
@@ -4440,7 +4443,9 @@ __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, Com
       for (int k = 0; k < kTopK; ++k) pos[k] = __ldg(a.pos_srt + m * kTopK + k);
       uint4 v[kTopK];
 #pragma unroll
-      for (int k = 0; k < kTopK; ++k) v[k] = __ldcs(reinterpret_cast<const uint4*>(a.dout + (size_t)pos[k] * kDimP + col));
+      for (int k = 0; k < kTopK; ++k)
+        v[k] = pos[k] >= 0 ? __ldcs(reinterpret_cast<const uint4*>(a.dout + (size_t)pos[k] * kDimP + col))
+                           : make_uint4(0, 0, 0, 0);
 #pragma unroll
       for (int k = 0; k < kTopK; ++k) {
         s[0] += bf16_lo(v[k].x), s[1] += bf16_hi(v[k].x), s[2] += bf16_lo(v[k].y), s[3] += bf16_hi(v[k].y);
@@ -5863,8 +5868,8 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs(comm::DevChannel ch, Strip
               // Drop dead dirty y_strip cache lines from L2 immediately (0 DRAM writeback traffic!).
               // piece is 128B-aligned (multiple of 8 uint4s), cols is 128-bf16 (256B)-aligned, so every
               // 8-lane sub-warp covers one exact 128B line with uniform (j < pl) and (idx < max_u4).
-              __syncwarp(__activemask());
-              if (aligned128 && (lane & 7) == 0 && idx < max_u4)
+              __syncwarp(0xFFu << (lane & ~7));
+              if (aligned128 && (lane & 7) == 0 && idx + 7 < max_u4)
                 asm volatile("discard.global.L2 [%0], 128;" ::"l"(ys + idx) : "memory");
             }
           }
@@ -6034,20 +6039,23 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs_v2(comm::DevChannel ch, St
           for (uint32_t jb = (uint32_t)warp_g * 64; jb < pl; jb += (uint32_t)nwarps * 64) {
             for (int u = 0; u < 2; ++u) {
               const uint32_t j = jb + u * 32 + lane;
-              if (j >= pl) continue;
+              const bool jok = j < pl;
               const size_t idx = base + j;
               uint4 outv = make_uint4(0, 0, 0, 0);
-              if (idx < max_u4) {
-                outv = kZero ? ys[idx] : __ldcs(ys + idx);
-                if constexpr (kZero) {
-                  ys[idx] = make_uint4(0, 0, 0, 0);
-                } else {
-                  __syncwarp(__activemask());
-                  if (aligned128 && (lane & 7) == 0)
-                    asm volatile("discard.global.L2 [%0], 128;" ::"l"(ys + idx) : "memory");
+              if (jok) {
+                if (idx < max_u4) {
+                  outv = kZero ? ys[idx] : __ldcs(ys + idx);
+                  if constexpr (kZero) ys[idx] = make_uint4(0, 0, 0, 0);
                 }
+                stg128<true>(dstk + j, outv, pol_ef);
               }
-              stg128<true>(dstk + j, outv, pol_ef);
+              if constexpr (!kZero) {
+                // All 8 lanes of the sub-warp have issued their store (and thus resolved their __ldcs
+                // load) before lane 0 discards the dead 128B y_strip line.
+                __syncwarp(0xFFu << (lane & ~7));
+                if (aligned128 && jok && (lane & 7) == 0 && idx + 7 < max_u4)
+                  asm volatile("discard.global.L2 [%0], 128;" ::"l"(ys + idx) : "memory");
+              }
             }
           }
         }
