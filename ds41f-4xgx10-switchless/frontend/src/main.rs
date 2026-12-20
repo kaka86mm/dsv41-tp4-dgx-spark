@@ -14,7 +14,8 @@ fn usage() -> ! {
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
       --model-name NAME         deepseek-v4.1-flash-uncensored
       --glp-model-name NAME     optional second model name that selects GLP (e.g. deepseek-v4.1-flash-glp)
-      --max-tokens N            default and cap for max_tokens: 32768
+      --max-tokens N            hard cap for max_tokens: 32768
+      --default-max-tokens N    default max_tokens when a request omits it: 16384 (clamped to --max-tokens)
       --effort N                reasoning effort budget when a request names none: 75
       --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default),
                                 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, reasoning kept across
@@ -127,11 +128,14 @@ fn serve(args: &[String]) {
     if api_key.is_none() {
         eprintln!("warning: no --api-key-file, requests are not authenticated");
     }
+    let max_tokens_cap = parse_opt(args, "--max-tokens", 32768u32);
+    let default_max_tokens = parse_opt(args, "--default-max-tokens", 16384u32).min(max_tokens_cap);
     let cfg = ServerConfig {
         model_name: opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash-uncensored".into()),
         glp_model_name: opt(args, "--glp-model-name"),
         api_key,
-        max_tokens_cap: parse_opt(args, "--max-tokens", 32768u32),
+        max_tokens_cap,
+        default_max_tokens,
         prediction: args.iter().any(|a| a == "--prediction"),
         prediction_max: parse_opt(args, "--prediction-max", 65536usize),
         default_effort: parse_opt(args, "--effort", 75i64).clamp(1, 100),

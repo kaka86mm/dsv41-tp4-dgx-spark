@@ -566,6 +566,9 @@ __device__ __forceinline__ void finish_pair_f32(float& x0, float& x1, int d, con
   if (d >= kHead - kRope) {
     const float2 cs = tb[(d - (kHead - kRope)) >> 1];
     attn::rope_pair(x0, x1, cs.x, cs.y, true);
+    const uint32_t pk2 = pack_bf16x2_34(x0, x1);
+    x0 = __uint_as_float(pk2 << 16);
+    x1 = __uint_as_float(pk2 & 0xffff0000u);
   }
 }
 
@@ -1032,6 +1035,9 @@ __device__ __forceinline__ void finish_pair_f(float& x0, float& x1, int d, const
   if (d >= kHead - kRope) {
     const float2 cs = tb[(d - (kHead - kRope)) >> 1];
     attn::rope_pair(x0, x1, cs.x, cs.y, true);
+    const uint32_t pk2 = pack_bf16x2_34(x0, x1);
+    x0 = __uint_as_float(pk2 << 16);
+    x1 = __uint_as_float(pk2 & 0xffff0000u);
   }
 }
 

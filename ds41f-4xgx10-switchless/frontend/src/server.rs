@@ -5,7 +5,7 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages_prompt, Delta, EncodeOptions, EncodedPrompt, Encoding, StreamDelta, StreamParser, ThinkingMode};
+use crate::encoding::{encode_messages_prompt, Delta, EncodeOptions, EncodedPrompt, Encoding, StreamDelta, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
@@ -34,8 +34,10 @@ pub struct ServerConfig {
     pub model_name: String,
     pub glp_model_name: Option<String>,
     pub api_key: Option<String>,
-    /// Default and cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS).
+    /// Hard cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS).
     pub max_tokens_cap: u32,
+    /// Default max_tokens when a request omits it (--default-max-tokens); bounded by max_tokens_cap.
+    pub default_max_tokens: u32,
     /// Copy drafts (`--prediction`): pass a request's `prediction` text to the engine as token ids (drafts
     /// only: the engine verifies every token, so the reply is the same with or without it). Off: the
     /// field is ignored, as it always was.
@@ -496,14 +498,24 @@ mod metrics_tests {
 
 /// Resolve a request's model name to the response model to echo and whether the request asks for
 /// the GLP variant. Only the two configured names count: `glp_model_name` selects GLP, everything
-/// else (including an absent model) uses the base model.
-pub(crate) fn resolve_model_glp(cfg: &ServerConfig, requested: Option<&str>) -> (String, bool) {
-    if let (Some(req), Some(glp)) = (requested, cfg.glp_model_name.as_deref()) {
+/// else (including an absent model) uses the base model, except stale/mistyped GLP aliases
+/// (`<model_name>-glp` / `<model_name>-weightless` that are not the configured `glp_model_name`),
+/// which are rejected with 404 `model_not_found` instead of silently answering base output.
+pub(crate) fn resolve_model_glp(cfg: &ServerConfig, requested: Option<&str>) -> Result<(String, bool), ApiError> {
+    let Some(req) = requested else { return Ok((cfg.model_name.clone(), false)) };
+    if req == cfg.model_name {
+        return Ok((cfg.model_name.clone(), false));
+    }
+    if let Some(glp) = cfg.glp_model_name.as_deref() {
         if req == glp {
-            return (glp.to_string(), true);
+            return Ok((glp.to_string(), true));
         }
     }
-    (cfg.model_name.clone(), false)
+    let stale = [format!("{}-glp", cfg.model_name), format!("{}-weightless", cfg.model_name)];
+    if stale.iter().any(|s| s == req) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "invalid_request_error".into(), format!("model '{req}' not found")));
+    }
+    Ok((cfg.model_name.clone(), false))
 }
 
 async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -823,16 +835,12 @@ fn tool_payload(t: &Value) -> Result<Value, String> {
     Ok(tool)
 }
 
-/// A tool call for the API, as 1017's tool_calls_to_openai_format makes it: a `namespace::name` the
-/// model wrote is the bare name, with the namespace beside the function (api_tool_name).
-pub(crate) fn tool_call_json(enc: Encoding, index: Option<usize>, id_hex: String, name: &str, args: String) -> Value {
-    let (ns, name) = api_tool_name(enc, name);
+/// A tool call for the OpenAI-compatible API: the name is emitted verbatim, including any
+/// `namespace::name` prefix, so OpenAI SDKs and LiteLLM dispatch namespaced/MCP tools properly.
+pub(crate) fn tool_call_json(_enc: Encoding, index: Option<usize>, id_hex: String, name: &str, args: String) -> Value {
     let mut call = json!({"id": format!("call_{id_hex}"), "type": "function", "function": {"name": name, "arguments": args}});
     if let Some(i) = index {
         call["index"] = json!(i);
-    }
-    if let Some(ns) = ns {
-        call["namespace"] = json!(ns);
     }
     call
 }
@@ -1131,7 +1139,7 @@ pub(crate) fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, Strin
 
     // sampling and limits
     let max_tokens = match r.get("max_completion_tokens").filter(|v| !v.is_null()).or(r.get("max_tokens").filter(|v| !v.is_null())) {
-        None => cfg.max_tokens_cap,
+        None => cfg.default_max_tokens.min(cfg.max_tokens_cap),
         Some(v) => match num_i64(v) {
             Some(n) if n >= 1 => (n as u64).min(cfg.max_tokens_cap as u64) as u32,
             _ => return Err("max_tokens must be a positive integer".into()),
@@ -1970,7 +1978,10 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         Ok(p) => p,
         Err(e) => return bad_request(e),
     };
-    let (resp_model, is_glp) = resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str));
+    let (resp_model, is_glp) = match resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str)) {
+        Ok(v) => v,
+        Err(e) => return e.response(),
+    };
     p.model = resp_model;
     p.glp = is_glp;
     if let Err(refusal) = hold_image_rows(&app.cfg, &app.image_rows, &mut p) {
@@ -2125,16 +2136,27 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
             };
             pending_lps.extend(gen.take_logprobs());
             let batch_all_content = !out.is_empty() && out.iter().all(|d| matches!(d, StreamDelta::Content(_)));
+            let think_end_bytes = app.think_end_id.map(|id| app.tok.token_bytes(id).to_vec());
+            let mut after_think = false;
             for d in out.drain(..) {
                 match d {
                     StreamDelta::Reasoning(s) => {
-                        pending_lps.clear();
+                        if let Some(te) = think_end_bytes.as_deref() {
+                            if let Some(pos) = pending_lps.iter().position(|t| t.bytes == te) {
+                                pending_lps.drain(..=pos);
+                                after_think = true;
+                            } else {
+                                pending_lps.clear();
+                            }
+                        } else {
+                            pending_lps.clear();
+                        }
                         if send(chunk(json!({"reasoning_content": s}), Value::Null, None)).await.is_err() {
                             return;
                         }
                     }
                     StreamDelta::Content(s) => {
-                        let lp = if p.logprobs && batch_all_content && !pending_lps.is_empty() {
+                        let lp = if p.logprobs && (batch_all_content || after_think) && !pending_lps.is_empty() {
                             let content: Vec<Value> = pending_lps.drain(..).map(|t| t.json()).collect();
                             json!({"content": content})
                         } else {
@@ -2147,15 +2169,12 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
                     }
                     StreamDelta::ToolCallStart { index, name } => {
                         pending_lps.clear();
+                        tool_calls_seen += 1;
                         let tool_id = format!("call_{}", app.random_hex(24));
-                        let (ns, bare) = api_tool_name(app.cfg.encoding, &name);
-                        let mut call = json!({
+                        let call = json!({
                             "index": index, "id": tool_id, "type": "function",
-                            "function": {"name": bare, "arguments": ""}
+                            "function": {"name": name, "arguments": ""}
                         });
-                        if let Some(ns) = ns {
-                            call["namespace"] = json!(ns);
-                        }
                         if send(chunk(json!({"tool_calls": [call]}), Value::Null, None)).await.is_err() {
                             return;
                         }
@@ -2214,6 +2233,7 @@ pub(crate) mod tests {
             glp_model_name: None,
             api_key: None,
             max_tokens_cap: 32768,
+            default_max_tokens: 16384,
             prediction: true,
             prediction_max: 65536,
             default_effort: 75,
@@ -3443,13 +3463,20 @@ pub(crate) mod tests {
             }
         }
 
-        // resolve_model_glp only matches the exact GLP name.
-        assert_eq!(resolve_model_glp(&cfg(), Some("m-glp")), ("m".into(), false));
-        assert_eq!(resolve_model_glp(&cfg(), Some("m")), ("m".into(), false));
-        assert_eq!(resolve_model_glp(&c, Some("m-glp")), ("m-glp".into(), true));
-        assert_eq!(resolve_model_glp(&c, Some("m")), ("m".into(), false));
-        assert_eq!(resolve_model_glp(&c, Some("m-glp-extra")), ("m".into(), false));
-        assert_eq!(resolve_model_glp(&c, None), ("m".into(), false));
+        // resolve_model_glp only matches the configured GLP name; stale GLP aliases are 404.
+        assert!(resolve_model_glp(&cfg(), Some("m-glp")).is_err());
+        assert!(resolve_model_glp(&cfg(), Some("m-weightless")).is_err());
+        assert_eq!(resolve_model_glp(&cfg(), Some("m")).unwrap(), ("m".into(), false));
+        assert_eq!(resolve_model_glp(&c, Some("m-glp")).unwrap(), ("m-glp".into(), true));
+        assert_eq!(resolve_model_glp(&c, Some("m")).unwrap(), ("m".into(), false));
+        assert_eq!(resolve_model_glp(&c, Some("m-glp-extra")).unwrap(), ("m".into(), false));
+        assert_eq!(resolve_model_glp(&c, Some("gpt-5")).unwrap(), ("m".into(), false));
+        assert_eq!(resolve_model_glp(&c, None).unwrap(), ("m".into(), false));
+        // a configured GLP name that is not <model>-glp still rejects the stale alias
+        let mut c2 = cfg();
+        c2.glp_model_name = Some("m-steered".into());
+        assert!(resolve_model_glp(&c2, Some("m-glp")).is_err());
+        assert_eq!(resolve_model_glp(&c2, Some("m-steered")).unwrap(), ("m-steered".into(), true));
     }
 
     #[tokio::test]
@@ -4398,4 +4425,186 @@ pub(crate) mod tests {
         eng_handle.abort();
         let _ = std::fs::remove_file(&sock);
     }
+    #[test]
+    fn default_max_tokens_is_separate_from_max_tokens_cap() {
+        let mut c = cfg();
+        c.max_tokens_cap = 262144;
+        c.default_max_tokens = 16384;
+        let msg = json!([{"role": "user", "content": "hi"}]);
+        let p = prepare(&c, &json!({"messages": msg})).unwrap();
+        assert_eq!(p.max_tokens, 16384, "omitted max_tokens uses default_max_tokens");
+        let p = prepare(&c, &json!({"messages": msg, "max_tokens": 65536})).unwrap();
+        assert_eq!(p.max_tokens, 65536, "explicit max_tokens passes through under the cap");
+        let p = prepare(&c, &json!({"messages": msg, "max_completion_tokens": 65536})).unwrap();
+        assert_eq!(p.max_tokens, 65536);
+        let p = prepare(&c, &json!({"messages": msg, "max_tokens": 300000})).unwrap();
+        assert_eq!(p.max_tokens, 262144, "explicit max_tokens clamps to max_tokens_cap");
+        // a smaller cap also bounds the default even if default_max_tokens was not pre-clamped
+        let mut small = cfg();
+        small.max_tokens_cap = 4096;
+        small.default_max_tokens = 16384;
+        assert_eq!(prepare(&small, &json!({"messages": msg})).unwrap().max_tokens, 4096);
+        // config default itself
+        assert_eq!(cfg().default_max_tokens, 16384);
+        assert!(cfg().default_max_tokens <= cfg().max_tokens_cap);
+    }
+
+    #[tokio::test]
+    async fn chat_completions_omitted_and_explicit_max_tokens_hit_the_engine() {
+        let tok = synthetic_tokenizer();
+        let (sock, seen, mock_handle) = spawn_capture_engine(tok.clone()).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some(), "capture engine did not connect");
+        let mut c = cfg();
+        c.max_tokens_cap = 4096;
+        c.default_max_tokens = 512;
+        let app = App::new(c, tok.clone(), engine);
+        let srv = serve_app(app).await;
+        let hdr = [("Content-Type", "application/json")];
+        for (body, want_max_new) in [
+            (json!({"messages": [{"role": "user", "content": "hello"}]}), 512u32),
+            (json!({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 2000}), 2000u32),
+            (json!({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 99999}), 4096u32),
+        ] {
+            let before = seen.lock().unwrap().len();
+            let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body.to_string())).await;
+            assert_eq!(st, 200, "{body}: {resp}");
+            let submits = seen.lock().unwrap();
+            let sub = submits.get(before).expect("SUBMIT captured");
+            assert_eq!(sub.max_new_tokens, want_max_new, "{body}");
+        }
+        mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn stale_glp_model_alias_is_rejected_with_404() {
+        let tok = synthetic_tokenizer();
+        let (sock, mock_handle) = spawn_mock(tok.clone()).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let hdr = [("Content-Type", "application/json")];
+        let body = json!({"model": "m-glp", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body)).await;
+        assert_eq!(st, 404, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["code"], "model_not_found");
+        // third-party aliases still fall back to the base model
+        let body = json!({"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn chat_streams_mcp_tool_name_verbatim() {
+        let tok = synthetic_tokenizer();
+        let (sock, mock_handle) = spawn_mock(tok.clone()).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let mut c = cfg();
+        c.encoding = Encoding::V41_1017;
+        let app = App::new(c, tok, engine);
+        let srv = serve_app(app).await;
+        let hdr = [("Content-Type", "application/json")];
+        let tools = json!([{
+            "type": "function",
+            "function": {"name": "mcp::read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}
+        }]);
+        // non-streaming
+        let body = json!({
+            "messages": [{"role": "user", "content": "MOCK_TOOL mcp::read_file {\"path\": \"/tmp/x\"}"}],
+            "tools": tools.clone(),
+            "max_tokens": 256,
+        }).to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        let call = &v["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "mcp::read_file");
+        assert!(call.get("namespace").is_none(), "{resp}");
+        // streaming
+        let body = json!({
+            "messages": [{"role": "user", "content": "MOCK_TOOL mcp::read_file {\"path\": \"/tmp/x\"}"}],
+            "tools": tools,
+            "stream": true,
+            "max_tokens": 256,
+        }).to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/chat/completions", &hdr, Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let mut names = Vec::new();
+        let mut has_namespace = false;
+        for d in sse_data(&resp) {
+            if d == "[DONE]" { continue; }
+            let v: Value = serde_json::from_str(&d).unwrap();
+            for ch in v["choices"].as_array().unwrap() {
+                if let Some(tcs) = ch["delta"].get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        if tc.get("namespace").is_some() { has_namespace = true; }
+                        if let Some(n) = tc["function"]["name"].as_str() { names.push(n.to_string()); }
+                    }
+                }
+            }
+        }
+        assert_eq!(names, vec!["mcp::read_file"]);
+        assert!(!has_namespace, "no non-standard namespace sibling key");
+        mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+
+    #[tokio::test]
+    async fn chat_stream_truncated_mid_tool_call_closes_cleanly_with_length() {
+        let tok = synthetic_tokenizer();
+        let complete = format!(
+            "Calling the tool.{}",
+            crate::encoding::render_tool_calls(&[(json!("f"), json!({"x": "hello"}))])
+        );
+        let cut = complete.find("hello").expect("argument value") + 2;
+        let ids = tok.encode(&complete[..cut]);
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([ScriptReply::tokens(ids, DoneReason::Length)])));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        let srv = serve_app(app).await;
+        let req = json!({
+            "messages": [{"role": "user", "content": "call f"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+            "stream": true,
+            "max_tokens": 1000
+        })
+        .to_string();
+        let (st, _, body) = http_req(srv.addr, "POST", "/v1/chat/completions", &[("Content-Type", "application/json")], Some(&req)).await;
+        assert_eq!(st, 200, "{body}");
+        let data = sse_data(&body);
+        let mut name = None;
+        let mut args = String::new();
+        let mut finish = None;
+        for d in &data {
+            if d == "[DONE]" { continue; }
+            let v: Value = serde_json::from_str(d).unwrap();
+            assert!(v.get("error").is_none(), "no error event on truncation: {d}");
+            for ch in v["choices"].as_array().unwrap() {
+                if let Some(tcs) = ch["delta"].get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        if let Some(n) = tc["function"]["name"].as_str() { name = Some(n.to_string()); }
+                        if let Some(a) = tc["function"]["arguments"].as_str() { args.push_str(a); }
+                    }
+                }
+                if let Some(f) = ch.get("finish_reason").and_then(Value::as_str) { finish = Some(f.to_string()); }
+            }
+        }
+        assert_eq!(name.as_deref(), Some("f"), "tool call start was streamed");
+        let parsed: Value = serde_json::from_str(&args).unwrap_or_else(|e| panic!("truncated args must be closed valid JSON {args:?}: {e}"));
+        assert!(parsed.get("x").is_some(), "{parsed}");
+        assert_eq!(finish.as_deref(), Some("length"));
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+
 }

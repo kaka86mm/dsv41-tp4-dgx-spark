@@ -1490,7 +1490,28 @@ impl IncParser {
         self.param_names.clear();
     }
 
+    fn has_open_call(&self) -> bool {
+        matches!(self.phase, IncPhase::ParamHeader | IncPhase::ParamString | IncPhase::ParamRaw | IncPhase::AfterParam)
+    }
+
+    /// Close an in-flight tool call with valid JSON arguments, emitting its final args delta and
+    /// `ToolCallDone` so streamed clients never see a started call without an end.
+    fn close_open_call(&mut self, out: &mut Vec<StreamDelta>) {
+        if !self.has_open_call() {
+            return;
+        }
+        let suffix = if self.phase == IncPhase::ParamString { "\"}" } else { "}" };
+        self.push_args(suffix.into(), out);
+        let args = std::mem::take(&mut self.args_json);
+        let name = std::mem::take(&mut self.name);
+        out.push(StreamDelta::ToolCallDone { index: self.calls, name, args });
+        self.calls += 1;
+        self.param_names.clear();
+        self.param_prefix.clear();
+    }
+
     fn fail(&mut self, out: &mut Vec<StreamDelta>) {
+        self.close_open_call(out);
         let raw = std::mem::take(&mut self.buf);
         self.phase = IncPhase::Raw;
         if !raw.is_empty() {
@@ -1734,6 +1755,7 @@ impl IncParser {
 
     fn finish(&mut self, out: &mut Vec<StreamDelta>) {
         self.advance(out, true);
+        self.close_open_call(out);
         let rest = std::mem::take(&mut self.buf);
         match self.phase {
             IncPhase::Reasoning if !rest.is_empty() => out.push(StreamDelta::Reasoning(rest)),

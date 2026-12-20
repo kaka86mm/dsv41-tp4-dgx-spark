@@ -228,6 +228,7 @@ __device__ __forceinline__ void hist_add(uint32_t* h, uint32_t key) {
 // One row's scores of a tile: its keys krow[i0 .. i0+16) and, with brow, the block maxima of blocks i0/8 and
 // i0/8 + 1 (the block of the row's newest position, len - 1, pinned to 0xFFFF). sq/ssc/sw: the row's queries.
 // hk (hb): histograms (hist_add) that also count the nonzero keys (block maxima) written.
+template <bool kGlobal = true>
 __device__ __forceinline__ void score_tile_row(const TileKeys& k, const uint8_t (*sq)[64], const uint32_t* ssc,
                                                const float* sw, int len, int i0, int lo, uint16_t* krow,
                                                uint16_t* brow, int lane, uint32_t* hk = nullptr,
@@ -269,8 +270,12 @@ __device__ __forceinline__ void score_tile_row(const TileKeys& k, const uint8_t 
   const uint32_t khi = __shfl_sync(0xffffffffu, k_mine, src_hi);
   if (lane < 8) {
     const uint32_t packed = klo | (khi << 16);
-    if (len >= 65536) __stcs(reinterpret_cast<uint32_t*>(krow + i0) + lane, packed);
-    else reinterpret_cast<uint32_t*>(krow + i0)[lane] = packed;
+    if constexpr (kGlobal) {
+      if (len >= 65536) __stcs(reinterpret_cast<uint32_t*>(krow + i0) + lane, packed);
+      else reinterpret_cast<uint32_t*>(krow + i0)[lane] = packed;
+    } else {
+      reinterpret_cast<uint32_t*>(krow + i0)[lane] = packed;
+    }
   }
   if (hk && t < 2 && k_mine) hist_add(hk, k_mine);
   uint32_t key0 = 0u, key1 = 0u;
@@ -299,7 +304,7 @@ template <int RB>
 __global__ void __launch_bounds__(128) score_kernel(ScoreArgs a) {
   __shared__ __align__(16) uint8_t sq[RB][kIdxHeads][64];
   __shared__ uint32_t ssc[RB][kIdxHeads];
-  __shared__ float sw[RB][kIdxHeads];
+  __shared__ __align__(16) float sw[RB][kIdxHeads];
   __shared__ int slen[RB];
   int r0 = blockIdx.y * RB, nr = min(RB, a.rows - r0);
   int lo = 0, n;
@@ -711,7 +716,7 @@ template <bool kSlots>  // a slot table (ScoreArgs::slot); without one, the code
 __global__ void __launch_bounds__(kSelThreads) index_fused_kernel(IndexFusedArgs a) {
   __shared__ __align__(16) uint8_t sq[kIdxHeads][64];
   __shared__ uint32_t ssc[kIdxHeads];
-  __shared__ float sw[kIdxHeads];
+  __shared__ __align__(16) float sw[kIdxHeads];
   __shared__ int last;
   pdl_trigger();
   pdl_wait();
@@ -1161,7 +1166,7 @@ __global__ void __launch_bounds__(512, 2) index_blocks_wide_512_kernel(IndexDens
       const int i0 = c * kPos512 + warp * 16;
       TileKeys nxt = cur;
       if (c + 1 < nchunks) nxt = load_tile(s, e0, rb, i0 + kPos512, n, 0, lane);
-      if (i0 < n) score_tile_row(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shist, nullptr);
+      if (i0 < n) score_tile_row<false>(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shist, nullptr);
       cur = nxt;
     }
   }
@@ -1214,7 +1219,7 @@ __global__ void __launch_bounds__(512, 2) index_dense_wide_smem512_kernel(IndexD
       const int i0 = c * kPos512 + warp * 16;
       TileKeys nxt = cur;
       if (c + 1 < nchunks) nxt = load_tile(s, e0, nullptr, i0 + kPos512, len, 0, lane);
-      if (i0 < len) score_tile_row(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shk, nullptr);
+      if (i0 < len) score_tile_row<false>(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shk, nullptr);
       cur = nxt;
     }
   }
@@ -1254,7 +1259,7 @@ __global__ void __launch_bounds__(kSelThreads) index_blocks_wide_kernel(IndexDen
       const int i0 = c * kDensePos + warp * 16;
       TileKeys nxt = cur;
       if (c + 1 < nchunks) nxt = load_tile(s, e0, rb, i0 + kDensePos, n, 0, lane);
-      if (i0 < n) score_tile_row(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shist, nullptr);
+      if (i0 < n) score_tile_row<false>(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shist, nullptr);
       cur = nxt;
     }
   }
@@ -1316,7 +1321,7 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_wide_smem_kernel(Inde
       const int i0 = c * kDensePos + warp * 16;
       TileKeys nxt = cur;
       if (c + 1 < nchunks) nxt = load_tile_ef(s, e0, nullptr, i0 + kDensePos, len, 0, lane, ef_pol);
-      if (i0 < len) score_tile_row(cur, sq, ssc, sw, len, i0, 0, skeys, sbkeys, lane, shk, shb);
+      if (i0 < len) score_tile_row<false>(cur, sq, ssc, sw, len, i0, 0, skeys, sbkeys, lane, shk, shb);
       cur = nxt;
     }
   }

@@ -28,10 +28,11 @@ DIRS = [
     "~/dsgb10",
     "~/ds1214",
     "~/.cache/huggingface",
+    "~/models/DeepSeek-V4.1-Flash-1214",
     "~/pico-v2/ds41f-4xgx10-switchless/engine/build",
     "~/pico-v2/ds41f-4xgx10-switchless/frontend/target",
     "~/pico-dgx-ds4/ds41f-4xgx10-switchless/engine/build",
-]
+] + ([os.environ["CKPT"]] if os.environ.get("CKPT") else [])
 
 
 def mem_gib(field):

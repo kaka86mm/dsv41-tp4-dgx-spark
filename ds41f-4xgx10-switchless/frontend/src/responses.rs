@@ -19,7 +19,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
 
-const HISTORY_CAP: usize = 256;
+const HISTORY_CAP: usize = 2048;
 
 static RESPONSE_HISTORY: OnceLock<Mutex<VecDeque<(String, Vec<Value>)>>> = OnceLock::new();
 
@@ -166,13 +166,16 @@ fn response_object(
     Value::Object(m)
 }
 
-fn assistant_history_message(text: &str, calls: &[(String, String, String)]) -> Value {
+fn assistant_history_message(reasoning: &str, text: &str, calls: &[(String, String, String)]) -> Value {
     let mut m = Map::new();
     m.insert("role".into(), json!("assistant"));
     if text.is_empty() && !calls.is_empty() {
         m.insert("content".into(), Value::Null);
     } else {
         m.insert("content".into(), json!(text));
+    }
+    if !reasoning.is_empty() {
+        m.insert("reasoning_content".into(), json!(reasoning));
     }
     if !calls.is_empty() {
         let arr: Vec<Value> = calls
@@ -373,6 +376,23 @@ fn convert_tools(tools: &Value) -> Result<ConvertedTools, String> {
                     let tool = function_tool_value(f, ns, &mut out);
                     out.tools.push(tool);
                 }
+            }
+            Some(other)
+                if matches!(
+                    other,
+                    "web_search"
+                        | "web_search_preview"
+                        | "web_search_preview_2025_03_11"
+                        | "local_shell"
+                        | "code_interpreter"
+                        | "file_search"
+                        | "computer_use_preview"
+                        | "image_generation"
+                        | "mcp"
+                ) =>
+            {
+                // Server-only built-in tools that this front-end cannot execute: skip them cleanly
+                // instead of rejecting the whole request (matching anthropic.rs).
             }
             Some(other) => {
                 return Err(format!("unsupported tool type '{other}'; only 'function' tools are supported"));
@@ -893,7 +913,10 @@ pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid JSON: {e}")),
     };
     drop(body);
-    let (resp_model, is_glp) = resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str));
+    let (resp_model, is_glp) = match resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str)) {
+        Ok(v) => v,
+        Err(e) => return e.response(),
+    };
     let tr = match responses_to_openai_ex(&req) {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
@@ -1027,7 +1050,7 @@ pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
     }
     if ctx.store_history {
         let mut hist = ctx.input_messages.clone();
-        hist.push(assistant_history_message(&text, &history_calls));
+        hist.push(assistant_history_message(&reasoning, &text, &history_calls));
         remember_response(id.clone(), hist);
     }
     let body = response_object(
@@ -1056,9 +1079,11 @@ async fn close_open_item(
     seq: &mut u64,
     open: &mut OpenItem,
     output: &mut Vec<Value>,
+    active_calls: &mut HashMap<usize, ActiveCall>,
+    completed_calls: &mut Vec<(String, String, String)>,
     status: &str,
 ) -> bool {
-    match std::mem::replace(open, OpenItem::None) {
+    let closed = match std::mem::replace(open, OpenItem::None) {
         OpenItem::None => true,
         OpenItem::Reasoning { index, id, text } => {
             let done = json!({
@@ -1144,7 +1169,11 @@ async fn close_open_item(
             output.push(item);
             true
         }
+    };
+    if !closed {
+        return false;
     }
+    close_active_calls(tx, seq, active_calls, output, completed_calls, status).await
 }
 
 struct ActiveCall {
@@ -1154,6 +1183,115 @@ struct ActiveCall {
     name: String,
     custom: bool,
     args: String,
+}
+
+async fn finish_active_call(
+    tx: &mpsc::Sender<Event>,
+    seq: &mut u64,
+    call: ActiveCall,
+    final_args: String,
+    status: &str,
+    output: &mut Vec<Value>,
+    completed_calls: &mut Vec<(String, String, String)>,
+) -> bool {
+    let ActiveCall { output_index, item_id, call_id, name, custom, .. } = call;
+    if custom {
+        let input = custom_input_from_args(&final_args);
+        if !input.is_empty() {
+            let delta = json!({
+                "type": "response.custom_tool_call_input.delta",
+                "sequence_number": next_seq(seq),
+                "item_id": item_id,
+                "output_index": output_index,
+                "delta": input,
+            });
+            if !send_event(tx, "response.custom_tool_call_input.delta", &delta).await {
+                return false;
+            }
+        }
+        let done = json!({
+            "type": "response.custom_tool_call_input.done",
+            "sequence_number": next_seq(seq),
+            "item_id": item_id,
+            "output_index": output_index,
+            "input": input,
+        });
+        if !send_event(tx, "response.custom_tool_call_input.done", &done).await {
+            return false;
+        }
+        let item = json!({
+            "id": item_id,
+            "type": "custom_tool_call",
+            "status": status,
+            "call_id": call_id,
+            "name": name,
+            "input": input,
+        });
+        let item_done = json!({
+            "type": "response.output_item.done",
+            "sequence_number": next_seq(seq),
+            "output_index": output_index,
+            "item": item,
+        });
+        if !send_event(tx, "response.output_item.done", &item_done).await {
+            return false;
+        }
+        output.push(item);
+        completed_calls.push((call_id, name, final_args));
+    } else {
+        let args_done = json!({
+            "type": "response.function_call_arguments.done",
+            "sequence_number": next_seq(seq),
+            "item_id": item_id,
+            "output_index": output_index,
+            "arguments": final_args,
+        });
+        if !send_event(tx, "response.function_call_arguments.done", &args_done).await {
+            return false;
+        }
+        let item = json!({
+            "id": item_id,
+            "type": "function_call",
+            "status": status,
+            "call_id": call_id,
+            "name": name,
+            "arguments": final_args,
+        });
+        let item_done = json!({
+            "type": "response.output_item.done",
+            "sequence_number": next_seq(seq),
+            "output_index": output_index,
+            "item": item,
+        });
+        if !send_event(tx, "response.output_item.done", &item_done).await {
+            return false;
+        }
+        output.push(item);
+        completed_calls.push((call_id, name, final_args));
+    }
+    true
+}
+
+async fn close_active_calls(
+    tx: &mpsc::Sender<Event>,
+    seq: &mut u64,
+    active_calls: &mut HashMap<usize, ActiveCall>,
+    output: &mut Vec<Value>,
+    completed_calls: &mut Vec<(String, String, String)>,
+    status: &str,
+) -> bool {
+    if active_calls.is_empty() {
+        return true;
+    }
+    let mut calls: Vec<(usize, ActiveCall)> = active_calls.drain().collect();
+    calls.sort_by_key(|(_, c)| c.output_index);
+    for (_, call) in calls {
+        let args = call.args.clone();
+        if !finish_active_call(tx, seq, call, args, status, output, completed_calls).await {
+            return false;
+        }
+    }
+    true
 }
 
 fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, started: Option<crate::server::Gen>, ctx: ResponseCtx) -> Response {
@@ -1222,6 +1360,7 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
         let mut open = OpenItem::None;
         let mut next_index: usize = 0;
         let mut content_text = String::new();
+        let mut reasoning_text = String::new();
         let mut completed_calls: Vec<(String, String, String)> = Vec::new();
         let mut active_calls: HashMap<usize, ActiveCall> = HashMap::new();
         let mut out: Vec<StreamDelta> = Vec::new();
@@ -1231,14 +1370,16 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                 _ = tx.closed() => return,
                 r = gen.next_stream(&mut out) => r,
             };
+            let batch_status = if matches!(&end, Ok(Some((Finish::Length, _)))) { "incomplete" } else { "completed" };
             for d in out.drain(..) {
                 match d {
                     StreamDelta::Reasoning(s) => {
                         if s.is_empty() {
                             continue;
                         }
+                        reasoning_text.push_str(&s);
                         if !matches!(open, OpenItem::Reasoning { .. }) {
-                            if !close_open_item(&tx, &mut seq, &mut open, &mut output, "completed").await {
+                            if !close_open_item(&tx, &mut seq, &mut open, &mut output, &mut active_calls, &mut completed_calls, "completed").await {
                                 return;
                             }
                             let index = next_index;
@@ -1292,7 +1433,7 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                             continue;
                         }
                         if !matches!(open, OpenItem::Message { .. }) {
-                            if !close_open_item(&tx, &mut seq, &mut open, &mut output, "completed").await {
+                            if !close_open_item(&tx, &mut seq, &mut open, &mut output, &mut active_calls, &mut completed_calls, "completed").await {
                                 return;
                             }
                             let index = next_index;
@@ -1343,7 +1484,7 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                         }
                     }
                     StreamDelta::ToolCallStart { index, name } => {
-                        if !close_open_item(&tx, &mut seq, &mut open, &mut output, "completed").await {
+                        if !close_open_item(&tx, &mut seq, &mut open, &mut output, &mut active_calls, &mut completed_calls, "completed").await {
                             return;
                         }
                         let output_index = next_index;
@@ -1415,79 +1556,8 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                     StreamDelta::ToolCallDone { index, name: _, args } => {
                         let Some(mut call) = active_calls.remove(&index) else { continue };
                         let final_args = if args.is_empty() { std::mem::take(&mut call.args) } else { args };
-                        if call.custom {
-                            let input = custom_input_from_args(&final_args);
-                            if !input.is_empty() {
-                                let delta = json!({
-                                    "type": "response.custom_tool_call_input.delta",
-                                    "sequence_number": next_seq(&mut seq),
-                                    "item_id": call.item_id,
-                                    "output_index": call.output_index,
-                                    "delta": input,
-                                });
-                                if !send_event(&tx, "response.custom_tool_call_input.delta", &delta).await {
-                                    return;
-                                }
-                            }
-                            let done = json!({
-                                "type": "response.custom_tool_call_input.done",
-                                "sequence_number": next_seq(&mut seq),
-                                "item_id": call.item_id,
-                                "output_index": call.output_index,
-                                "input": input,
-                            });
-                            if !send_event(&tx, "response.custom_tool_call_input.done", &done).await {
-                                return;
-                            }
-                            let item = json!({
-                                "id": call.item_id,
-                                "type": "custom_tool_call",
-                                "status": "completed",
-                                "call_id": call.call_id,
-                                "name": call.name,
-                                "input": input,
-                            });
-                            let item_done = json!({
-                                "type": "response.output_item.done",
-                                "sequence_number": next_seq(&mut seq),
-                                "output_index": call.output_index,
-                                "item": item,
-                            });
-                            if !send_event(&tx, "response.output_item.done", &item_done).await {
-                                return;
-                            }
-                            output.push(item);
-                            completed_calls.push((call.call_id, call.name, final_args));
-                        } else {
-                            let args_done = json!({
-                                "type": "response.function_call_arguments.done",
-                                "sequence_number": next_seq(&mut seq),
-                                "item_id": call.item_id,
-                                "output_index": call.output_index,
-                                "arguments": final_args,
-                            });
-                            if !send_event(&tx, "response.function_call_arguments.done", &args_done).await {
-                                return;
-                            }
-                            let item = json!({
-                                "id": call.item_id,
-                                "type": "function_call",
-                                "status": "completed",
-                                "call_id": call.call_id,
-                                "name": call.name,
-                                "arguments": final_args,
-                            });
-                            let item_done = json!({
-                                "type": "response.output_item.done",
-                                "sequence_number": next_seq(&mut seq),
-                                "output_index": call.output_index,
-                                "item": item,
-                            });
-                            if !send_event(&tx, "response.output_item.done", &item_done).await {
-                                return;
-                            }
-                            output.push(item);
-                            completed_calls.push((call.call_id, call.name, final_args));
+                        if !finish_active_call(&tx, &mut seq, call, final_args, batch_status, &mut output, &mut completed_calls).await {
+                            return;
                         }
                     }
                 }
@@ -1497,7 +1567,7 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                 Ok(Some((finish, usage))) => {
                     let incomplete = finish == Finish::Length;
                     let final_status = if incomplete { "incomplete" } else { "completed" };
-                    if !close_open_item(&tx, &mut seq, &mut open, &mut output, final_status).await {
+                    if !close_open_item(&tx, &mut seq, &mut open, &mut output, &mut active_calls, &mut completed_calls, final_status).await {
                         return;
                     }
                     if incomplete {
@@ -1509,7 +1579,7 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                     }
                     if ctx.store_history {
                         let mut hist = ctx.input_messages.clone();
-                        hist.push(assistant_history_message(&content_text, &completed_calls));
+                        hist.push(assistant_history_message(&reasoning_text, &content_text, &completed_calls));
                         remember_response(id.clone(), hist);
                     }
                     let status = if incomplete { "incomplete" } else { "completed" };
@@ -1661,9 +1731,11 @@ mod tests {
             let oai = responses_to_openai(&json!({"input": "hi", "tool_choice": choice})).unwrap();
             assert_eq!(oai["tool_choice"], choice);
         }
-        // unsupported tool type is rejected clearly
-        let e = responses_to_openai(&json!({"input": "hi", "tools": [{"type": "web_search"}]})).err().unwrap();
-        assert!(e.contains("unsupported tool type 'web_search'; only 'function' tools are supported"), "{e}");
+        // server-only built-in tool types are skipped; truly unknown ones are rejected clearly
+        let tr = responses_to_openai_ex(&json!({"input": "hi", "tools": [{"type": "web_search"}]})).unwrap();
+        assert!(tr.oai["tools"].as_array().unwrap().is_empty());
+        let e = responses_to_openai(&json!({"input": "hi", "tools": [{"type": "magic_tool"}]})).err().unwrap();
+        assert!(e.contains("unsupported tool type 'magic_tool'"), "{e}");
 
         let schema = json!({"type": "json_schema", "name": "answer", "schema": {"type": "object", "properties": {"x": {"type": "string"}}}, "strict": true});
         let oai = responses_to_openai(&json!({"input": "hi", "text": {"format": schema}})).unwrap();
@@ -1923,11 +1995,19 @@ mod tests {
         assert!(e.contains("input"), "{e}");
         let e = responses_to_openai(&json!({"input": "hi", "previous_response_id": "resp_does_not_exist_xyz"})).err().unwrap();
         assert!(e.contains("previous_response_id 'resp_does_not_exist_xyz' not found"), "{e}");
-        // Server-only tool_search is skipped cleanly; a truly unknown tool type is still rejected.
+        // Server-only tool_search and built-in tools are skipped cleanly; unknown types are rejected.
         let tr = responses_to_openai_ex(&json!({"input": "hi", "tools": [{"type": "tool_search"}]})).unwrap();
         assert!(tr.oai["tools"].as_array().unwrap().is_empty());
-        let e = responses_to_openai(&json!({"input": "hi", "tools": [{"type": "web_search"}]})).err().unwrap();
-        assert!(e.contains("unsupported tool type 'web_search'"), "{e}");
+        for ty in [
+            "web_search", "web_search_preview", "web_search_preview_2025_03_11", "local_shell",
+            "code_interpreter", "file_search", "computer_use_preview", "image_generation", "mcp",
+        ] {
+            let tr = responses_to_openai_ex(&json!({"input": "hi", "tools": [{"type": ty}]}))
+                .unwrap_or_else(|e| panic!("built-in {ty} must be skipped: {e}"));
+            assert!(tr.oai["tools"].as_array().unwrap().is_empty(), "{ty}");
+        }
+        let e = responses_to_openai(&json!({"input": "hi", "tools": [{"type": "mystery_builtin"}]})).err().unwrap();
+        assert!(e.contains("unsupported tool type 'mystery_builtin'"), "{e}");
     }
 
     #[test]
@@ -2366,4 +2446,97 @@ mod tests {
         mock_handle.abort();
         let _ = std::fs::remove_file(&sock);
     }
+    #[test]
+    fn previous_response_history_preserves_reasoning_and_uses_large_cap() {
+        assert_eq!(HISTORY_CAP, 2048);
+        let msg = assistant_history_message(
+            "let me think",
+            "calling tool",
+            &[("call_1".into(), "f".into(), "{}".into())],
+        );
+        assert_eq!(msg["role"], "assistant");
+        assert_eq!(msg["content"], "calling tool");
+        assert_eq!(msg["reasoning_content"], "let me think");
+        assert_eq!(msg["tool_calls"][0]["id"], "call_1");
+        // empty reasoning is omitted rather than emitted as an empty string
+        let msg2 = assistant_history_message("", "hi", &[]);
+        assert!(msg2.get("reasoning_content").is_none());
+
+        remember_response(
+            "resp_unit_reasoning_history".into(),
+            vec![
+                json!({"role": "user", "content": "q"}),
+                assistant_history_message("thought", "answer", &[]),
+            ],
+        );
+        let oai = responses_to_openai(&json!({
+            "input": "next",
+            "previous_response_id": "resp_unit_reasoning_history",
+        }))
+        .unwrap();
+        let msgs = oai["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["reasoning_content"], "thought");
+        assert_eq!(msgs[1]["content"], "answer");
+    }
+
+
+    #[tokio::test]
+    async fn stream_truncated_mid_tool_call_emits_incomplete_done_item() {
+        let tok = synthetic_tokenizer();
+        let complete = format!(
+            "Calling the tool.{}",
+            crate::encoding::render_tool_calls(&[(json!("f"), json!({"x": "hello"}))])
+        );
+        let cut = complete.find("hello").expect("argument value") + 2;
+        let ids = tok.encode(&complete[..cut]);
+        let (sock, handle) = spawn_script_engine(
+            tok.clone(),
+            8192,
+            ids,
+            crate::protocol::DoneReason::Length,
+            "",
+        )
+        .await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(std::time::Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let body = json!({
+            "input": "call f",
+            "tools": [{"type": "function", "name": "f", "description": "f", "parameters": {"type": "object"}}],
+            "stream": true,
+            "max_output_tokens": 1000,
+        })
+        .to_string();
+        let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &[("Content-Type", "application/json")], Some(&body)).await;
+        assert_eq!(st, 200, "{resp}");
+        let events: Vec<Value> = resp
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .collect();
+        let args_done = events
+            .iter()
+            .find(|v| v["type"] == "response.function_call_arguments.done")
+            .expect("function_call_arguments.done emitted for truncated open call");
+        let args_str = args_done["arguments"].as_str().unwrap();
+        let args: Value = serde_json::from_str(args_str).unwrap_or_else(|e| panic!("closed valid args {args_str:?}: {e}"));
+        assert!(args.get("x").is_some(), "{args}");
+        let item_done = events
+            .iter()
+            .find(|v| v["type"] == "response.output_item.done" && v["item"]["type"] == "function_call")
+            .expect("function_call output_item.done");
+        assert_eq!(item_done["item"]["name"], "f");
+        assert_eq!(item_done["item"]["status"], "incomplete");
+        let incomplete = events.iter().find(|v| v["type"] == "response.incomplete").expect("response.incomplete");
+        let out = incomplete["response"]["output"].as_array().unwrap();
+        let fc = out.iter().find(|o| o["type"] == "function_call").expect("function_call recorded in response.output");
+        assert_eq!(fc["name"], "f");
+        assert_eq!(fc["status"], "incomplete");
+        assert!(serde_json::from_str::<Value>(fc["arguments"].as_str().unwrap()).is_ok());
+        handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+
 }

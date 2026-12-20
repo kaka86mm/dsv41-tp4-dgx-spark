@@ -173,6 +173,12 @@ class CopySam {
   };
   CopySam() { clear(); }
   void clear() {
+    if (st_.capacity() > 32768) std::vector<State>().swap(st_);
+    if (ov_edges_.capacity() > 16384) std::vector<OvEdge>().swap(ov_edges_);
+    if (ht_k_.capacity() > 32768) {
+      std::vector<uint64_t>().swap(ht_k_);
+      std::vector<int32_t>().swap(ht_v_);
+    }
     st_.clear();
     ov_edges_.clear();
     ht_k_.clear();

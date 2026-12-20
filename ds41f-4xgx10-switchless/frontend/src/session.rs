@@ -362,15 +362,30 @@ impl SessionTable {
                 continue;
             }
             let mut ends = Vec::with_capacity(ids.len());
+            let mut special_spans = Vec::new();
             let mut at = 0;
             for &x in &ids {
-                at += tok.token_bytes(x).len();
+                let len = tok.token_bytes(x).len();
+                if tok.is_special(x) && len > 0 {
+                    special_spans.push((at, at + len));
+                }
+                at += len;
                 ends.push(at);
             }
             if at != text.len() || tok.decode_bytes(&ids) != text.as_bytes() {
                 continue; // another tokenizer's ids
             }
-            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, busy: false, last_used, t_used, glp, special_spans: None });
+            got.insert(id, Session {
+                text: text.to_string(),
+                ids,
+                ends,
+                prompt_len,
+                busy: false,
+                last_used,
+                t_used,
+                glp,
+                special_spans: Some(special_spans),
+            });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -1429,6 +1444,55 @@ mod tests {
         // Text-based planning safely skips it.
         let (p2, _) = t.plan(&prompt_text, &tok, 1, false);
         assert_ne!(p2.session_id, plan.session_id);
+    }
+
+    #[test]
+    fn v41_1214_loaded_table_reconstructs_special_spans_and_reuses_prefix() {
+        let tok = toy_tokenizer();
+        if !std::path::Path::new("/proc/self").exists() {
+            return; // save/load checks /proc/self (Linux production host)
+        }
+        let dir = std::env::temp_dir().join(format!("dsfront-1214-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("front.table");
+        let (p, spans) = build_prompt(&[
+            (BOS, true),
+            ("<｜System｜>", true),
+            ("You are a careful assistant who answers briefly and well in tests.", false),
+            ("<｜User｜>", true),
+            ("hello", false),
+            ("<｜Assistant｜>", true),
+            (THINK_END, true),
+        ]);
+        let mut t = SessionTable::new(8, 1 << 20);
+        let mut sids = [0u64; 2];
+        let mut lens = [0usize; 2];
+        for (i, glp) in [false, true].into_iter().enumerate() {
+            let pending = t.plan_begin(&p, Some(&spans), &tok, glp);
+            let (plan, _) = SessionTable::encode_pending_suffix(pending, &p, Some(&spans), &tok, 1);
+            let pf = SessionTable::prepare_finish(&p, &plan.ids, &[], Some(spans.clone()), &tok);
+            t.commit_finish(plan.session_id, pf);
+            sids[i] = plan.session_id;
+            lens[i] = plan.ids.len();
+        }
+        assert_eq!(t.save(&path, 3600), Ok(2));
+
+        let mut u = SessionTable::new(8, 1 << 20);
+        assert_eq!(u.load(&path, &tok, 3600), Ok(2));
+        for (i, glp) in [false, true].into_iter().enumerate() {
+            let s = u.sessions.get(&sids[i]).expect("loaded session");
+            assert_eq!(s.special_spans.as_deref(), Some(spans.as_slice()), "reconstructed spans match the prompt");
+            let pending = u.plan_begin(&p, Some(&spans), &tok, glp);
+            assert_eq!(pending.session_id, sids[i], "exact in-place session after load");
+            assert_eq!(pending.base_session_id, 0);
+            assert_eq!(pending.reused, lens[i], "full prefix ids reused after reload");
+            assert!(pending.reused > 0);
+            assert_eq!(pending.suffix_byte, p.len(), "nothing needs re-tokenising");
+            assert_eq!(pending.prefix_ids, tok.encode_prompt(&crate::encoding::EncodedPrompt { text: p.clone(), special_spans: Some(spans.clone()) }, 1));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

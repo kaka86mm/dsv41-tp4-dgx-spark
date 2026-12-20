@@ -10,7 +10,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh up
+ExecStart=/bin/bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh up-net
 ExecStop=/bin/bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh down
 
 [Install]

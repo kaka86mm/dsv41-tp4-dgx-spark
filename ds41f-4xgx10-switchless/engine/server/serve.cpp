@@ -964,7 +964,8 @@ class Server {
     const uint64_t local_avail = host_mem_available();
     const bool local_low = local_avail > 0 && local_avail < o_.min_avail_bytes + (1ull << 30);
     ++mem_check_reqs_;
-    const bool due = force || local_low || (now - last_mem_check_s_ >= 30.0) ||
+    const bool due = force || (local_low && (now - last_mem_check_s_ >= 5.0)) ||
+                     (now - last_mem_check_s_ >= 30.0) ||
                      ((mem_check_reqs_ % 32 == 0) && (now - last_mem_check_s_ >= 15.0));
     if (!due) return;
     last_mem_check_s_ = now;
@@ -1042,11 +1043,17 @@ class Server {
     size_t bytes = m_.state_bytes();
     while (bytes > eff_budget) {
       auto victim = sess_.end();
-      for (auto it = sess_.begin(); it != sess_.end(); ++it)
-        if (it->first != keep && !flying_.count(it->first) && !picked.count(it->first) &&
-            (victim == sess_.end() || it->second.used < victim->second.used) &&
-            !(disk && m_.state_info(it->second.h).on_disk))
-          victim = it;
+      for (auto it = sess_.begin(); it != sess_.end(); ++it) {
+        if (it->first == keep || flying_.count(it->first) || picked.count(it->first) ||
+            (disk && m_.state_info(it->second.h).on_disk))
+          continue;
+        const bool better =
+            victim == sess_.end() ||
+            (((it->second.slot < 0) != (victim->second.slot < 0))
+                 ? (it->second.slot < 0)
+                 : (it->second.used < victim->second.used));
+        if (better) victim = it;
+      }
       if (victim == sess_.end()) break;
       const uint64_t vid = victim->first;
       const int vh = victim->second.h;
@@ -1149,8 +1156,11 @@ class Server {
     const double t0 = now_s();
     state({{kStUnspill, x->h, 0, 0}});
     m_.drain();
-    std::printf("serve: session %016llx back from disk: %.1f MiB, %zu positions, in %.1f ms\n", (unsigned long long)id,
-                read_bytes / 1048576.0, x->hist.size(), 1e3 * (now_s() - t0));
+    if (!m_.state_info(x->h).on_disk)
+      std::printf("serve: session %016llx back from disk: %.1f MiB, %zu positions, in %.1f ms\n", (unsigned long long)id,
+                  read_bytes / 1048576.0, x->hist.size(), 1e3 * (now_s() - t0));
+    else
+      std::printf("serve: session %016llx unspill deferred (store full)\n", (unsigned long long)id);
     forget_evicted();
   }
 
@@ -1278,11 +1288,20 @@ class Server {
     if (bp_warm) {
       std::vector<char> persisted(slot_.size(), 0);
       bool did_persist = false;
+      int unspilled = 0;
+      const int unspill_cap = std::min<int>(cap_n, 32);
       for (size_t i = 0; i < scan_lim; ++i) {
         const Request& rq = ready_[i];
         const int n = (int)rq.prompt.size();
         if (n < 1 || n > kBatchWarmMaxCtx || !rq.spans.empty() || Io::cancelled(rq)) continue;
-        unspill(rq, rq.prompt, rq.spans, false);
+        Session* target = find(rq.h.session_id);
+        if (!target && rq.h.base_session_id) target = find(rq.h.base_session_id);
+        if (target && m_.state_info(target->h).on_disk) {
+          if (unspilled < unspill_cap && m_.state_bytes() < budget_) {
+            unspill(rq, rq.prompt, rq.spans, false);
+            ++unspilled;
+          }
+        }
         if (Session* ex = find(rq.h.session_id)) {
           if (!flying_.count(rq.h.session_id) && ex->slot >= 0 && fits(ex->slot, need_clamped(rq)))
             own_res[ex->slot] = 1;
@@ -1900,7 +1919,7 @@ class Server {
     uint64_t src_id = h.session_id;
     if (!S && h.base_session_id) src = find(h.base_session_id), src_id = h.base_session_id;
     const uint32_t h_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
-    const bool reuse_src = src && src->mode_flags == h_mode;  // engine-side mode isolation
+    bool reuse_src = src && src->mode_flags == h_mode;  // engine-side mode isolation
     // the session's own slot. A fork takes its base's when no request of the base is in flight: the base's
     // state goes to the store, and the fork goes on from it in place. A base in flight keeps its slot; its
     // state goes to the store, and the fork starts from there in a slot of its own.
@@ -1914,6 +1933,11 @@ class Server {
     if (s < 0) s = pick_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
+    if (reuse_src && !src_live && m_.state_info(src->h).on_disk) {
+      std::printf("serve: req %llu: unspill failed (store full), falling back to cold prefill\n",
+                  (unsigned long long)h.req_id);
+      reuse_src = false;
+    }
     int p = reuse_src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
     // Wave 11E: collision-free vision prefix guard — clamp common prefix before any differing image span (start/rows/hash)
     if (reuse_src && (!src->img_spans.empty() || !f.rq.spans.empty())) {

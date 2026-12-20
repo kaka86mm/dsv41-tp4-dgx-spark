@@ -1,0 +1,16 @@
+[Unit]
+Description=ConnectX-7 RDMA-TX 0x88b5 tagger daemon (DSGB10_RING_DIRECT=3)
+After=cx7-hairpin.service
+Requires=cx7-hairpin.service
+PartOf=cx7-hairpin.service
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh exec-tx-tag
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

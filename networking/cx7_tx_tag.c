@@ -8,8 +8,10 @@
 // Usage: sudo cx7_tx_tag <ib_dev:dst_ip> [<ib_dev:dst_ip> ...]
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <infiniband/mlx5dv.h>
 #include <infiniband/verbs.h>
+#include <poll.h>
 #include <rdma/mlx5_user_ioctl_verbs.h>
 #include <signal.h>
 #include <stdint.h>
@@ -65,6 +67,12 @@ static int install_rule(struct Rule* r, const char* dev, const char* ip_str) {
   r->ctx = open_dev(dev);
   if (!r->ctx) {
     fprintf(stderr, "cx7_tx_tag: cannot open %s: %s\n", dev, strerror(errno));
+    return -1;
+  }
+  int fl = fcntl(r->ctx->async_fd, F_GETFL);
+  if (fl < 0 || fcntl(r->ctx->async_fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+    fprintf(stderr, "cx7_tx_tag: cannot set async_fd non-blocking for %s: %s\n",
+            dev, strerror(errno));
     return -1;
   }
 
@@ -141,6 +149,21 @@ static int install_rule(struct Rule* r, const char* dev, const char* ip_str) {
   return 0;
 }
 
+static void destroy_rules(struct Rule* rules, int nr) {
+  for (int i = 0; i < nr; ++i) {
+    if (rules[i].flow) ibv_destroy_flow(rules[i].flow);
+    if (rules[i].act) ibv_destroy_flow_action(rules[i].act);
+    if (rules[i].matcher) mlx5dv_destroy_flow_matcher(rules[i].matcher);
+    if (rules[i].ctx) ibv_close_device(rules[i].ctx);
+  }
+}
+
+static int fatal_event(enum ibv_event_type t) {
+  return t == IBV_EVENT_DEVICE_FATAL || t == IBV_EVENT_PORT_ERR ||
+         t == IBV_EVENT_LID_CHANGE || t == IBV_EVENT_GID_CHANGE ||
+         t == IBV_EVENT_CLIENT_REREGISTER;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "Usage: %s <ib_dev:dst_ip> [...]\n", argv[0]);
@@ -150,6 +173,10 @@ int main(int argc, char** argv) {
   signal(SIGTERM, on_sig);
   int nr = argc - 1;
   struct Rule* rules = calloc(nr, sizeof(struct Rule));
+  if (!rules) {
+    fprintf(stderr, "cx7_tx_tag: calloc failed\n");
+    return 1;
+  }
   for (int i = 0; i < nr; ++i) {
     char buf[128];
     strncpy(buf, argv[i + 1], sizeof(buf) - 1);
@@ -157,22 +184,65 @@ int main(int argc, char** argv) {
     char* colon = strchr(buf, ':');
     if (!colon) {
       fprintf(stderr, "bad arg: %s\n", argv[i + 1]);
+      destroy_rules(rules, nr);
+      free(rules);
       return 2;
     }
     *colon = 0;
-    if (install_rule(&rules[i], buf, colon + 1) != 0) return 1;
+    if (install_rule(&rules[i], buf, colon + 1) != 0) {
+      destroy_rules(rules, nr);
+      free(rules);
+      return 1;
+    }
   }
+  int rc = 0;
   if (getenv("CX7_TX_TAG_ONESHOT")) {
     sleep(1);
   } else {
-    while (!g_stop) pause();
+    struct pollfd* pfds = calloc(nr, sizeof(struct pollfd));
+    if (!pfds) {
+      fprintf(stderr, "cx7_tx_tag: calloc failed\n");
+      destroy_rules(rules, nr);
+      free(rules);
+      return 1;
+    }
+    for (int i = 0; i < nr; ++i) {
+      pfds[i].fd = rules[i].ctx->async_fd;
+      pfds[i].events = POLLIN;
+    }
+    while (!g_stop) {
+      int pr = poll(pfds, (nfds_t)nr, 1000);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        fprintf(stderr, "cx7_tx_tag: poll failed: %s\n", strerror(errno));
+        rc = 1;
+        break;
+      }
+      if (pr == 0) continue;
+      for (int i = 0; i < nr; ++i) {
+        if (!(pfds[i].revents & POLLIN)) continue;
+        struct ibv_async_event ev;
+        while (ibv_get_async_event(rules[i].ctx, &ev) == 0) {
+          enum ibv_event_type et = ev.event_type;
+          ibv_ack_async_event(&ev);
+          const char* es = ibv_event_type_str(et);
+          fprintf(stderr, "cx7_tx_tag: async event on %s: %s (%d)\n",
+                  ibv_get_device_name(rules[i].ctx->device), es ? es : "?", (int)et);
+          if (fatal_event(et)) {
+            fprintf(stderr, "cx7_tx_tag: fatal/reset event %s on rule %d; exiting 3 so systemd restarts\n",
+                    es ? es : "?", i);
+            rc = 3;
+            g_stop = 1;
+            break;
+          }
+        }
+        if (rc != 0) break;
+      }
+      if (rc == 3) break;
+    }
+    free(pfds);
   }
-  for (int i = 0; i < nr; ++i) {
-    if (rules[i].flow) ibv_destroy_flow(rules[i].flow);
-    if (rules[i].act) ibv_destroy_flow_action(rules[i].act);
-    if (rules[i].matcher) mlx5dv_destroy_flow_matcher(rules[i].matcher);
-    if (rules[i].ctx) ibv_close_device(rules[i].ctx);
-  }
+  destroy_rules(rules, nr);
   free(rules);
-  return 0;
+  return rc;
 }
