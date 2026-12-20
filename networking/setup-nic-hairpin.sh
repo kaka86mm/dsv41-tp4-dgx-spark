@@ -233,7 +233,8 @@ case "$ACTION" in
     fi
     routes=$(ip -4 route show 2>/dev/null || true)
     for i in 0 1; do
-      if ! grep -F "${ROUTE_IPS[$i]}/32 via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" <<< "$routes" >/dev/null; then
+      if ! grep -F "${ROUTE_IPS[$i]} via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" <<< "$routes" >/dev/null && \
+         ! grep -F "${ROUTE_IPS[$i]}/32 via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" <<< "$routes" >/dev/null; then
         echo "[$HOST] missing: route ${ROUTE_IPS[$i]}/32 via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" >&2
         bad=1
       fi
