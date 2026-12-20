@@ -351,7 +351,7 @@ class Model {
   std::string state_disk_path() const;
   void state_disk_drop_cache();
   void state_spill(int h);    // session h's state to the disk tier (freed without one: state_evicted)
-  void state_unspill(int h);  // and back
+  void state_unspill(int h, int upto = 0);  // and back (upto > 0: only what fits at positions < upto)
   struct StateInfo {
     int saved = 0;           // compressed caches of positions [0, saved) are kept
     int end_pos = -1;        // the end snapshot's position (-1: none)

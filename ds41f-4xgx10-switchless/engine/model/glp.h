@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <sys/stat.h>
 #include <fstream>
 #include <map>
 #include <set>
@@ -134,6 +135,8 @@ struct Val {
   double f = 0;
   std::string s;
   bool is_arr = false;
+  uint32_t arr_et = 0;
+  bool arr_float = false;
   std::vector<int64_t> arr_i;
   std::vector<std::string> arr_s;
 };
@@ -160,33 +163,35 @@ inline bool read_val(Reader& r, Val& v, int depth) {
       const uint32_t et = r.u32();
       const uint64_t cnt = r.u64();
       if (!r.ok || cnt > (1ull << 24)) return false;
+      v.arr_et = et;
+      v.arr_float = (et == 6 || et == 12);
       for (uint64_t k = 0; k < cnt; ++k) {
         Val e;
         if (et == 8) {
           e.s = r.str();
           if (!r.ok) return false;
           v.arr_s.push_back(std::move(e.s));
+        } else if (et == 9 || et > 12) {
+          return false;  // nested arrays and unknown element types are rejected fail-closed
         } else if (et <= 7 || et == 10 || et == 11 || et == 12) {
           e.type = et;
           switch (et) {
-            case 0: e.i = (int8_t)r.u8(); break;
-            case 1: e.i = (int8_t)r.u8(); break;
-            case 2: e.i = (int16_t)r.u16(); break;
-            case 3: e.i = (int16_t)r.u16(); break;
-            case 4: e.i = (int32_t)r.u32(); break;
-            case 5: e.i = (int32_t)r.u32(); break;
-            case 6: e.f = r.f32(); e.i = (int64_t)e.f; break;
+            case 0: e.i = (int64_t)r.u8(); break;
+            case 1: e.i = (int64_t)(int8_t)r.u8(); break;
+            case 2: e.i = (int64_t)r.u16(); break;
+            case 3: e.i = (int64_t)(int16_t)r.u16(); break;
+            case 4: e.i = (int64_t)r.u32(); break;
+            case 5: e.i = (int64_t)(int32_t)r.u32(); break;
+            case 6: e.f = r.f32(); e.i = 0; break;
             case 7: e.i = r.u8() != 0; break;
             case 10: e.i = (int64_t)r.u64(); break;
             case 11: e.i = (int64_t)r.u64(); break;
-            case 12: e.f = r.f64(); e.i = (int64_t)e.f; break;
+            case 12: e.f = r.f64(); e.i = 0; break;
           }
           if (!r.ok) return false;
           v.arr_i.push_back(e.i);
         } else {
-          Val skip;
-          if (!read_val(r, skip, depth + 1)) return false;
-          (void)skip;
+          return false;
         }
       }
       break;
@@ -226,11 +231,20 @@ inline bool glp_parse_gguf(const std::string& path, int hidden_dim, int n_layers
   *out = GlpHostData{};
   if (hidden_dim <= 0 || n_layers < 1 || n_layers > kLayers)
     return fail("glp: invalid hidden_dim / n_layers");
+  if (std::isnan(alpha_override) || std::isinf(alpha_override))
+    return fail("glp: bad alpha override");
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) return fail("glp: cannot stat " + path);
+  if (!S_ISREG(st.st_mode)) return fail("glp: not a regular file: " + path);
+  constexpr uint64_t kMaxGlpFileBytes = 64ull << 20;
+  if (st.st_size < 32) return fail("glp: file too short");
+  if ((uint64_t)st.st_size > kMaxGlpFileBytes) return fail("glp: file too large");
   std::ifstream f(path, std::ios::binary);
   if (!f) return fail("glp: cannot open " + path);
   f.seekg(0, std::ios::end);
   const std::streamoff sz = f.tellg();
   if (sz < 32) return fail("glp: file too short");
+  if ((uint64_t)sz > kMaxGlpFileBytes) return fail("glp: file too large");
   f.seekg(0, std::ios::beg);
   std::vector<uint8_t> bytes((size_t)sz);
   if (!f.read(reinterpret_cast<char*>(bytes.data()), sz)) return fail("glp: read failed");
@@ -251,8 +265,10 @@ inline bool glp_parse_gguf(const std::string& path, int hidden_dim, int n_layers
     if (!r.ok) return fail("glp: truncated metadata key");
     glp_detail::Val v;
     if (!read_val(r, v, 0)) return fail("glp: bad metadata value for " + key);
-    Meta& m = kv[key];
+    if (kv.find(key) != kv.end()) return fail("glp: duplicate metadata key " + key);
+    Meta m;
     m.v = std::move(v), m.has = true;
+    kv.emplace(std::move(key), std::move(m));
   }
   std::vector<glp_detail::Tensor> tensors;
   tensors.reserve((size_t)n_tensors);
@@ -320,18 +336,22 @@ inline bool glp_parse_gguf(const std::string& path, int hidden_dim, int n_layers
         while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
         while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
         if (a == b) return fail("glp: empty entry in glp.layer_ids_zero_based");
-        long L = 0;
+        long long L = 0;
         for (size_t k = a; k < b; ++k) {
           if (s[k] < '0' || s[k] > '9') return fail("glp: bad glp.layer_ids_zero_based");
           L = L * 10 + (s[k] - '0');
+          if (L >= n_layers) return fail("glp: layer id out of range in glp.layer_ids_zero_based");
         }
         if (!declared.insert((int)L).second) return fail("glp: duplicate layer id in glp.layer_ids_zero_based");
         if (q == s.size()) break;
         p = q + 1;
       }
-    } else if (v.is_arr && !v.arr_i.empty()) {
-      for (int64_t L : v.arr_i)
+    } else if (v.type == 9 && v.is_arr && !v.arr_i.empty()) {
+      if (v.arr_float) return fail("glp: glp.layer_ids_zero_based must not be a float array");
+      for (int64_t L : v.arr_i) {
+        if (L < 0 || L >= n_layers) return fail("glp: layer id out of range in glp.layer_ids_zero_based");
         if (!declared.insert((int)L).second) return fail("glp: duplicate layer id in glp.layer_ids_zero_based");
+      }
     } else {
       return fail("glp: glp.layer_ids_zero_based has a bad type");
     }
@@ -383,16 +403,15 @@ inline bool glp_parse_gguf(const std::string& path, int hidden_dim, int n_layers
   }
   // 6. glp.content_sha256: SHA-256 over raw tensor bytes in ascending layer-id order, lowercase hex
   auto it_sha = kv.find("glp.content_sha256");
-  if (it_sha != kv.end()) {
-    if (it_sha->second.v.type != 8) return fail("glp: glp.content_sha256 must be a string");
-    GlpSha256 sh;
-    for (int L : res.layers) {
-      const glp_detail::Tensor& t = *dir_t[L];
-      sh.update(base + t.off, nbytes);
-    }
-    const std::string got = sh.hex();
-    if (got != it_sha->second.v.s) return fail("glp: glp.content_sha256 mismatch (got " + got + ")");
+  if (it_sha == kv.end()) return fail("glp: missing required glp.content_sha256");
+  if (it_sha->second.v.type != 8) return fail("glp: glp.content_sha256 must be a string");
+  GlpSha256 sh;
+  for (int L : res.layers) {
+    const glp_detail::Tensor& t = *dir_t[L];
+    sh.update(base + t.off, nbytes);
   }
+  const std::string got = sh.hex();
+  if (got != it_sha->second.v.s) return fail("glp: glp.content_sha256 mismatch (got " + got + ")");
   // alpha
   float alpha_default = 1.f;
   auto it_ad = kv.find("glp.alpha_default");
@@ -407,10 +426,10 @@ inline bool glp_parse_gguf(const std::string& path, int hidden_dim, int n_layers
       av = (double)iv;
     }
     alpha_default = (float)av;
-    if (!std::isfinite(alpha_default)) return fail("glp: bad glp.alpha_default");
+    if (!std::isfinite(alpha_default) || alpha_default < 0.f) return fail("glp: bad glp.alpha_default");
   }
   res.alpha = alpha_override >= 0.f ? alpha_override : alpha_default;
-  if (!std::isfinite(res.alpha)) return fail("glp: bad alpha");
+  if (!std::isfinite(res.alpha) || res.alpha < 0.f) return fail("glp: bad alpha");
   // copy direction values after all checks (fail-closed: nothing partial is returned)
   for (int L : res.layers) {
     const glp_detail::Tensor& t = *dir_t[L];

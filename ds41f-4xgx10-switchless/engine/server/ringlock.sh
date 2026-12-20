@@ -42,6 +42,7 @@ ring_queued() {  # [want]: true while a live want older than this one (with none
 ring_take() {  # what: the ring lock on fd 9, waiting up to LOCK_WAIT s (default 7200); 1 if it gave up
   local t0=$SECONDS want=$RING_WANTS/$$ who=${1%% *}
   RING_WHO=$who
+  RING_WANT_FILE=$want
   # a job inside a job (ring.sh around a script that runs run4.sh): the lock came with fd 9
   if [ -n "${RING_HOLDER:-}" ] && [ /proc/self/fd/9 -ef "$LOCK" ] && flock -n 9; then
     RING_NESTED=1
@@ -58,7 +59,7 @@ ring_take() {  # what: the ring lock on fd 9, waiting up to LOCK_WAIT s (default
   if mkdir -p "$RING_WANTS" && exec 7> "$want.new" && flock 7 &&
     printf '%s pid %s %s: %s\n%s\n' "$(date '+%F %T')" $$ "${OWNER:-?}" "$1" "$(ring_key)" >&7 &&
     mv -f "$want.new" "$want"; then
-    trap 'rm -f "$want" "$want.new"' EXIT
+    trap 'rm -f "${RING_WANT_FILE:-}" "${RING_WANT_FILE:-}.new"' EXIT
   else
     echo "$who: cannot register in $RING_WANTS, so the service will not lend the ring to this job" >&2
   fi
@@ -70,6 +71,7 @@ ring_take() {  # what: the ring lock on fd 9, waiting up to LOCK_WAIT s (default
     if ((SECONDS - t0 >= ${LOCK_WAIT:-7200})); then
       rm -f "$want" "$want.new"
       exec 7>&-
+      trap - EXIT
       echo "$who: gave up waiting for the ring" >&2
       return 1
     fi
@@ -120,28 +122,36 @@ ring_reap() {  # shell text: wait up to $1 s for the ranks to exit by themselves
   echo "for i in \$(seq $((2 * $1))); do pgrep -x dsgb10_rank > /dev/null || exit 0; sleep 0.5; done; pkill -x dsgb10_rank; for i in \$(seq 20); do pgrep -x dsgb10_rank > /dev/null || exit 0; sleep 0.5; done; pkill -9 -x dsgb10_rank"
 }
 ring_stop_ranks() {  # the order of run4.sh stop: rank 0 first, then whatever is left on every box
-  local w
-  pkill -x dsgb10_rank
-  bash -c "$(ring_reap 10)" &
+  local w ps=()
+  pkill -x dsgb10_rank 2> /dev/null || true
+  bash -c "$(ring_reap 10)" 6>&- 7>&- 8>&- 9>&- &
+  ps+=($!)
   for w in "${RING_BOXES[@]}"; do
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$w" "$(ring_reap 5)" &
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ControlMaster=no -o ControlPath=none "$w" "$(ring_reap 5)" 6>&- 7>&- 8>&- 9>&- &
+    ps+=($!)
   done
-  wait
+  wait "${ps[@]}" 2> /dev/null || true
 }
 ring_watch() {  # job pid, its process group: 76 once it stopped the job for the service; 0 when the job ended
-  local i
+  local i stop_pid
   while kill -0 "$1" 2> /dev/null; do
     if ring_reclaimed; then
       echo "$(date '+%F %T') $RING_WHO: preempted: requests wait for the service; stopping the job (TERM, KILL after ${PREEMPT_GRACE:-10} s)" >&2
       kill -TERM -- "-$1" 2> /dev/null
+      stop_pid=
       # while the ring is lent, every rank on the boxes is the job's; a test's own lock has none
-      if [ "$LOCK" -ef "$FLEET_LOCK" ]; then ring_stop_ranks & fi
+      if [ "$LOCK" -ef "$FLEET_LOCK" ]; then
+        ring_stop_ranks &
+        stop_pid=$!
+      fi
       for ((i = 0; i < 2 * ${PREEMPT_GRACE:-10}; i++)); do
         kill -0 -- "-$1" 2> /dev/null || break
         sleep 0.5
       done
-      kill -KILL -- "-$1" 2> /dev/null
-      wait  # the rank stop: see ring_run
+      # Synchronise the rank stop before escalating SIGKILL / releasing the ring: the job's ranks
+      # must be gone before the service can retake the ring and start its own.
+      if [ -n "$stop_pid" ]; then wait "$stop_pid" 2> /dev/null || true; fi
+      kill -KILL -- "-$1" 2> /dev/null || true
       echo "$(date '+%F %T') $RING_WHO: stopped; exit 76 (preempted: run it again later)" >&2
       return 76
     fi

@@ -3,6 +3,7 @@ Description=ConnectX-7 RDMA-TX 0x88b5 tagger daemon (DSGB10_RING_DIRECT=3)
 After=cx7-hairpin.service
 Requires=cx7-hairpin.service
 PartOf=cx7-hairpin.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

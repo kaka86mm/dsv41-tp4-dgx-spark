@@ -480,7 +480,7 @@ void Model::Impl::state_spill(int h) {
 // (saved shrinks to what came back), the end snapshot, then window snapshots from the latest down; what
 // does not fit is dropped, as a save that finds no room would. Every block that comes back is checked
 // against its checksum from the way out; every rank logs a mismatch, and rank 0 the time it took.
-void Model::Impl::state_unspill(int h) {
+void Model::Impl::state_unspill(int h, int upto) {
   Store& s = store_of();
   const auto it = s.sess.find(h);
   if (it == s.sess.end() || !it->second.disk) return;
@@ -502,13 +502,16 @@ void Model::Impl::state_unspill(int h) {
   // loaded RAM copies are freed and the whole disk image stays intact (never destroy a spilled session).
   // No disk read is queued until every block has been allocated.
   const int saved0 = ss.saved, end_pos0 = ss.end_pos;
+  const int want_saved = upto > 0 ? std::min(saved0, upto) : saved0;
+  const size_t want_pages =
+      upto > 0 ? std::min(ss.dpages.size(), (size_t)((want_saved + kPagePos - 1) / kPagePos)) : ss.dpages.size();
   bool all_loaded = true;
   std::vector<uint8_t*> loaded_pages;
   std::map<int, uint8_t*> loaded_snaps;
   uint8_t* loaded_end = nullptr;
   int loaded_end_pos = -1;
   s.pinned.push_back(h);  // its own blocks' allocations never evict it
-  for (size_t i = 0; i < ss.dpages.size(); ++i) {
+  for (size_t i = 0; i < want_pages; ++i) {
     uint8_t* p = store_alloc(h, kPageBytes);
     if (!p) {
       all_loaded = false;
@@ -517,8 +520,8 @@ void Model::Impl::state_unspill(int h) {
     loaded_pages.push_back(p);
     enqueue_read(p, kPageBytes, ss.dpages[i]);
   }
-  const int loaded_saved = std::min(saved0, (int)loaded_pages.size() * kPagePos);
-  if (all_loaded && ss.dend != Pool::kNone && end_pos0 <= loaded_saved) {
+  const int loaded_saved = std::min(want_saved, (int)loaded_pages.size() * kPagePos);
+  if (all_loaded && ss.dend != Pool::kNone && end_pos0 <= loaded_saved && (upto <= 0 || end_pos0 <= upto)) {
     loaded_end = store_alloc(h, end_bytes(sp));
     if (!loaded_end) {
       all_loaded = false;
@@ -529,7 +532,8 @@ void Model::Impl::state_unspill(int h) {
   }
   if (all_loaded) {
     for (auto i = ss.dsnaps.rbegin(); i != ss.dsnaps.rend(); ++i) {
-      if (i->first > loaded_saved) continue;  // preserve invariant: every stored snap <= loaded_saved
+      if ((i->first & ~1) > loaded_saved) continue;  // preserve invariant: every stored snap <= loaded_saved
+      if (upto > 0 && i->first > upto) continue;
       uint8_t* b = store_alloc(h, snap_bytes(sp));
       if (!b) {
         all_loaded = false;
@@ -546,7 +550,8 @@ void Model::Impl::state_unspill(int h) {
     if (loaded_end) store_release(loaded_end, end_bytes(sp));
     for (auto& [pos, b] : loaded_snaps) store_release(b, snap_bytes(sp));
     std::printf("state: rank %d: session %d kept in the disk tier: not enough room in the store to unspill it "
-                "(%zu of %zu blocks loaded)\n", rank, h, loaded_pages.size(), ss.dpages.size());
+                "(%zu of %zu blocks loaded%s)\n", rank, h, loaded_pages.size(), ss.dpages.size(),
+                upto > 0 ? ", partial unspill" : "");
     return;
   }
   struct ReadSumCtx {
@@ -578,10 +583,14 @@ void Model::Impl::state_unspill(int h) {
   ss.kept = false;
   disk_release(s, ss, sp);
   ss.disk = false;
-  if (rank == 0)
-    std::printf("state: session %d back from disk: %.1f MiB in %.1f ms (%.2f GB/s%s; %.1f ms waiting for its writes; "
-                "%zu blocks checked, %016llx)\n", h, got / 1048576.0, 1e3 * (t2 - t0), got / std::max(1e-9, t2 - t1) / 1e9,
-                s.disk->using_uring() ? ", io_uring" : "", 1e3 * (t1 - t0), back.size(), (unsigned long long)fp);
+  if (rank == 0) {
+    char part[48] = "";
+    if (upto > 0) std::snprintf(part, sizeof part, " partial upto=%d", upto);
+    std::printf("state: session %d back from disk%s: %.1f MiB in %.1f ms (%.2f GB/s%s; %.1f ms waiting for its writes; "
+                "%zu blocks checked, %016llx)\n", h, part, got / 1048576.0, 1e3 * (t2 - t0),
+                got / std::max(1e-9, t2 - t1) / 1e9, s.disk->using_uring() ? ", io_uring" : "", 1e3 * (t1 - t0),
+                back.size(), (unsigned long long)fp);
+  }
 }
 
 namespace {
@@ -599,6 +608,18 @@ Store::Sess& use_blocks(Model::Impl& m, int h) {
   return s.use(h);
 }
 
+// Best-effort write paths: a session that still does not fit stays on disk and the write is skipped.
+Store::Sess* try_use_blocks(Model::Impl& m, int h) {
+  Store& s = m.store_of();
+  const auto it = s.sess.find(h);
+  if (it != s.sess.end() && it->second.disk) {
+    m.state_unspill(h);
+    const auto it2 = s.sess.find(h);
+    if (it2 != s.sess.end() && it2->second.disk) return nullptr;
+  }
+  return &s.use(h);
+}
+
 }  // namespace
 
 void Model::Impl::store_release(uint8_t* p, size_t bytes) {
@@ -612,7 +633,9 @@ void Model::Impl::store_release(uint8_t* p, size_t bytes) {
 // (an entry is complete once its last position is in). Without room for every page, as far as the
 // pages go.
 void Model::Impl::state_save(int h, int from, int to) {
-  Store::Sess& ss = use_blocks(*this, h);
+  Store::Sess* ssp = try_use_blocks(*this, h);
+  if (!ssp) return;
+  Store::Sess& ss = *ssp;
   if (from > ss.saved) die("state: session %d saves [%d, %d) with %d saved", h, from, to, ss.saved);
   while ((int)ss.pages.size() * kPagePos < to) {
     uint8_t* p = store_alloc(h, kPageBytes);
@@ -689,7 +712,9 @@ void spec_windows(const Spec& sp, uint8_t* b, int p0, int p1, bool to_buf, cudaS
 
 // A snapshot's block (the caller fills it), or nullptr when the store has no room for it.
 uint8_t* Model::Impl::state_snap_buf(int h, int pos) {
-  Store::Sess& ss = use_blocks(*this, h);
+  Store::Sess* ssp = try_use_blocks(*this, h);
+  if (!ssp) return nullptr;
+  Store::Sess& ss = *ssp;
   const auto it = ss.snaps.find(pos);
   if (it != ss.snaps.end()) return it->second;
   uint8_t* b = store_alloc(h, snap_bytes(spec != nullptr));
@@ -731,7 +756,9 @@ void Model::Impl::state_restore(int h, int pos) {
 }
 
 void Model::Impl::state_snap_end(int h, int pos) {
-  Store::Sess& ss = use_blocks(*this, h);
+  Store::Sess* ssp = try_use_blocks(*this, h);
+  if (!ssp) return;
+  Store::Sess& ss = *ssp;
   if (!ss.end) ss.end = store_alloc(h, end_bytes(spec != nullptr));
   if (!ss.end) {
     ss.end_pos = -1;
@@ -784,7 +811,7 @@ void Model::Impl::state_drop(int h, int from) {
       s.dpool.give_off(i->second, snap_bytes(sp)), s.dbytes -= Pool::round(snap_bytes(sp));
       i = ss.dsnaps.erase(i);
     }
-    if (ss.end_pos > from) {
+    if (ss.end_pos > from || (from == 0 && ss.end_pos >= 0)) {
       if (ss.dend != Pool::kNone) s.dpool.give_off(ss.dend, end_bytes(sp)), s.dbytes -= Pool::round(end_bytes(sp));
       ss.dend = Pool::kNone;
       ss.end_pos = -1;
@@ -805,7 +832,7 @@ void Model::Impl::state_drop(int h, int from) {
     store_release(i->second, snap_bytes(sp));
     i = ss.snaps.erase(i);
   }
-  if (ss.end_pos > from) {
+  if (ss.end_pos > from || (from == 0 && ss.end_pos >= 0)) {
     store_release(ss.end, end_bytes(sp));
     ss.end = nullptr;
     ss.end_pos = -1;
@@ -861,6 +888,12 @@ void Model::Impl::state_drop_snap(int h, int pos) {
     if (i == it->second.dsnaps.end()) return;
     s.dpool.give_off(i->second, snap_bytes(spec != nullptr)), s.dbytes -= Pool::round(snap_bytes(spec != nullptr));
     it->second.dsnaps.erase(i);
+    if (it->second.disk && it->second.dpages.empty() && it->second.dsnaps.empty() &&
+        it->second.dend == Pool::kNone) {
+      it->second.disk = false;
+      it->second.kept = false;
+      it->second.dseq = 0;
+    }
     return;
   }
   const auto i = it->second.snaps.find(pos);
@@ -910,7 +943,7 @@ void Model::Impl::state_disk_drop_cache() {
 }
 void Model::state_disk_drop_cache() { d_->state_disk_drop_cache(); }
 void Model::state_spill(int h) { d_->state_spill(h); }
-void Model::state_unspill(int h) { d_->state_unspill(h); }
+void Model::state_unspill(int h, int upto) { d_->state_unspill(h, upto); }
 Model::StateInfo Model::state_info(int h) const {
   StateInfo r;
   if (!d_->store_s) return r;

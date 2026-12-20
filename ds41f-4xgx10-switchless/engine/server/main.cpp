@@ -97,6 +97,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -294,6 +295,7 @@ struct Args {
   double session_gib = 12, store_ram_gib = 4, session_margin_gib = 6.5, store_min_avail_gib = 6.0;
   size_t store_max_hist_mib = 256;
   bool session_gib_set = false, store_ram_gib_set = false, session_margin_set = false, store_min_avail_set = false;
+  bool store_max_hist_set = false;
   double disk_gib = 32;  // serve: the store's disk tier (0: none)
   std::string disk_dir;  // its directory (default: the fleet's RANK<r>_SPILL)
   std::string disk_tag;  // its files' tag: rank<r>.<tag>.spill (none: rank<r>.spill)
@@ -338,6 +340,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--glp-file") {
       if (a.glp_set) die("--glp-file given more than once");
       a.glp_file = val();
+      if (a.glp_file.empty()) die("--glp-file must not be empty");
       a.glp_set = true;
     }
     else if (s == "--glp-alpha") {
@@ -403,7 +406,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--store-ram-gib") a.store_ram_gib = std::atof(val().c_str()), a.store_ram_gib_set = true;
     else if (s == "--session-margin-gib") a.session_margin_gib = std::atof(val().c_str()), a.session_margin_set = true;
     else if (s == "--store-min-avail-gib") a.store_min_avail_gib = std::atof(val().c_str()), a.store_min_avail_set = true;
-    else if (s == "--store-max-hist-mib") a.store_max_hist_mib = (size_t)std::strtoull(val().c_str(), nullptr, 10);
+    else if (s == "--store-max-hist-mib") a.store_max_hist_mib = (size_t)std::strtoull(val().c_str(), nullptr, 10), a.store_max_hist_set = true;
     else if (s == "--disk-gib") a.disk_gib = std::atof(val().c_str());
     else if (s == "--disk-dir") a.disk_dir = val();
     else if (s == "--disk-tag") a.disk_tag = val();
@@ -485,12 +488,15 @@ Args parse(int argc, char** argv) {
   if (!a.store_min_avail_set)
     if (const char* e = std::getenv("DSGB10_STORE_MIN_AVAIL_GIB"); e && *e)
       a.store_min_avail_gib = std::atof(e), a.store_min_avail_set = true;
-  if (const char* e = std::getenv("DSGB10_STORE_MAX_HIST_MIB"); e && *e)
-    a.store_max_hist_mib = (size_t)std::strtoull(e, nullptr, 10);
+  if (!a.store_max_hist_set)
+    if (const char* e = std::getenv("DSGB10_STORE_MAX_HIST_MIB"); e && *e)
+      a.store_max_hist_mib = (size_t)std::strtoull(e, nullptr, 10);
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
   if (a.store_ram_gib < 0 || a.session_gib < 0 || a.session_margin_gib < 0 || a.store_min_avail_gib < 0)
     die("--store-ram-gib, --session-gib, --session-margin-gib and --store-min-avail-gib must be >= 0");
   if (a.slice < 0) die("--slice must be >= 0");
+  if (a.snap_every < 128) die("--snap-every must be >= 128");
+  if (a.step_timeout_s < 0) die("--step-timeout must be >= 0");
   // this box's rank and files: the fleet file's, unless given
   const comm::Fleet& fl = comm::fleet(a.fleet);
   if (a.rank < 0) a.rank = comm::rank_from_hostname(a.fleet);
@@ -594,6 +600,25 @@ uint64_t run_id(const Args& a) {
     h = keepfile::fnv(&has, 1, h);
     if (v) h = keepfile::fnv(v, std::strlen(v), h);
   }
+  {
+    std::vector<std::string> loop_env;
+    if (environ)
+      for (char** e = environ; *e; ++e)
+        if (std::strncmp(*e, "DSGB10_LOOP_", 12) == 0) loop_env.emplace_back(*e);
+    std::sort(loop_env.begin(), loop_env.end());
+    for (const auto& e : loop_env) {
+      const char z = '\0';
+      h = keepfile::fnv(e.data(), e.size(), h);
+      h = keepfile::fnv(&z, 1, h);
+    }
+    const char* la = std::getenv("DSGB10_LOOP_ADAPTER");
+    if (la && *la) {
+      const std::string root = la;
+      for (const char* f : {"/loop.json", "/entry.safetensors", "/core/adapter.safetensors",
+                            "/coda/adapter.safetensors"})
+        file(root + f);
+    }
+  }
   uint32_t alpha_bits = 0;
   std::memcpy(&alpha_bits, &a.glp_alpha, sizeof alpha_bits);
   return keepfile::fnv(&alpha_bits, sizeof alpha_bits, h);
@@ -689,6 +714,7 @@ void mem_report(int rank, const char* when) {
 }  // namespace
 
 static void crash_handler(int sig) {
+  alarm(3);
   void* bt[48];
   int n = backtrace(bt, 48);
   const char msg[] = "\n=== FATAL SIGNAL BACKTRACE ===\n";
@@ -698,9 +724,44 @@ static void crash_handler(int sig) {
 }
 
 int main(int argc, char** argv) {
-  signal(SIGSEGV, crash_handler);
-  signal(SIGBUS, crash_handler);
-  signal(SIGABRT, crash_handler);
+#ifdef __linux__
+  {
+    // defence in depth: a negative oom_score_adj inherited from sshd would make rank 1-3 unkillable
+    const int ofd = ::open("/proc/self/oom_score_adj", O_RDWR | O_CLOEXEC);
+    if (ofd >= 0) {
+      char buf[32];
+      const ssize_t rn = ::read(ofd, buf, sizeof buf - 1);
+      if (rn > 0) {
+        buf[rn] = '\0';
+        char* end = nullptr;
+        const long v = std::strtol(buf, &end, 10);
+        if (end != buf && v < 0) {
+          (void)::lseek(ofd, 0, SEEK_SET);
+          (void)::write(ofd, "0\n", 2);
+        }
+      }
+      ::close(ofd);
+    }
+  }
+#endif
+  {
+    void* warm[2];
+    (void)backtrace(warm, 2);  // load libgcc_s while locks are free
+    static char altstack[64 * 1024];
+    stack_t ss{};
+    ss.ss_sp = altstack;
+    ss.ss_size = sizeof altstack;
+    ss.ss_flags = 0;
+    (void)sigaltstack(&ss, nullptr);
+    struct sigaction sa{};
+    sa.sa_handler = crash_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND | SA_ONSTACK;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+  }
   std::signal(SIGPIPE, SIG_IGN);  // every rank: a broken peer socket must not kill a follower silently
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const Args a = parse(argc, argv);
@@ -743,7 +804,24 @@ int main(int argc, char** argv) {
   if (!glp_ok)
     std::fprintf(stderr, "rank %d: glp: %s\n", a.rank, glp_err.empty() ? "cannot load --glp-file" : glp_err.c_str());
   const uint64_t env_hash = env_parity_hash();
-  const uint64_t flags_bits = (a.glp_set ? 1ull : 0ull) | (a.spec ? 2ull : 0ull) | (a.no_engram ? 4ull : 0ull);
+  uint64_t flags_bits = 1469598103934665603ull;
+  flags_bits = keepfile::fnv(a.mode.data(), a.mode.size(), flags_bits);
+  {
+    const char* la = std::getenv("DSGB10_LOOP_ADAPTER");
+    const int64_t fv[] = {a.glp_set ? 1ll : 0ll,
+                          a.spec ? 1ll : 0ll,
+                          a.no_engram ? 1ll : 0ll,
+                          a.max_ctx,
+                          a.slots,
+                          a.big_slots,
+                          a.prefill_rows,
+                          a.exact ? 1ll : 0ll,
+                          a.disk_gib > 0.0 ? 1ll : 0ll,
+                          a.keep_gib > 0.0 ? 1ll : 0ll,
+                          a.loop ? 1ll : 0ll,
+                          la && *la ? 1ll : 0ll};
+    for (int64_t v : fv) flags_bits = keepfile::fnv(&v, sizeof v, flags_bits);
+  }
   const uint64_t mine[4] = {glp_ok ? 1ull : 0ull, m.glp_fingerprint(), env_hash, flags_bits};
   uint64_t parity[4][4];
   ring.allgather_host(mine, parity, sizeof mine);
@@ -915,12 +993,16 @@ int main(int argc, char** argv) {
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
     const size_t cache = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
     const size_t d_avail = dfree > margin + cache ? dfree - margin - cache : 0;
+    const uint64_t cap_bytes = ram_cap_gib > 0.0 ? (uint64_t)(ram_cap_gib * gib) : 0ull;
     const uint64_t mine[3] = {dfree, avail,
-                              std::min(d_avail, avail > margin + cache ? avail - margin - cache : 0)};
+                              std::min<uint64_t>(cap_bytes,
+                                                 std::min(d_avail, avail > margin + cache
+                                                                       ? avail - margin - cache
+                                                                       : 0))};
     uint64_t all[4][3];
     ring.allgather_host(mine, all, sizeof mine);
-    uint64_t pool = (uint64_t)(ram_cap_gib * gib);
-    for (const auto& r : all) pool = std::min(pool, r[2]);
+    uint64_t pool = all[0][2];
+    for (int r = 1; r < 4; ++r) pool = std::min(pool, all[r][2]);
     m.state_reserve(pool);
     if (a.rank == 0) {
       std::printf("session store: %.2f GiB on every rank (cap %.1f; free device / available host memory before "
@@ -949,10 +1031,7 @@ int main(int argc, char** argv) {
     so.snap_every = a.snap_every;
     so.slice = a.slice;
     so.snap_thin = !a.snap_all;
-    const double serve_cap_gib = a.store_ram_gib_set
-                                     ? (a.session_gib_set ? std::min(a.session_gib, a.store_ram_gib) : a.store_ram_gib)
-                                     : (a.session_gib_set ? a.session_gib : std::min(a.session_gib, a.store_ram_gib));
-    so.budget = (size_t)(serve_cap_gib * 1073741824.0);
+    so.budget = m.state_capacity();
     so.min_avail_bytes = (size_t)(a.store_min_avail_gib * 1073741824.0);
     so.max_hist_bytes = a.store_max_hist_mib << 20;
     so.keep_index = disk_dir + "/server" + disk_tag + ".index";

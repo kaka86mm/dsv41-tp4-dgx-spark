@@ -54,6 +54,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -62,6 +63,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -152,6 +154,7 @@ struct Event {
   bool release = false;
   uint64_t session = 0;  // release
   Request rq;            // submit
+  size_t bytes = 0;      // accounted queue bytes
 };
 
 // A frame: header, fixed struct, then arrays.
@@ -199,13 +202,25 @@ class Io {
   }
   ~Io() {
     stop_ = true;
-    const int cfd = cur_fd_.load();
-    if (cfd >= 0) shutdown(cfd, SHUT_RDWR);
+    {
+      ConnP c;
+      {
+        std::lock_guard<std::mutex> l(cur_mu_);
+        c = cur_;
+      }
+      if (c) shutdown(c->fd, SHUT_RDWR);
+    }
     if (lfd_ >= 0) shutdown(lfd_, SHUT_RDWR);
     wcv_.notify_all();
     rd_.join();
-    const int cfd2 = cur_fd_.load();
-    if (cfd2 >= 0) shutdown(cfd2, SHUT_RDWR);
+    {
+      ConnP c;
+      {
+        std::lock_guard<std::mutex> l(cur_mu_);
+        c = cur_;
+      }
+      if (c) shutdown(c->fd, SHUT_RDWR);
+    }
     wr_.join();
     close(lfd_);
     unlink(path_.c_str());
@@ -214,6 +229,7 @@ class Io {
     std::unique_lock<std::mutex> l(mu_);
     if (!cv_.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return !ev_.empty(); })) return false;
     e = std::move(ev_.front());
+    ev_bytes_ -= std::min(ev_bytes_, e.bytes);
     ev_.pop_front();
     return true;
   }
@@ -233,9 +249,20 @@ class Io {
   }
   void send(const ConnP& c, std::vector<char> f) {
     if (c->dead) return;
+    bool overflow = false;
     {
+      constexpr size_t kOutCap = 64ull << 20;
       std::lock_guard<std::mutex> l(wmu_);
-      out_.emplace_back(c, std::move(f));
+      if (out_bytes_ >= kOutCap || f.size() > kOutCap - out_bytes_) {
+        overflow = true;  // a dead/stalled client: close it instead of queueing without bound
+      } else {
+        out_bytes_ += f.size();
+        out_.emplace_back(c, std::move(f));
+      }
+    }
+    if (overflow) {
+      c->kill();
+      return;
     }
     wcv_.notify_one();
   }
@@ -256,12 +283,18 @@ class Io {
   }
 
  private:
-  void push(Event&& e) {
+  bool push(Event&& e, bool force = false) {
     {
+      constexpr size_t kEvCapBytes = 2ull << 30;
+      constexpr size_t kEvCapEvents = 512;
       std::lock_guard<std::mutex> l(mu_);
+      if (!force && (ev_.size() >= kEvCapEvents || e.bytes > kEvCapBytes || ev_bytes_ > kEvCapBytes - e.bytes))
+        return false;
+      ev_bytes_ += e.bytes;
       ev_.push_back(std::move(e));
     }
     cv_.notify_one();
+    return true;
   }
 
   // One frame from c: false when the connection is to be closed.
@@ -315,7 +348,19 @@ class Io {
       }
       r.conn = c;
       r.t_recv = now_s();
-      push(std::move(e));
+      e.bytes = sizeof(Event) + r.stop.size() * 4 + r.prompt.size() * 4 + r.spans.size() * sizeof(fe::ImageSpan) +
+                r.img.size() * 2 + r.pred.size() * 4;
+      const uint64_t rid = r.h.req_id;
+      const uint32_t n_prompt = r.h.n_prompt;
+      if (!push(std::move(e))) {
+        static constexpr char kFull[] = "engine queue full";
+        fe::DoneHeader d{};
+        d.req_id = rid;
+        d.reason = fe::kError;
+        d.prompt_tokens = n_prompt;
+        d.error_len = (uint32_t)(sizeof(kFull) - 1);
+        send(c, Frame(fe::kDone).add(&d).add(kFull, d.error_len).take());
+      }
     } else if (h.type == fe::kCancel) {
       fe::Cancel x;
       if (p.size() < sizeof x) return false;
@@ -334,7 +379,8 @@ class Io {
       Event e;
       e.release = true;
       e.session = x.session_id;
-      push(std::move(e));
+      e.bytes = sizeof(Event);
+      push(std::move(e), true);
     }  // other types are skipped
     return true;
   }
@@ -347,33 +393,55 @@ class Io {
       if (fds[0].revents & POLLIN) {
         const int fd = accept4(lfd_, nullptr, nullptr, SOCK_CLOEXEC);
         if (fd >= 0) {
+          timeval rtv{5, 0}, stv{5, 0};  // mid-frame stalls end the connection; writes bound shutdown
+          setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof rtv);
+          setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof stv);
           if (cur) cur->kill();  // the new front-end replaces the old one
           cur = std::make_shared<Conn>(fd);
-          cur_fd_.store(fd);
+          {
+            std::lock_guard<std::mutex> l(cur_mu_);
+            cur_ = cur;
+          }
           send(cur, hello_);
           std::printf("serve: front-end connected\n");
         }
         continue;
       }
       if (cur && fds[1].revents && !frame(cur)) {
-        cur_fd_.store(-1);
+        {
+          std::lock_guard<std::mutex> l(cur_mu_);
+          if (cur_ == cur) cur_.reset();
+        }
         cur->kill();
         cur.reset();
         std::printf("serve: front-end disconnected\n");
       }
     }
     if (cur) cur->kill();
-    cur_fd_.store(-1);
+    {
+      std::lock_guard<std::mutex> l(cur_mu_);
+      cur_.reset();
+    }
   }
 
   void writer() {
+    constexpr double kStopDrainS = 1.0;
+    double stop_t = 0;
     for (;;) {
       std::pair<ConnP, std::vector<char>> f;
       {
         std::unique_lock<std::mutex> l(wmu_);
         wcv_.wait(l, [&] { return stop_ || !out_.empty(); });
-        if (stop_) return;
+        if (out_.empty()) {
+          if (stop_) return;
+          continue;
+        }
+        if (stop_) {
+          if (stop_t == 0) stop_t = now_s();
+          if (now_s() - stop_t >= kStopDrainS) return;
+        }
         f = std::move(out_.front());
+        out_bytes_ -= std::min(out_bytes_, f.second.size());
         out_.pop_front();
       }
       if (!f.first->dead && !write_all(f.first->fd, f.second.data(), f.second.size())) f.first->kill();
@@ -383,14 +451,17 @@ class Io {
   std::string path_;
   std::vector<char> hello_;
   int lfd_ = -1;
-  std::atomic<int> cur_fd_{-1};
+  std::mutex cur_mu_;
+  ConnP cur_;
   std::atomic<bool> stop_{false};
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<Event> ev_;
+  size_t ev_bytes_ = 0;
   std::mutex wmu_;
   std::condition_variable wcv_;
   std::deque<std::pair<ConnP, std::vector<char>>> out_;
+  size_t out_bytes_ = 0;
   std::thread rd_, wr_;
 };
 
@@ -610,9 +681,10 @@ class Server {
     if (!s0 && rf.h.base_session_id) s0 = find(rf.h.base_session_id);
     if (s0 && s0->mode_flags != (rf.h.flags & (fe::kFlagGlp | fe::kFlagLoop))) s0 = nullptr;
     if (s0) {
-      const int p = std::min(lcp(s0->hist, rf.prompt), rf_n - 1);
+      int p = std::min(lcp(s0->hist, rf.prompt), rf_n - 1);
+      if (!s0->img_spans.empty()) p = std::min(p, (int)s0->img_spans[0].start);  // vision: no text reuse inside an image span
       const bool s0_live = s0->slot >= 0;
-      const Plan pl = choose(*s0, s0_live, p, rf_n);
+      const Plan pl = choose(*s0, s0_live, p, rf_n, /*allow_disk=*/true);
       const int new_tok = rf_n - pl.q;
       // Fast c=1 warm hit (<= small_rows new tokens, e.g. cached Agentic/Chat/JSON turn):
       // never pay a 14 ms coalescing sleep when solo prefill is already ~45 ms.
@@ -784,15 +856,8 @@ class Server {
   void issue(Cmd& c) {
     for (size_t s = 0; s < slot_.size(); ++s) {
       c.live[s] = 0;
-      const auto it = slot_[s] ? sess_.find(slot_[s]) : sess_.end();
-      if (it == sess_.end()) continue;
-      const int h = it->second.h;
-      // Pin only sessions this command actually depends on: those in flight, its handle, or the
-      // sessions its state operations name. Idle slot occupants already live in the slot buffers.
-      bool pin = flying_.count(it->first) > 0 || (c.handle >= 0 && c.handle == h);
-      for (int i = 0; i < c.n_ops && !pin; ++i)
-        if (c.ops[i].h == h || (c.ops[i].op == kStCopySnaps && c.ops[i].a == h)) pin = true;
-      if (pin) c.live[s] = h;
+      if (!slot_[s]) continue;
+      if (auto it = sess_.find(slot_[s]); it != sess_.end()) c.live[s] = it->second.h;
     }
     bcast(ring_, c);
     apply_ops(m_, c);
@@ -821,7 +886,8 @@ class Server {
     std::vector<std::pair<uint64_t, uint64_t>> ram;  // (used, id): the sessions in device memory
     int old = 0, before = 0;
     for (auto it = sess_.begin(); it != sess_.end();) {
-      if (wall - it->second.t_used > o_.keep_age_s || !it->second.img_spans.empty()) {
+      if (wall - it->second.t_used > o_.keep_age_s || !it->second.img_spans.empty() ||
+          (it->second.mode_flags & fe::kFlagLoop)) {
         v.push_back({kStFree, it->second.h, 0, 0});
         it = sess_.erase(it);
         ++old;
@@ -890,7 +956,7 @@ class Server {
     const model::Model::StateInfo info = m_.state_info(x.h);
     if (info.on_disk) return;  // disk copy remains intact; never save onto an on_disk handle
     if (info.saved < E) v.push_back({kStSave, x.h, info.saved, E});
-    if (info.end_pos != E) {
+    if (E > 0 && info.end_pos != E) {
       v.push_back({kStSnapEnd, x.h, E, 0});
       x.end_lo = x.lo, x.end_clo = x.clo, x.end_w = x.w, x.end_dec_lo = x.dec_lo;
     }
@@ -942,6 +1008,11 @@ class Server {
     for (const int h : m_.state_evicted())
       for (auto it = sess_.begin(); it != sess_.end(); ++it)
         if (it->second.h == h) {
+          if (flying_.count(it->first)) {
+            std::printf("serve: warning: session %016llx evicted while in flight; keeping host entry\n",
+                        (unsigned long long)it->first);
+            break;
+          }
           std::printf("serve: session %016llx evicted to make room\n", (unsigned long long)it->first);
           if (it->second.slot >= 0) slot_[it->second.slot] = 0;
           sess_.erase(it);
@@ -1047,7 +1118,7 @@ class Server {
       for (auto it = sess_.begin(); it != sess_.end(); ++it) {
         const model::Model::StateInfo si = m_.state_info(it->second.h);
         if (it->first == keep || flying_.count(it->first) || picked.count(it->first) ||
-            (disk && (si.on_disk || si.bytes == 0)))
+            si.bytes == 0 || (disk && si.on_disk))
           continue;
         const bool better =
             victim == sess_.end() ||
@@ -1103,6 +1174,7 @@ class Server {
       return !e || !*e || std::atoi(e) != 0;
     }();
     size_t read_bytes = si.disk_bytes;
+    int upto = 0;
     if (partial_on) {
       const int n = (int)prompt.size();
       const uint32_t h_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
@@ -1125,7 +1197,7 @@ class Server {
         for (const fe::ImageSpan& sp : spans)
           if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
       }
-      const Plan pre_pl = reuse_src ? choose(*x, false, p, n) : Plan{};
+      const Plan pre_pl = reuse_src ? choose(*x, false, p, n, /*allow_disk=*/true) : Plan{};
       if (pre_pl.how == kCold) {
         if (!allow_drop) return;  // leave go() to validate and drop cleanly
         if (x == S) {
@@ -1140,29 +1212,28 @@ class Server {
       }
       if (allow_drop && x == S && pre_pl.how == kSnap) {
         const int drop_at = std::max(pre_pl.q, pre_pl.snap);
-        if (drop_at < si.saved || si.end_pos > drop_at) {
-          state({{kStDrop, x->h, drop_at, 0}});
-          if (x->pe_snap > drop_at) x->pe_snap = -1;
-          if (x->tail_snap > drop_at) x->tail_snap = -1;
-          x->enc_snaps.erase(std::remove_if(x->enc_snaps.begin(), x->enc_snaps.end(),
-                                            [drop_at](int e) { return e > drop_at; }),
-                             x->enc_snaps.end());
-          const model::Model::StateInfo si2 = m_.state_info(x->h);
-          read_bytes = si2.disk_bytes;
-          std::printf("serve: session %016llx partial unspill <= %d of %zu positions (%.1f -> %.1f MiB)\n",
-                      (unsigned long long)id, drop_at, x->hist.size(), si.disk_bytes / 1048576.0,
-                      read_bytes / 1048576.0);
-        }
+        if (drop_at < si.saved || si.end_pos > drop_at) upto = drop_at;
       }
     }
     const double t0 = now_s();
-    state({{kStUnspill, x->h, 0, 0}});
+    state({{kStUnspill, x->h, upto, 0}});
     m_.drain();
-    if (!m_.state_info(x->h).on_disk)
+    const model::Model::StateInfo after = m_.state_info(x->h);
+    if (!after.on_disk) {
+      if (upto > 0) {  // non-destructive: trim host metadata only once the disk state came back trimmed
+        if (x->pe_snap > upto) x->pe_snap = -1;
+        if (x->tail_snap > upto) x->tail_snap = -1;
+        x->enc_snaps.erase(std::remove_if(x->enc_snaps.begin(), x->enc_snaps.end(),
+                                          [upto](int e) { return e > upto; }),
+                           x->enc_snaps.end());
+        std::printf("serve: session %016llx partial unspill <= %d of %zu positions (%.1f MiB disk state)\n",
+                    (unsigned long long)id, upto, x->hist.size(), si.disk_bytes / 1048576.0);
+      }
       std::printf("serve: session %016llx back from disk: %.1f MiB, %zu positions, in %.1f ms\n", (unsigned long long)id,
                   read_bytes / 1048576.0, x->hist.size(), 1e3 * (now_s() - t0));
-    else
+    } else {
       std::printf("serve: session %016llx unspill deferred (store full)\n", (unsigned long long)id);
+    }
     forget_evicted();
   }
 
@@ -1180,12 +1251,12 @@ class Server {
 
   // The restart point for continuing session s (its state live or stored) after a common prefix of p,
   // for a prompt of n positions.
-  Plan choose(const Session& s, bool live, int p, int n) const {
+  Plan choose(const Session& s, bool live, int p, int n, bool allow_disk = false, bool resume = false) const {
     Plan best;
     const model::Model::StateInfo info = m_.state_info(s.h);
     p = live ? p : std::min(p, info.saved);  // a stored session's compressed caches go as far as its pages
     const int lvl = reuse_exact();
-    if (lvl >= 2) p = std::min(p, s.pf);  // WARM: never from positions the decode step computed
+    if (lvl >= 2 && !resume) p = std::min(p, s.pf);  // WARM: never from positions the decode step computed
     auto consider = [&](int q, int how, int snap) {
       if (q > best.q) best = Plan{q, how, snap};
     };
@@ -1193,7 +1264,7 @@ class Server {
     // (WARM level 2: and a prompt of 128 or more always runs CED, as its cold prefill does)
     auto usable = [&](int q, bool dec_ok) {
       if (!o_.ced) return true;
-      if (lvl >= 2) return n - q >= kReplay || (dec_ok && n < kReplay);
+      if (lvl >= 2 && !resume) return n - q >= kReplay || (dec_ok && n < kReplay);
       return n - q >= kReplay || dec_ok;
     };
     // with the ring and the carries as they were at position `end` (exact for [max(lo, w - 256), end)
@@ -1210,7 +1281,8 @@ class Server {
                                                                  : from_ring(end, std::min(p, n - kReplay), lo, clo, w);
     };
     if (live && !info.on_disk) consider(ring((int)s.hist.size(), s.lo, s.clo, s.w, s.dec_lo), kLive, -1);
-    if (!info.on_disk) {
+    // P0-6: loop mode's pass-1 rings are not serialized; only a live slot state may be reused
+    if ((!info.on_disk || allow_disk) && (s.mode_flags & fe::kFlagLoop) == 0) {
       if (info.end_pos >= 0) consider(ring(info.end_pos, s.end_lo, s.end_clo, s.end_w, s.end_dec_lo), kEnd, -1);
       for (const int sn : info.snaps) {
         const int q = sn & 1 ? sn - 1 : sn;
@@ -1223,7 +1295,9 @@ class Server {
 
   void tokens(const Request& rq, const model::SampleOut& o, int row) {
     const bool lp = rq.h.flags & fe::kFlagLogprobs;
-    const int nt = lp ? std::min<int>({(int)rq.h.n_top_logprobs, model::ops::kTopLogprobs, o.n_top}) : 0;
+    const int nt = lp ? (int)std::min<uint32_t>({rq.h.n_top_logprobs, (uint32_t)model::ops::kTopLogprobs,
+                                                  (uint32_t)std::max(0, o.n_top)})
+                      : 0;
     const fe::TokensHeader t{rq.h.req_id, 1, (lp ? fe::kTokLogprobs : 0u) | (nt ? fe::kTokTop : 0u)};
     const uint32_t id = (uint32_t)o.row[row].token;
     Frame f(fe::kTokens);
@@ -1259,6 +1333,7 @@ class Server {
   // A submit: held while its session is in flight (a session's requests run one at a time); waiting while
   // no slot can be had (every slot's session in flight, and no time-slicing); else started.
   void admit(Request&& rq) {
+    forget_evicted();
     if (flying_.count(rq.h.session_id)) return held_.push_back(std::move(rq));
     const auto it = sess_.find(rq.h.session_id);
     const int need = need_clamped(rq);
@@ -1329,6 +1404,7 @@ class Server {
     std::deque<Request> skipped;
     std::vector<std::pair<char, size_t>> order;  // 1: cands index, 0: skipped index, in ready_ FIFO order
     std::set<uint64_t> seen_sid;
+    std::unordered_set<uint64_t> seen_base;
     std::vector<char> used_slot(slot_.size(), 0);
     const bool bw = big_waiting();
     auto pick_free = [&](int need) -> int {
@@ -1376,11 +1452,16 @@ class Server {
       const fe::SubmitHeader& h = rq.h;
       const int n = (int)rq.prompt.size();
       bool ok = n >= 1 && n < o_.max_ctx && h.session_id != 0 && h.max_new_tokens >= 1 &&
+                h.max_new_tokens <= (uint32_t)INT32_MAX &&
                 rq.stop.size() <= (size_t)kMaxStop && rq.spans.empty() && !(h.flags & fe::kFlagLoop) && !Io::cancelled(rq) &&
-                (h.temperature >= 0.f) && (h.top_p > 0.f && h.top_p <= 1.f) &&
+                std::isfinite(h.temperature) && h.temperature >= 0.f &&
+                std::isfinite(h.top_p) && h.top_p > 0.f && h.top_p <= 1.f &&
                 !((h.flags & fe::kFlagGlp) && !m_.glp_loaded()) &&
-                !flying_.count(h.session_id) && !seen_sid.count(h.session_id);
+                !flying_.count(h.session_id) && !seen_sid.count(h.session_id) && !seen_base.count(h.session_id);
       if (ok && have_batch_glp && (((h.flags & fe::kFlagGlp) != 0) != first_batch_glp)) ok = false;
+      // a fork of a session that an earlier candidate of this batch already continues (or forks from) stays out
+      if (ok && h.base_session_id != 0 && h.base_session_id != h.session_id && seen_sid.count(h.base_session_id))
+        ok = false;
       if (ok) {
         for (const int32_t t : rq.prompt)
           if (t < 0 || t >= model::kVocab) { ok = false; break; }
@@ -1399,7 +1480,8 @@ class Server {
           const uint32_t h_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
           bool warm_ok = false;
           if (bp_warm && ex->mode_flags == h_mode && n <= kBatchWarmMaxCtx && !m_.state_info(ex->h).on_disk) {
-            const int p = std::min(lcp(ex->hist, rq.prompt), n - 1);
+            int p = std::min(lcp(ex->hist, rq.prompt), n - 1);
+            if (!ex->img_spans.empty()) p = std::min(p, (int)ex->img_spans[0].start);  // vision: no text reuse inside an image span
             const Plan epl = choose(*ex, src_live, p, n);
             const int new_len = n - epl.q;
             const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
@@ -1451,7 +1533,7 @@ class Server {
                 for (const fe::ImageSpan& sp : rq.spans)
                   if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
               }
-              const Plan fpl = choose(*src, false, p, n);
+              const Plan fpl = choose(*src, false, p, n, /*allow_disk=*/true);
               if (fpl.how != kCold) {
                 if (m_.state_info(src->h).on_disk) {
                   ok = false;  // a warm fork needs src's blocks in the store
@@ -1490,6 +1572,7 @@ class Server {
       }
       used_slot[s] = 1;
       seen_sid.insert(h.session_id);
+      if (h.base_session_id != 0 && h.base_session_id != h.session_id) seen_base.insert(h.base_session_id);
       cands.push_back(Cand{std::move(rq), s, need, src_id, is_existing, src_live, pl});
       order.emplace_back(1, cands.size() - 1);
     }
@@ -1520,25 +1603,49 @@ class Server {
     static const bool delta_on = copy_on && CopyKnobs::get().delta;
     const int pcap = m_.prefill_cap();
 
+    // Pin all selected sessions before the first command goes out (so no setup command can evict them).
+    for (int k = 0; k < N_sel; ++k) flying_.insert(cands[k].rq.h.session_id);
+
     for (int k = 0; k < N_sel; ++k) {
+      const uint64_t sid = cands[k].rq.h.session_id;
       Request rq = std::move(cands[k].rq);
       const int s = cands[k].slot;
       const int n = (int)rq.prompt.size();
       Plan pl = cands[k].pl;
       int q = pl.q;
       Session* src = cands[k].src_id ? find(cands[k].src_id) : nullptr;
+      // P0-3: an existing session that lives in another slot: flush its old slot first (c.slot = old_s) so
+      // kStSave/kStSnapEnd reads its working state from the slot that holds it, before migrating it to s.
+      if (cands[k].is_existing) {
+        Session* sp0 = find(sid);
+        if (sp0 && sp0->slot >= 0 && sp0->slot != s) {
+          const int old_s = sp0->slot;
+          if (slot_[old_s] == sid) {
+            persist_slot(old_s, true);
+            forget_evicted();
+          } else {
+            slot_[old_s] = 0;
+            sp0->slot = -1;
+          }
+          src = cands[k].src_id ? find(cands[k].src_id) : nullptr;
+        }
+      }
       char need_ced_k = 0;
       bool downgraded = false;
+      if (!src && pl.how != kCold) {
+        pl = Plan{0, kCold, -1};
+        q = 0;
+        downgraded = true;
+      }
       if (src && pl.how != kCold) {
         // Wave 1E invariant guard: an earlier candidate's persist_ops/kStCopySnaps in this batch can evict
         // or spill src->h under VRAM pressure. Verify the full stored contract (pages, on_disk, snap, end_pos >= q)
         // without falsely downgrading valid kEnd reuses where q < end_pos within the 128-token ring tail.
         const model::Model::StateInfo si = m_.state_info(src->h);
-        const bool need_store = !cands[k].src_live || pl.how == kSnap || pl.how == kEnd;
         const bool snap_ok = pl.how != kSnap ||
                              std::find(si.snaps.begin(), si.snaps.end(), pl.snap) != si.snaps.end();
         const bool end_ok = pl.how != kEnd || (si.end_pos >= q && si.end_pos >= 0);
-        const bool saved_ok = (cands[k].src_live || si.saved >= q) && (!need_store || !si.on_disk);
+        const bool saved_ok = (cands[k].src_live || si.saved >= q) && !si.on_disk;
         if (!saved_ok || !snap_ok || !end_ok) {
           pl = Plan{0, kCold, -1};
           q = 0;
@@ -1551,6 +1658,7 @@ class Server {
       // A downgraded warm candidate with a long prompt must not enter batch_tf_loop (un-cancellable trap);
       // return it to ready_ so it runs through the normal chunked go().
       if (downgraded && (n > max_tok || n > bp_max_len || n > pcap)) {
+        flying_.erase(sid);
         bounced.push_back(std::move(rq));
         continue;
       }
@@ -1568,7 +1676,6 @@ class Server {
       if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
       f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
-      flying_.insert(h.session_id);
 
       Session* sp = cands[k].is_existing ? find(h.session_id) : nullptr;
       std::vector<StateOp> v;
@@ -1605,6 +1712,7 @@ class Server {
       sp->used = ++clock_;
       sp->t_used = unix_now();
       sp->hist.assign(f.rq.prompt.begin(), f.rq.prompt.begin() + q);
+      sp->img_spans.clear();  // try_batch_start only admits text-only requests
       if (sp->pe_snap > q) sp->pe_snap = -1;
       if (sp->tail_snap > q) sp->tail_snap = -1;
       if (src && src != sp && pl.how != kCold) sp->enc_snaps = src->enc_snaps;
@@ -1742,7 +1850,9 @@ class Server {
       }
       auto run_packed_group = [&](const std::vector<int>& idxs, bool do_ced) {
         const int G_n = (int)idxs.size();
-        const int max_sub_n = std::min<int>(model::ops::kMaxSess, do_ced ? std::max(1, pcap / kReplay) : G_n);
+        const int max_sub_n =
+            do_ced ? std::min<int>(model::ops::kMaxSess, std::max(1, pcap / kReplay))
+                   : std::min<int>({(int)model::ops::kMaxSess, G_n, std::max(1, (pcap + 3) / 4)});
         for (int b0 = 0; b0 < G_n; ) {
           int b1 = b0, sub_tok = 0;
           while (b1 < G_n && (b1 == b0 || (sub_tok + e[idxs[b1]].max_new <= pcap && (b1 - b0) < max_sub_n))) {
@@ -1855,8 +1965,11 @@ class Server {
     else if (n >= o_.max_ctx) err = "a prompt of " + std::to_string(n) + " tokens does not fit the context of " + std::to_string(o_.max_ctx);
     else if (h.session_id == 0) err = "session id 0";
     else if (h.max_new_tokens < 1) err = "max_new_tokens 0";
+    else if (h.max_new_tokens > (uint32_t)INT32_MAX) err = "max_new_tokens too large";
     else if (f.rq.stop.size() > (size_t)kMaxStop) err = "more than " + std::to_string(kMaxStop) + " stop ids";
-    else if (!(h.temperature >= 0.f) || !(h.top_p > 0.f && h.top_p <= 1.f)) err = "bad sampling parameters";
+    else if (!std::isfinite(h.temperature) || !(h.temperature >= 0.f) || !std::isfinite(h.top_p) ||
+             !(h.top_p > 0.f && h.top_p <= 1.f))
+      err = "bad sampling parameters";
     else if ((h.flags & fe::kFlagGlp) && !m_.glp_loaded()) err = "GLP requested but engine started without --glp-file";
     for (const int32_t t : f.rq.prompt)
       if (err.empty() && (t < 0 || t >= model::kVocab)) err = "token id out of range";
@@ -1931,10 +2044,19 @@ class Server {
     // state goes to the store, and the fork starts from there in a slot of its own.
     const int need = need_clamped(f.rq);
     int s = S ? S->slot : -1;
-    if (s >= 0 && !fits(s, need)) persist_slot(s, true), s = -1;  // a small slot: the session moves to a big one
+    if (s >= 0 && !fits(s, need)) {  // a small slot: the session moves to a big one
+      persist_slot(s, true);
+      forget_evicted();
+      s = -1;
+    }
     if (!S && src && src->slot >= 0) {
       if (!flying_.count(src_id) && fits(src->slot, need)) s = src->slot;
-      else persist_slot(src->slot, false);
+      else {
+        persist_slot(src->slot, false);
+        forget_evicted();
+        src = find(src_id);
+        if (!src) reuse_src = false;
+      }
     }
     if (s < 0) s = pick_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
@@ -1962,7 +2084,7 @@ class Server {
       for (const fe::ImageSpan& sp : f.rq.spans)
         if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
     }
-    const Plan pl = reuse_src ? choose(*src, src_live, p, n) : Plan{};
+    const Plan pl = reuse_src ? choose(*src, src_live, p, n, /*allow_disk=*/false, resume) : Plan{};
     const int q = pl.q;
     const int lvl = reuse_exact();
     const int src_pf = reuse_src ? src->pf : 0;  // WARM: the source's prefill frontier (S may be src: read it now)
@@ -2032,10 +2154,13 @@ class Server {
     if (S->pe_snap > q) S->pe_snap = -1;  // dropped
     if (S->tail_snap > q) S->tail_snap = -1;
     // CED: S's encoder-only snapshots up to q (a fork's are src's), where its decoder rings are valid
+    const bool enc_snap = reuse_src && pl.how == kSnap && src &&
+                          std::find(src->enc_snaps.begin(), src->enc_snaps.end(), pl.snap) != src->enc_snaps.end();
     if (reuse_src && src != S) S->enc_snaps = src->enc_snaps;
     S->enc_snaps.erase(std::remove_if(S->enc_snaps.begin(), S->enc_snaps.end(), [q](int x) { return x > q; }),
                        S->enc_snaps.end());
     S->dec_lo = !reuse_src || pl.how == kCold ? 0
+                : enc_snap                  ? kNever
                 : pl.how == kSnap           ? std::max(0, q - 127)
                 : pl.how == kEnd            ? src->end_dec_lo
                                             : src->dec_lo;
@@ -2218,6 +2343,13 @@ class Server {
             : -1;
     if (cancelled || Io::cancelled(f.rq)) {
       if (cancelled) {  // keep only the image spans whose rows the completed chunks consumed
+        int cut = pos;
+        for (const fe::ImageSpan& sp : S->img_spans)
+          if ((int)sp.start < pos && pos < (int)(sp.start + sp.rows)) cut = std::min(cut, (int)sp.start);
+        if (cut < pos) {
+          pos = cut;
+          if ((int)S->hist.size() > pos) S->hist.resize(pos);  // never reuse a split image's KV as text
+        }
         S->img_spans.erase(std::remove_if(S->img_spans.begin(), S->img_spans.end(),
                                           [pos](const fe::ImageSpan& sp) { return (int)(sp.start + sp.rows) > pos; }),
                            S->img_spans.end());
@@ -2459,8 +2591,16 @@ class Server {
       }
       const auto it = sess_.find(f.rq.h.session_id);
       const int need = need_clamped(f.rq);
-      const bool live = it != sess_.end() && it->second.slot >= 0 && fits(it->second.slot, need);
-      if (!live && pick_slot(keep, need) < 0) {
+      Session* S = it != sess_.end() ? &it->second : nullptr;
+      const bool have_slot = S && S->slot >= 0 && fits(S->slot, need);
+      bool live = have_slot;
+      if (live) {  // DSGB10_COPY: the live ring / carry must still cover the next token's position
+        const int pos = (int)f.rq.prompt.size() + (int)f.out.size() - 1;
+        const bool ring_ok = S && !((pos & 1) && pos - 1 < std::max(S->clo, S->w - 16)) &&
+                             std::max(0, pos - 128) >= std::max(S->lo, S->w - 256);
+        if (!ring_ok) live = false;
+      }
+      if (!have_slot && pick_slot(keep, need) < 0) {
         later.push_back(std::move(f));
         continue;
       }
@@ -2500,6 +2640,7 @@ class Server {
   uint32_t decode_one(Flight& f, bool turns) {
     const fe::SubmitHeader& h = f.rq.h;
     Session* S = find(h.session_id);
+    if (!S) return ended(f, fe::kCancelled);  // defensive: session lost while in flight
     const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1, max_new = (int)h.max_new_tokens;
     const int left = max_new - (int)f.out.size();
     rejoin(*S, pos, h.req_id);
@@ -2575,9 +2716,14 @@ class Server {
     const bool drafts = !want_loop && o_.spec && m_.spec() && n <= m_.spec_batch_rows() / 2 && n <= m_.spec_batch_entries();
     std::vector<BatchEntry> e(n);
     std::vector<Session*> S(n);
+    for (int k = 0; k < n; ++k) S[k] = find(fl[k].rq.h.session_id);
+    for (int k = 0; k < n; ++k) {
+      if (S[k]) continue;
+      for (int j = 0; j < n; ++j) why[j] = S[j] ? kPaused : fe::kCancelled;  // defensive: fail cleanly, never deref null
+      return;
+    }
     for (int k = 0; k < n; ++k) {
       const Flight& f = fl[k];
-      S[k] = find(f.rq.h.session_id);
       const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1;
       rejoin(*S[k], pos, f.rq.h.req_id);
       BatchEntry& x = e[k];

@@ -43,15 +43,23 @@ static void set_be32(uint8_t* p, uint32_t v) {
 
 static struct ibv_context* open_dev(const char* name) {
   int n = 0;
+  errno = 0;
   struct ibv_device** list = ibv_get_device_list(&n);
+  if (!list) {
+    fprintf(stderr, "cx7_tx_tag: ibv_get_device_list failed: %s (errno=%d)\n",
+            strerror(errno), errno);
+    return NULL;
+  }
   struct ibv_context* ctx = NULL;
   for (int i = 0; i < n; ++i) {
     if (!strcmp(ibv_get_device_name(list[i]), name)) {
+      errno = 0;
       ctx = ibv_open_device(list[i]);
       break;
     }
   }
   ibv_free_device_list(list);
+  if (!ctx) errno = ENODEV;
   return ctx;
 }
 
@@ -66,9 +74,10 @@ static int install_rule(struct Rule* r, const char* dev, const char* ip_str) {
 
   r->ctx = open_dev(dev);
   if (!r->ctx) {
-    fprintf(stderr, "cx7_tx_tag: cannot open %s: %s\n", dev, strerror(errno));
+    fprintf(stderr, "cx7_tx_tag: cannot open %s: %s (errno=%d)\n", dev, strerror(errno), errno);
     return -1;
   }
+  errno = 0;
   int fl = fcntl(r->ctx->async_fd, F_GETFL);
   if (fl < 0 || fcntl(r->ctx->async_fd, F_SETFL, fl | O_NONBLOCK) < 0) {
     fprintf(stderr, "cx7_tx_tag: cannot set async_fd non-blocking for %s: %s\n",
@@ -111,6 +120,7 @@ static int install_rule(struct Rule* r, const char* dev, const char* ip_str) {
   ma.comp_mask = MLX5DV_FLOW_MATCHER_MASK_FT_TYPE;
   ma.ft_type = (enum mlx5dv_flow_table_type)MLX5_IB_UAPI_FLOW_TABLE_TYPE_RDMA_TX;
 
+  errno = 0;
   r->matcher = mlx5dv_create_flow_matcher(r->ctx, &ma);
   if (!r->matcher) {
     fprintf(stderr, "cx7_tx_tag: %s create_flow_matcher(RDMA_TX) failed: %s (errno=%d)\n",
@@ -118,14 +128,17 @@ static int install_rule(struct Rule* r, const char* dev, const char* ip_str) {
     return -1;
   }
 
-  // struct mlx5_ifc_set_action_in_bits: SET OUT_ETHERTYPE (0x3), len=16, val=0x88b5
-  uint8_t act_buf[8];
-  memset(act_buf, 0, sizeof(act_buf));
+  // struct mlx5_ifc_set_action_in_bits: SET OUT_ETHERTYPE (0x3), len=16, val=0x88b5.
+  // Build the 8-byte action in an aligned uint64_t so the (uint64_t*) API never sees an
+  // unaligned pointer (C undefined behavior).
+  uint64_t act_words[1] = {0};
+  uint8_t* act_buf = (uint8_t*)act_words;
   set_be32(act_buf + 0, (0x1u << 28) | (0x3u << 16) | 16u);
   set_be32(act_buf + 4, 0x000088b5u);
 
+  errno = 0;
   r->act = mlx5dv_create_flow_action_modify_header(
-      r->ctx, sizeof(act_buf), (uint64_t*)act_buf,
+      r->ctx, sizeof(act_words), act_words,
       (enum mlx5dv_flow_table_type)MLX5_IB_UAPI_FLOW_TABLE_TYPE_RDMA_TX);
   if (!r->act) {
     fprintf(stderr, "cx7_tx_tag: %s create_flow_action_modify_header failed: %s (errno=%d)\n",
@@ -138,6 +151,7 @@ static int install_rule(struct Rule* r, const char* dev, const char* ip_str) {
   aa[0].type = MLX5DV_FLOW_ACTION_IBV_FLOW_ACTION;
   aa[0].action = r->act;
 
+  errno = 0;
   r->flow = mlx5dv_create_flow(r->matcher, (struct mlx5dv_flow_match_parameters*)&val, 1, aa);
   if (!r->flow) {
     fprintf(stderr, "cx7_tx_tag: %s create_flow(%s) failed: %s (errno=%d)\n",
@@ -159,9 +173,10 @@ static void destroy_rules(struct Rule* rules, int nr) {
 }
 
 static int fatal_event(enum ibv_event_type t) {
-  return t == IBV_EVENT_DEVICE_FATAL || t == IBV_EVENT_PORT_ERR ||
-         t == IBV_EVENT_LID_CHANGE || t == IBV_EVENT_GID_CHANGE ||
-         t == IBV_EVENT_CLIENT_REREGISTER;
+  // Only a device-fatal event invalidates our local mlx5dv TX steering rules. Link flaps and
+  // neighbor reboots (PORT_ERR, LID/GID_CHANGE, CLIENT_REREGISTER) are logged but must not exit:
+  // exiting tears down both domains' rules and causes restart storms across the ring.
+  return t == IBV_EVENT_DEVICE_FATAL;
 }
 
 int main(int argc, char** argv) {

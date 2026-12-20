@@ -22,7 +22,7 @@ GLOBS = [
     "~/ds1214/hf-official/*", "~/ds1214/spill/*", "~/ds1214/vision-ckpt/*",
     "~/.cache/huggingface/hub/blobs/*", "~/.cache/huggingface/hub/blobs/*/*",
     "~/.cache/huggingface/tensorfold-dsv41/*/*/*",
-] + sys.argv[1:]
+]
 
 DIRS = [
     "~/dsgb10",
@@ -44,52 +44,80 @@ def mem_gib(field):
 
 
 def evict_file(p, seen, min_bytes=1 << 20):
+    """fadvise one file; return 1 only when the call succeeded (never count failures)."""
     try:
         rp = os.path.realpath(p)
         st = os.stat(rp)
         if not os.path.isfile(rp) or st.st_size < min_bytes:
-            return
+            return 0
         fk = (st.st_dev, st.st_ino)
         if fk in seen:
-            return
-        seen.add(fk)
+            return 0
         fd = os.open(rp, os.O_RDONLY)
         try:
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
+        seen.add(fk)
+        return 1
     except OSError:
-        pass
+        return 0
 
 
-def evict_any(path, seen, min_bytes=1 << 20):
-    ep = os.path.expanduser(path)
-    if os.path.isdir(ep):
+def evict_dir(ep, seen, min_bytes=1 << 20, recurse=True):
+    n = 0
+    if recurse:
         for dp, _, fns in os.walk(ep):
             for fn in fns:
-                evict_file(os.path.join(dp, fn), seen, min_bytes=min_bytes)
+                n += evict_file(os.path.join(dp, fn), seen, min_bytes=min_bytes)
     else:
-        for p in glob.glob(ep):
-            if os.path.isdir(p):
-                for dp, _, fns in os.walk(p):
-                    for fn in fns:
-                        evict_file(os.path.join(dp, fn), seen, min_bytes=min_bytes)
-            else:
-                evict_file(p, seen, min_bytes=min_bytes)
+        try:
+            with os.scandir(ep) as it:
+                for entry in it:
+                    if entry.is_file():
+                        n += evict_file(entry.path, seen, min_bytes=min_bytes)
+        except OSError:
+            pass
+    return n
 
 
-os.sync()
+def evict_any(path, seen, min_bytes=1 << 20, recurse=True):
+    n = 0
+    ep = os.path.expanduser(path)
+    if os.path.isdir(ep):
+        return evict_dir(ep, seen, min_bytes=min_bytes, recurse=recurse)
+    for p in glob.glob(ep):
+        if os.path.isdir(p):
+            n += evict_dir(p, seen, min_bytes=min_bytes, recurse=recurse)
+        else:
+            n += evict_file(p, seen, min_bytes=min_bytes)
+    return n
+
+
+def evict_explicit(path, seen, min_bytes=1 << 20):
+    """An explicit path is a file or a rank's spill dir: do not walk a full tree for it."""
+    ep = os.path.expanduser(path)
+    if os.path.isdir(ep):
+        return evict_dir(ep, seen, min_bytes=min_bytes, recurse=False)
+    if os.path.exists(ep):
+        return evict_file(ep, seen, min_bytes=min_bytes)
+    return evict_any(ep, seen, min_bytes=min_bytes, recurse=False)
+
+
 free_before = mem_gib("MemFree")
 avail_before = mem_gib("MemAvailable")
 seen = set()
+evicted = 0
 for g in GLOBS:
-    evict_any(g, seen)
+    evicted += evict_any(g, seen)
 for d in DIRS:
     root = os.path.expanduser(d)
     if os.path.isdir(root):
-        evict_any(root, seen)
+        evicted += evict_any(root, seen)
+for arg in sys.argv[1:]:
+    evicted += evict_explicit(arg, seen)
 print(
     f"{os.uname().nodename}: MemFree {free_before:.1f} -> {mem_gib('MemFree'):.1f} GiB, "
     f"MemAvailable {avail_before:.1f} -> {mem_gib('MemAvailable'):.1f} GiB "
-    f"after dropping model/spill/cache files ({len(seen)} files)"
+    f"after dropping model/spill/cache files ({evicted} files)"
 )

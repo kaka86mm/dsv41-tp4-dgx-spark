@@ -69,7 +69,7 @@ SOCK=$RUN/engine.sock ADMIN=$RUN/front.admin
 OWNERF=$RING_OWNER
 WS=("${FLEET_WORKERS[@]}")  # ranks 1-3
 MOCK=${DSGB10_MOCK:-0}
-SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ControlMaster=no -o ControlPath=none)
 KEEP=${KEEP:-5} LOG_MIB=${LOG_MIB:-64}
 READY_S=${READY_S:-600}           # rank 0 must be listening this long after it starts (it takes ~60 s)
 MAX_FAILS=${MAX_FAILS:-5}         # more failures than this within FAIL_WINDOW s: give up, stop everything
@@ -110,8 +110,14 @@ health() {
   for a in $(addrs); do curl -s -m 3 -o /dev/null -w '%{http_code} ' "http://$a:$PORT/health"; done
 }
 health_ok() {
-  local c
-  for c in $(health); do [ "$c" = 200 ] || return 1; done
+  local c codes n=0
+  codes=$(health)
+  [ -n "$codes" ] || return 1
+  for c in $codes; do
+    n=$((n + 1))
+    [ "$c" = 200 ] || return 1
+  done
+  [ "$n" -gt 0 ]
 }
 
 check() {
@@ -171,10 +177,10 @@ reap() {  # shell text: wait up to $1 s for the ranks to exit by themselves, the
 reap_all() {  # seconds: every box's ranks (only with the ring lock: then every dsgb10_rank is ours)
   local ps=() w
   [ "$MOCK" = 1 ] && return 0
-  bash -c "$(reap "$1")" &
+  bash -c "$(reap "$1")" 6>&- 8>&- 9>&- &
   ps+=($!)
   for w in "${WS[@]}"; do
-    "${SSH[@]}" "$w" "$(reap "$1")" &
+    "${SSH[@]}" "$w" "$(reap "$1")" 6>&- 8>&- 9>&- &
     ps+=($!)
   done
   wait "${ps[@]}"
@@ -196,9 +202,9 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
   local w       # start: with the ring, since while a job holds it the boxes are the job's
   if [ "$MOCK" = 1 ] || [ "$BOXES" = 1 ]; then return 0; fi
   for w in "${WS[@]}"; do
-    "${SSH[@]}" "$w" "mkdir -p $RH/bin $RH/logs" &&
-      scp -q -o BatchMode=yes -o ConnectTimeout=10 "$H/bin/$NAME" "$w:$RH/bin/$NAME.new" &&
-      "${SSH[@]}" "$w" "cat > $RH/bin/fleet.conf.new && mv -f $RH/bin/$NAME.new $RH/bin/$NAME && mv -f $RH/bin/fleet.conf.new $RH/bin/fleet.conf" < "$H/bin/fleet.conf" || {
+    "${SSH[@]}" "$w" "mkdir -p $RH/bin $RH/logs" 6>&- 8>&- 9>&- &&
+      scp -q -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ControlMaster=no -o ControlPath=none "$H/bin/$NAME" "$w:$RH/bin/$NAME.new" 6>&- 8>&- 9>&- &&
+      "${SSH[@]}" "$w" "cat > $RH/bin/fleet.conf.new && mv -f $RH/bin/$NAME.new $RH/bin/$NAME && mv -f $RH/bin/fleet.conf.new $RH/bin/fleet.conf" 6>&- 8>&- 9>&- < "$H/bin/fleet.conf" || {
       log "copying the binary to $w failed"
       return 1
     }
@@ -210,17 +216,18 @@ avail_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo
 
 hairpin_preflight() {  # DSGB10_RING_DIRECT=3: verify (and once heal) CX-7 HW hairpin on all 4 nodes
   local hp_cmd_v hp_cmd_h idx name target out rc hrc hout failed=0 w r=1
-  local -a names=() targets=() bad=()
-  hp_cmd_v='[ -f /opt/dsgb10-hairpin/setup-nic-hairpin.sh ] || exit 0; sudo -n /opt/dsgb10-hairpin/setup-nic-hairpin.sh verify'
-  hp_cmd_h='[ -f /opt/dsgb10-hairpin/setup-nic-hairpin.sh ] || exit 0; if systemctl cat cx7-tx-tag.service >/dev/null 2>&1 || [ -f /etc/systemd/system/cx7-tx-tag.service ]; then sudo -n systemctl restart cx7-hairpin.service cx7-tx-tag.service; else sudo -n /opt/dsgb10-hairpin/setup-nic-hairpin.sh up; fi'
+  local -a names=() targets=() bad=() hpids=()
+  # Fail CLOSED when the direct-ring hairpin helper is missing: without it the ring cannot serve.
+  hp_cmd_v='[ -f /opt/dsgb10-hairpin/setup-nic-hairpin.sh ] || { echo "missing /opt/dsgb10-hairpin/setup-nic-hairpin.sh" >&2; exit 1; }; sudo -n /opt/dsgb10-hairpin/setup-nic-hairpin.sh verify'
+  hp_cmd_h='[ -f /opt/dsgb10-hairpin/setup-nic-hairpin.sh ] || { echo "missing /opt/dsgb10-hairpin/setup-nic-hairpin.sh" >&2; exit 1; }; if systemctl cat cx7-tx-tag.service >/dev/null 2>&1 || [ -f /etc/systemd/system/cx7-tx-tag.service ]; then sudo -n systemctl restart cx7-hairpin.service cx7-tx-tag.service; else sudo -n /opt/dsgb10-hairpin/setup-nic-hairpin.sh up; fi'
   names+=("${FLEET_RANK0_NAME:-rank 0}") targets+=(local)
   for w in "${WS[@]}"; do names+=("$w") targets+=("$w"); done
   for idx in "${!names[@]}"; do
     rc=0
     if [ "${targets[$idx]}" = local ]; then
-      out=$(timeout 20 bash -c "$hp_cmd_v" 2>&1) || rc=$?
+      out=$(timeout 20 bash -c "$hp_cmd_v" 2>&1 6>&- 8>&- 9>&-) || rc=$?
     else
-      out=$(timeout 20 "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1) || rc=$?
+      out=$(timeout 20 "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1 6>&- 8>&- 9>&-) || rc=$?
     fi
     if [ "$rc" != 0 ]; then
       log "CX-7 hairpin verify failed on ${names[$idx]} (rc=$rc): $(tr '\n' '|' <<< "${out:-no output}")"
@@ -233,25 +240,33 @@ hairpin_preflight() {  # DSGB10_RING_DIRECT=3: verify (and once heal) CX-7 HW ha
     fi
   done
   if [ ${#bad[@]} -gt 0 ]; then
+    # Heal all bad nodes in parallel, then wait for every heal before re-verifying all 4 nodes:
+    # healing node k+1 reloads its NIC and must not race an already-healed node k's verification.
     for idx in "${bad[@]}"; do
       log "CX-7 hairpin: attempting automatic heal on ${names[$idx]}"
-      hrc=0
-      if [ "${targets[$idx]}" = local ]; then
-        hout=$(timeout 90 bash -c "$hp_cmd_h" 2>&1) || hrc=$?
-      else
-        hout=$(timeout 90 "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_h" 2>&1) || hrc=$?
-      fi
-      if [ "$hrc" != 0 ]; then
-        log "CX-7 hairpin heal command failed on ${names[$idx]} (rc=$hrc): $(tr '\n' '|' <<< "${hout:-no output}")"
-      fi
+      (
+        exec 6>&- 8>&- 9>&-
+        hrc=0
+        if [ "${targets[$idx]}" = local ]; then
+          hout=$(timeout 180 bash -c "$hp_cmd_h" 2>&1) || hrc=$?
+        else
+          hout=$(timeout 180 "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_h" 2>&1) || hrc=$?
+        fi
+        if [ "$hrc" != 0 ]; then
+          log "CX-7 hairpin heal command failed on ${names[$idx]} (rc=$hrc): $(tr '\n' '|' <<< "${hout:-no output}")"
+        fi
+        exit "$hrc"
+      ) &
+      hpids+=($!)
     done
-    sleep 2
-    for idx in "${bad[@]}"; do
+    for idx in "${hpids[@]}"; do wait "$idx" 2>/dev/null || true; done
+    sleep 3
+    for idx in "${!names[@]}"; do
       rc=0
       if [ "${targets[$idx]}" = local ]; then
-        out=$(timeout 20 bash -c "$hp_cmd_v" 2>&1) || rc=$?
+        out=$(timeout 20 bash -c "$hp_cmd_v" 2>&1 6>&- 8>&- 9>&-) || rc=$?
       else
-        out=$(timeout 20 "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1) || rc=$?
+        out=$(timeout 20 "${SSH[@]}" "${targets[$idx]}" "$hp_cmd_v" 2>&1 6>&- 8>&- 9>&-) || rc=$?
       fi
       if [ "$rc" != 0 ]; then
         log "not starting: CX-7 hairpin broken on ${names[$idx]} after heal (verify rc=$rc): $(tr '\n' '|' <<< "${out:-no output}")"
@@ -281,11 +296,11 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     hairpin_preflight || return 1
   fi
   reap_all 0
-  bash -c "python3 '$H/bin/evict_cache.py' $(fleet_model_files 0)" &
+  bash -c "python3 '$H/bin/evict_cache.py' $(fleet_model_files 0)" 6>&- 8>&- 9>&- &
   ps+=($!)
   r=1
   for w in "${WS[@]}"; do
-    "${SSH[@]}" "$w" "python3 - $(fleet_model_files $r)" < "$H/bin/evict_cache.py" &
+    "${SSH[@]}" "$w" "python3 - $(fleet_model_files $r)" 6>&- 8>&- 9>&- < "$H/bin/evict_cache.py" &
     ps+=($!)
     r=$((r + 1))
   done
@@ -293,7 +308,7 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
   a=$(avail_gib)
   [ "${a:-0}" -ge "$MIN_AVAIL_GIB" ] || low="${FLEET_RANK0_NAME:-rank 0} $a GiB"
   for w in "${WS[@]}"; do
-    a=$("${SSH[@]}" "$w" "awk '/^MemAvailable:/ { printf \"%d\", \$2 / 1048576 }' /proc/meminfo")
+    a=$("${SSH[@]}" "$w" "awk '/^MemAvailable:/ { printf \"%d\", \$2 / 1048576 }' /proc/meminfo" 6>&- 8>&- 9>&-)
     [ "${a:-0}" -ge "$MIN_AVAIL_GIB" ] || low="$low${low:+, }$w ${a:-?} GiB"
   done
   if [ -n "$low" ]; then
@@ -304,7 +319,7 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
   r=1
   for w in "${WS[@]}"; do
     old=$(for ((i = KEEP - 1; i >= 1; i--)); do echo -n "$i "; done)
-    "${SSH[@]}" "$w" "cd $RH && f=logs/rank.$r.log && if [ -s \$f ]; then for i in $old; do [ -f \$f.\$i ] && mv -f \$f.\$i \$f.\$((i + 1)); done; mv -f \$f \$f.1; fi; setsid nohup ${LD_LIBRARY_PATH:+env LD_LIBRARY_PATH=\"$LD_LIBRARY_PATH\"} bin/$NAME --rank $r $ARGS >> \$f 2>&1 < /dev/null &" ||
+    "${SSH[@]}" "$w" "echo 0 > /proc/self/oom_score_adj 2>/dev/null || true; cd $RH && f=logs/rank.$r.log && if [ -s \$f ]; then for i in $old; do [ -f \$f.\$i ] && mv -f \$f.\$i \$f.\$((i + 1)); done; mv -f \$f \$f.1; fi; setsid nohup ${LD_LIBRARY_PATH:+env LD_LIBRARY_PATH=\"$LD_LIBRARY_PATH\"} bin/$NAME --rank $r $ARGS >> \$f 2>&1 < /dev/null &" 6>&- 8>&- 9>&- ||
       {
         log "starting rank $r on $w failed"
         reap_all 0
@@ -330,18 +345,33 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
 }
 
 stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight, keeps the sessions (DSGB10_KEEP_GIB) and stops ranks 1-3 (kCmdStop)
-  local i w=${STOP_WAIT_S:-90}
-  if [ -n "$R0" ] && kill -0 "$R0" 2> /dev/null; then
-    kill -TERM "$R0"
-    for ((i = 0; i < 2 * w; i++)); do
+  local i w=${STOP_WAIT_S:-90} r0rc=0 waited=0
+  if [ -n "$R0" ]; then
+    if kill -0 "$R0" 2> /dev/null; then
+      kill -TERM "$R0" 2> /dev/null || true
+      for ((i = 0; i < 2 * w; i++)); do
+        kill -0 "$R0" 2> /dev/null || break
+        sleep 0.5
+      done
+      if kill -0 "$R0" 2> /dev/null; then
+        log "rank 0 still running $w s after SIGTERM: kill -9 (nothing kept)"
+        kill -9 "$R0" 2> /dev/null || true
+      fi
+    fi
+    # wait can be cut short when a trapped SIGTERM sets STOP; keep waiting for rank 0 so that
+    # STOP_WAIT_S is honoured instead of dropping back after a single interrupted wait.
+    while kill -0 "$R0" 2> /dev/null; do
+      wait "$R0" 2> /dev/null
+      r0rc=$?
+      waited=1
       kill -0 "$R0" 2> /dev/null || break
       sleep 0.5
     done
-    kill -0 "$R0" 2> /dev/null && log "rank 0 still running $w s after SIGTERM: kill -9 (nothing kept)" && kill -9 "$R0"
-  fi
-  if [ -n "$R0" ]; then
-    wait "$R0" 2> /dev/null
-    log "rank 0 exited (rc $?)"
+    if [ "$waited" = 0 ]; then
+      wait "$R0" 2> /dev/null
+      r0rc=$?
+    fi
+    log "rank 0 exited (rc $r0rc)"
   fi
   R0= READY=0
   rm -f "$RUN/rank0.pid"
@@ -350,13 +380,13 @@ stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight,
   if [ "$MOCK" = 0 ] && [ -f "$H/bin/evict_cache.py" ]; then
     local eps=() w r sp
     sp=$(fleet_rank "$(fleet_get RANK0_SPILL)" 0)
-    [ -n "$sp" ] && bash -c "python3 '$H/bin/evict_cache.py' '$sp'" >/dev/null 2>&1 &
+    [ -n "$sp" ] && bash -c "python3 '$H/bin/evict_cache.py' '$sp'" >/dev/null 2>&1 6>&- 8>&- 9>&- &
     [ -n "$sp" ] && eps+=($!)
     r=1
     for w in "${WS[@]}"; do
       sp=$(fleet_rank "$(fleet_get "RANK${r}_SPILL")" "$r")
       if [ -n "$sp" ]; then
-        "${SSH[@]}" "$w" "python3 - '$sp'" < "$H/bin/evict_cache.py" >/dev/null 2>&1 &
+        "${SSH[@]}" "$w" "python3 - '$sp'" >/dev/null 2>&1 6>&- 8>&- 9>&- < "$H/bin/evict_cache.py" &
         eps+=($!)
       fi
       r=$((r + 1))
@@ -394,7 +424,7 @@ stop_front() {
 # Lending the ring (docs/engine.md, "Borrowing the ring"): to a job that waits for it, once dsfront
 # has had no request for YIELD_IDLE_S; dsfront holds requests meanwhile, and the ring comes back when
 # the job is done, before any other job if requests wait.
-admin() { "$H/bin/dsfront" admin --socket "$ADMIN" "$@" 2> /dev/null; }
+admin() { "$H/bin/dsfront" admin --socket "$ADMIN" "$@" 2> /dev/null 6>&- 8>&- 9>&-; }
 wants() {  # [held]: the jobs waiting for the ring, a line each (held: drivers' held wants too, ringlock.sh);
   local f   # a stale want (its job gone: its lock free) goes
   for f in "$RING_WANTS"/*; do
@@ -589,8 +619,9 @@ supervise() {
         ppids=()
         r=1
         for w in "${WS[@]}"; do
-          rcmd="pgrep -x $NAME > /dev/null; rc=\$?; f=$RH/logs/rank.$r.log; if [ -s \"\$f\" ]; then sz=\$(stat -c %s \"\$f\" 2>/dev/null || echo 0); if [ \"\$sz\" -gt $((LOG_MIB * 1048576)) ]; then for i in $old_rot; do [ -f \"\$f.\$i\" ] && mv -f \"\$f.\$i\" \"\$f.\$((i + 1))\" 2>/dev/null; done; cp \"\$f\" \"\$f.1\" 2>/dev/null && : > \"\$f\" 2>/dev/null; fi; fi; exit \$rc"
-          ( exec 6>&- 8>&- 9>&-; timeout 25 "${SSH[@]}" "$w" "$rcmd" ) &
+          # Liveness only: keep the 25 s timeout strictly around pgrep, never log rotation (a slow cp
+          # over SSH must not look like a dead rank and trigger SIGKILL on a healthy cluster).
+          ( exec 6>&- 8>&- 9>&-; timeout 25 "${SSH[@]}" "$w" "pgrep -x $NAME > /dev/null" ) &
           ppids+=($!)
           r=$((r + 1))
         done
@@ -616,6 +647,15 @@ supervise() {
           log "not running:$gone; killing rank 0 with SIGKILL to restart the engine"
           kill -KILL "$R0"
         fi
+        # Rotate worker logs asynchronously, outside the liveness timeout and without holding any
+        # supervisor/ring lock FDs, only for workers whose probe just succeeded.
+        for idx in "${!WS[@]}"; do
+          [ "${wfails[$idx]}" = 0 ] || continue
+          r=$((idx + 1))
+          w=${WS[$idx]}
+          rotcmd="f=$RH/logs/rank.$r.log; if [ -s \"\$f\" ]; then sz=\$(stat -c %s \"\$f\" 2>/dev/null || echo 0); if [ \"\$sz\" -gt $((LOG_MIB * 1048576)) ]; then for i in $old_rot; do [ -f \"\$f.\$i\" ] && mv -f \"\$f.\$i\" \"\$f.\$((i + 1))\" 2>/dev/null; done; cp \"\$f\" \"\$f.1\" 2>/dev/null && : > \"\$f\" 2>/dev/null; fi; fi"
+          ( exec 6>&- 8>&- 9>&-; timeout 300 "${SSH[@]}" "$w" "$rotcmd" >/dev/null 2>&1 ) &
+        done
       fi
       rotate_live "$LOGS/rank.0.log"
       rotate_live "$LOGS/front.log"
@@ -682,64 +722,76 @@ cmd_start() {
 }
 
 cmd_stop() {
-  local p i fpid rpid
+  local p i fpid rpid sw budget locked=0 had=0
   # a test instance's cleanup must not reach the ranks; its other settings stay those of this command
   # (restart starts with this environment's)
   [ "$(source "$RUN/settings" 2> /dev/null; echo "$MOCK")" = 1 ] && MOCK=1 WS=()
+  sw=$(source "$RUN/settings" 2> /dev/null; echo "${STOP_WAIT_S:-90}")
+  [[ $sw =~ ^[0-9]+$ ]] || sw=90
   if p=$(sup_pid); then
     echo "service.sh: stopping (supervisor pid $p)"
     kill -TERM "$p"
-    for ((i = 0; i < 360; i++)); do
+    budget=$((sw + 120))
+    for ((i = 0; i < 2 * budget; i++)); do
       kill -0 "$p" 2> /dev/null || break
       sleep 0.5
     done
     if kill -0 "$p" 2> /dev/null; then
-      echo "service.sh: the supervisor still runs after 180 s (pid $p)" >&2
+      echo "service.sh: the supervisor still runs after ${budget} s (pid $p)" >&2
       return 1
     fi
     echo "service.sh: stopped ($(cut -d' ' -f3- "$RUN/state" 2> /dev/null))"
     return 0
   fi
-  # no supervisor: clean up after one that died, but only with the ring lock (else the ranks may be
-  # another job's)
-  if [ -f "$RUN/rank0.pid" ] || [ -f "$RUN/front.pid" ]; then
+  # no supervisor: stop an orphaned front-end (it is the service's, even when the ring is lent),
+  # clean up stale admin/supervisor files, and reap stray ranks only when the ring is ours.
+  if [ -f "$RUN/rank0.pid" ] || [ -f "$RUN/front.pid" ]; then had=1; fi
+  if [ -d "$RUN" ]; then
     exec 9>> "$LOCK"
-    if flock -n 9; then
-      fpid=$(cat "$RUN/front.pid" 2> /dev/null)
-      if [ -n "$fpid" ] && [ "$(cat "/proc/$fpid/comm" 2> /dev/null)" = dsfront ]; then
-        kill -TERM "$fpid"
-        # dsfront saves front.table on its way out: wait up to 10 s before returning, then kill -9
-        for ((i = 0; i < 20; i++)); do
-          kill -0 "$fpid" 2> /dev/null || break
-          sleep 0.5
-        done
-        if kill -0 "$fpid" 2> /dev/null; then
-          echo "service.sh: dsfront still running 10 s after SIGTERM: kill -9"
-          kill -9 "$fpid"
-        fi
-      fi
-      rpid=$(cat "$RUN/rank0.pid" 2> /dev/null)
+    if flock -n 9; then locked=1; fi
+  fi
+  fpid=$(cat "$RUN/front.pid" 2> /dev/null || true)
+  if [ -n "$fpid" ] && [[ "$fpid" =~ ^[0-9]+$ ]] && [ "$(cat "/proc/$fpid/comm" 2> /dev/null)" = dsfront ]; then
+    kill -TERM "$fpid" 2> /dev/null || true
+    # dsfront saves front.table on its way out: wait up to 10 s before returning, then kill -9
+    for ((i = 0; i < 20; i++)); do
+      kill -0 "$fpid" 2> /dev/null || break
+      sleep 0.5
+    done
+    if kill -0 "$fpid" 2> /dev/null; then
+      echo "service.sh: dsfront still running 10 s after SIGTERM: kill -9"
+      kill -9 "$fpid" 2> /dev/null || true
+    fi
+  fi
+  rm -f "$RUN/front.pid" "$ADMIN" "$RUN/supervisor.pid"
+  if [ "$locked" = 1 ]; then
+    if [ "$had" = 1 ]; then
+      rpid=$(cat "$RUN/rank0.pid" 2> /dev/null || true)
       if [ "$MOCK" = 1 ]; then
-        if [ -n "$rpid" ] && [ "$(cat "/proc/$rpid/comm" 2> /dev/null)" = dsfront ]; then
-          kill -TERM "$rpid"
+        if [ -n "$rpid" ] && [[ "$rpid" =~ ^[0-9]+$ ]] && [ "$(cat "/proc/$rpid/comm" 2> /dev/null)" = dsfront ]; then
+          kill -TERM "$rpid" 2> /dev/null || true
           for ((i = 0; i < 20; i++)); do
             kill -0 "$rpid" 2> /dev/null || break
             sleep 0.5
           done
-          kill -0 "$rpid" 2> /dev/null && kill -9 "$rpid"
+          kill -0 "$rpid" 2> /dev/null && kill -9 "$rpid" 2> /dev/null || true
         fi
       elif [ -n "$rpid" ]; then
-        pkill -x $NAME
+        pkill -x "$NAME" 2> /dev/null || true
       fi
       reap_all 10
-      rm -f "$RUN/rank0.pid" "$RUN/front.pid" "$SOCK"
+      rm -f "$RUN/rank0.pid" "$RUN/front.pid" "$SOCK" "$ADMIN" "$RUN/supervisor.pid"
       echo "service.sh: not running; stopped what a dead supervisor left"
-      return 0
+    else
+      echo "service.sh: not running"
     fi
-    echo "service.sh: not running; the ring is held ($(cat "$OWNERF" 2> /dev/null)), so its processes are left alone"
     return 0
   fi
-  echo "service.sh: not running"
+  if [ "$had" = 1 ]; then
+    echo "service.sh: not running; the ring is held ($(cat "$OWNERF" 2> /dev/null)), so its ranks are left alone"
+  else
+    echo "service.sh: not running"
+  fi
 }
 
 # The kept sessions (the engine's files on every box, rank 0's histories) and dsfront's saved table:
@@ -751,8 +803,8 @@ cmd_forget() {
     echo "service.sh: running (supervisor pid $p): service.sh stop --forget stops it, then forgets" >&2
     return 1
   fi
-  p=$(cat "$RUN/rank0.pid" 2> /dev/null)
-  if [ -n "$p" ] && kill -0 "$p" 2> /dev/null; then
+  p=$(cat "$RUN/rank0.pid" 2> /dev/null || true)
+  if [ -n "$p" ] && [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2> /dev/null; then
     echo "service.sh: rank 0 still runs (pid $p): service.sh stop first" >&2
     return 1
   fi
@@ -782,16 +834,23 @@ cmd_forget() {
 }
 
 cmd_status() {
-  local p st since what code r w pids fp
+  local p st=unknown since=0 what=unknown code r w pids fp
   [ -f "$RUN/settings" ] && source "$RUN/settings"
-  [ "$MOCK" = 1 ] && WS=()
+  [ "${MOCK:-0}" = 1 ] && WS=()
   if ! p=$(sup_pid); then
     echo "service: not running"
-    [ -f "$RUN/state" ] && read -r st since what < "$RUN/state" &&
-      echo "  last: $st at $(date -d "@$since" '+%F %T'): $what"
+    if [ -f "$RUN/state" ]; then
+      read -r st since what < "$RUN/state" || true
+      [[ ${since:-} =~ ^[0-9]+$ ]] || since=0
+      echo "  last: ${st:-unknown} at $(date -d "@$since" '+%F %T'): ${what:-unknown}"
+    fi
     return 3
   fi
-  read -r st since what < "$RUN/state"
+  if [ -f "$RUN/state" ]; then
+    read -r st since what < "$RUN/state" || true
+  fi
+  st=${st:-unknown} what=${what:-unknown}
+  [[ ${since:-} =~ ^[0-9]+$ ]] || since=0
   # waiting for the ring: who holds it now (jobs may follow one another while the start waits)
   [ "$st" = waiting ] && [[ $what == "for the ring"* ]] &&
     what="for the ring, held by: $(cut -c1-120 "$OWNERF" 2> /dev/null)${what#for the ring}"

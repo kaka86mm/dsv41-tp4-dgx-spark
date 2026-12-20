@@ -39,6 +39,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "model/spec_batch.h"
+
 namespace srv {
 
 struct CopyKnobs {
@@ -53,6 +55,7 @@ struct CopyKnobs {
     static const CopyKnobs k = [] {
       CopyKnobs c;
       c.on = env("DSGB10_COPY", 0) > 0;
+      const bool rows_explicit = getenv("DSGB10_COPY_ROWS") != nullptr;
       c.rows = std::max(2, env("DSGB10_COPY_ROWS", 16));
       // DSGB10_COPY_SHARED=0: no copy window in a step that holds two or more requests (a copy adds rows to the
       // shared step, and DSGB10_OEA's re-routing then couples the other requests' experts to them: their texts change)
@@ -63,13 +66,15 @@ struct CopyKnobs {
       // Prevent solo copy deadlock when DSGB10_EXACT_SOLO skips 9..16 (copy_fit clamps <=15 -> 7 < nk=8 at DRAFT_MAX=7):
       // auto-promote default n0 to the smallest exact solo bucket - 1 if user did not explicitly override DSGB10_COPY_N0.
       if (!getenv("DSGB10_COPY_N0")) {
-        const int xs = env("DSGB10_EXACT_SOLO", 0);
+        const int nb = std::min(model::ops::kNumWideBuckets, 24);
+        const int xs = env("DSGB10_EXACT_SOLO", 0) & ((1 << nb) - 1);
         if (xs > 0) {
-          static constexpr int kWB[8] = {20, 24, 28, 32, 40, 48, 56, 64};
-          for (int i = 0; i < 8; ++i)
-            if ((xs >> i) & 1) { c.n0 = std::max(c.n0, kWB[i] - 1); break; }
+          for (int i = 0; i < nb; ++i)
+            if ((xs >> i) & 1) { c.n0 = std::max(c.n0, model::ops::wide_bucket_rows(i) - 1); break; }
         }
       }
+      if (!rows_explicit && c.n0 > c.rows - 1)
+        c.rows = std::min(model::kMaxRows, std::max(c.rows, c.n0 + 1));
       c.reset = env("DSGB10_COPY_RESET", 0);
       c.mode = env("DSGB10_COPY_MODE", 0);
       c.enter = std::max(1, env("DSGB10_COPY_ENTER", 16));
@@ -92,7 +97,10 @@ class CopyIndex {
  public:
   static constexpr int kGram = 4, kChain = 256, kBack = 64;
   void clear() {
-    head_.clear(), prev_.clear();
+    if (head_.capacity() > 32768) std::vector<int32_t>().swap(head_);
+    else head_.clear();
+    if (prev_.capacity() > 32768) std::vector<int32_t>().swap(prev_);
+    else prev_.clear();
     n_ = 0;
   }
   int size() const { return n_; }
@@ -129,6 +137,7 @@ class CopyIndex {
     int e = head_[hash(g) & ((uint32_t)head_.size() - 1)];
     for (int walk = 0; e >= 0 && walk < kChain; e = prev_[e], ++walk) {
       if (e + 1 >= n_ || e >= below) continue;
+      if (c[e + 1] < 0) continue;  // vision placeholder: never copy past it
       if (std::memcmp(c + e - kGram + 1, g, kGram * 4) != 0) continue;
       int l = kGram;
       while (l < tn && l < kBack && e - l >= 0 && c[e - l] == tail[tn - 1 - l] && c[e - l] >= 0) ++l;
@@ -280,7 +289,7 @@ class CopySam {
   // Near-aware 3-anchor endpos lookup: among valid {last_endpos, prev_endpos, first_endpos} < below,
   // prefers the closest forward continuation >= near (preserving locality down a file/code block),
   // otherwise selects the most recent exact occurrence. O(1) per state, deterministic across all ranks.
-  int lookup_state(int32_t p, int l, int below, int* len, int near = -1) const {
+  int lookup_state(int32_t p, int l, int below, int* len, int near = -1, const int32_t* c = nullptr) const {
     *len = 0;
     while (p > 0) {
       const State& s = st_[p];
@@ -289,6 +298,7 @@ class CopySam {
       for (int i = 0; i < 3; ++i) {
         const int32_t e = cands[i];
         if (e < 0 || e >= below || e + 1 >= n_) continue;
+        if (c && c[e + 1] < 0) continue;  // vision placeholder: never copy past it
         const int next_pos = e + 1;
         if (next_pos > best_rec) best_rec = next_pos;
         if (near >= 0 && next_pos >= near && (best_fwd < 0 || next_pos < best_fwd)) best_fwd = next_pos;
@@ -305,21 +315,21 @@ class CopySam {
   }
 
   // O(1) lookup for self_gen (tail always ends with the corpus itself, so last_ is the exact SAM state!).
-  int lookup_self(int below, int* len, int near = -1) const {
+  int lookup_self(int below, int* len, int near = -1, const int32_t* c = nullptr) const {
     if (st_.size() <= 1 || last_ <= 0) {
       *len = 0;
       return -1;
     }
-    return lookup_state(last_, st_[last_].len, below, len, near);
+    return lookup_state(last_, st_[last_].len, below, len, near, c);
   }
 
   // Longest suffix of tail[0..tn) present strictly before `below`; returns corpus index after match (or -1).
-  int find(const int32_t* tail, int tn, int below, int* len, int near = -1) const {
+  int find(const int32_t* tail, int tn, int below, int* len, int near = -1, const int32_t* c = nullptr) const {
     *len = 0;
     if (st_.size() <= 1 || tn <= 0) return -1;
     Cursor cur;
     sync_cursor(cur, tail, tn);
-    return lookup_state(cur.p, cur.l, below, len, near);
+    return lookup_state(cur.p, cur.l, below, len, near, c);
   }
 
  private:
@@ -435,9 +445,15 @@ struct CopyCorpus {
   std::vector<int32_t> c;
   CopyIndex ix;
   CopySam sam;
+  void clear() {
+    if (c.capacity() > 32768) std::vector<int32_t>().swap(c);
+    else c.clear();
+    ix.clear();
+    sam.clear();
+  }
   void set(const int32_t* t, int n) {
     size_t keep = c.size();
-    if (keep > (size_t)n || (keep && std::memcmp(c.data(), t, keep * 4) != 0)) keep = 0, c.clear(), ix.clear(), sam.clear();
+    if (keep > (size_t)n || (keep && std::memcmp(c.data(), t, keep * 4) != 0)) keep = 0, clear();
     c.insert(c.end(), t + keep, t + n);
     if (CopyKnobs::get().sam) sam.extend(c.data(), n);
     else ix.extend(c.data(), n);
@@ -465,8 +481,8 @@ struct CopySrc {
   // run starts from (at position n); pr: the prediction's tokens (may be empty)
   void init(const CopyCorpus* p, const int32_t* hist, int n, int32_t first, const std::vector<int32_t>& pr) {
     prompt = p;
-    pred.c.clear(), pred.ix.clear(), pred.sam.clear();
-    self_gen.c.clear(), self_gen.ix.clear(), self_gen.sam.clear();
+    pred.clear();
+    self_gen.clear();
     if (!pr.empty()) pred.set(pr.data(), (int)pr.size());
     const int t = std::min(n, (int)CopyIndex::kBack);
     tail.assign(hist + n - t, hist + n);
@@ -517,7 +533,7 @@ struct CopySrc {
         const int self_below = std::max(0, prev_self_n - CopyIndex::kGram);
         if (!prompt_local && self_below >= CopyIndex::kGram) {
           int l2 = 0;
-          const int g = use_sam ? self_gen.sam.lookup_self(self_below, &l2, near[2])
+          const int g = use_sam ? self_gen.sam.lookup_self(self_below, &l2, near[2], self_gen.c.data())
                                 : self_gen.ix.find(self_gen.c.data(), tail.data(), n, self_below, &l2, near[2]);
           if (g >= 0 && l2 >= mlen) src = 2, sp = g, mlen = l2;
         }
@@ -530,9 +546,15 @@ struct CopySrc {
     const int self_below = std::max(0, prev_self_n - CopyIndex::kGram);
     int a = -1, b = -1, g = -1;
     if (use_sam) {
-      a = prompt ? prompt->sam.lookup_state(cur_[0].p, cur_[0].l, (int)prompt->c.size(), &l0, near[0]) : -1;
-      b = pred.c.empty() ? -1 : pred.sam.lookup_state(cur_[1].p, cur_[1].l, (int)pred.c.size(), &l1, near[1]);
-      g = (use_self && self_below >= CopyIndex::kGram) ? self_gen.sam.lookup_self(self_below, &l2, near[2]) : -1;
+      a = prompt ? prompt->sam.lookup_state(cur_[0].p, cur_[0].l, (int)prompt->c.size(), &l0, near[0],
+                                            prompt->c.data())
+                 : -1;
+      b = pred.c.empty() ? -1
+                         : pred.sam.lookup_state(cur_[1].p, cur_[1].l, (int)pred.c.size(), &l1, near[1],
+                                                 pred.c.data());
+      g = (use_self && self_below >= CopyIndex::kGram)
+              ? self_gen.sam.lookup_self(self_below, &l2, near[2], self_gen.c.data())
+              : -1;
     } else {
       a = prompt ? prompt->ix.find(prompt->c.data(), tail.data(), n, (int)prompt->c.size(), &l0, near[0]) : -1;
       b = pred.c.empty() ? -1 : pred.ix.find(pred.c.data(), tail.data(), n, (int)pred.c.size(), &l1, near[1]);

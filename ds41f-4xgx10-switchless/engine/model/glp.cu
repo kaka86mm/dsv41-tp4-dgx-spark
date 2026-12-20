@@ -2,6 +2,7 @@
 #include "model/glp.h"
 
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "common/check.h"
@@ -14,6 +15,7 @@ struct GlpOwner {
   GlpState gs;
   bool on = false;
 };
+std::mutex g_mutex;
 std::unordered_map<const void*, std::unique_ptr<GlpOwner>> g_owners;
 
 __device__ __forceinline__ bool glp_row_on(const ops::StepIn* in_d, int r) {
@@ -29,6 +31,7 @@ namespace {
 const void* g_last_owner = nullptr;
 GlpOwner* g_last = nullptr;
 GlpOwner& owner_of(const void* owner) {
+  std::lock_guard<std::mutex> lock(g_mutex);
   if (owner == g_last_owner && g_last) return *g_last;
   auto& p = g_owners[owner];
   if (!p) p = std::make_unique<GlpOwner>();
@@ -41,6 +44,7 @@ GlpOwner& owner_of(const void* owner) {
 GlpState& glp_of(const void* owner) { return owner_of(owner).gs; }
 bool& glp_on_of(const void* owner) { return owner_of(owner).on; }
 void glp_release(const void* owner) {
+  std::lock_guard<std::mutex> lock(g_mutex);
   if (owner == g_last_owner) g_last_owner = nullptr, g_last = nullptr;
   g_owners.erase(owner);
 }

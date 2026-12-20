@@ -2,10 +2,12 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <set>
 
 #include "weights/io.h"
@@ -55,7 +57,15 @@ struct Parser {
         case 't': out += '\t'; break;
         case 'u': {
           if (p + 4 > s.size()) fail("bad \\u escape");
-          unsigned cp = std::stoul(s.substr(p, 4), nullptr, 16);
+          unsigned cp = 0;
+          for (int k = 0; k < 4; ++k) {
+            const char h = s[p + k];
+            cp <<= 4;
+            if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+            else fail("bad \\u escape");
+          }
           p += 4;
           // tensor names are ASCII; encode anything else as UTF-8 without surrogate pairing
           if (cp < 0x80) {
@@ -75,7 +85,8 @@ struct Parser {
     }
     return out;
   }
-  Json value() {
+  Json value(int depth = 0) {
+    if (depth > 32) fail("nesting too deep");
     Json v;
     char c = peek();
     if (c == '{') {
@@ -88,7 +99,7 @@ struct Parser {
       while (true) {
         std::string k = str();
         expect(':');
-        v.obj.emplace_back(std::move(k), value());
+        v.obj.emplace_back(std::move(k), value(depth + 1));
         char d = peek();
         p++;
         if (d == '}') break;
@@ -102,7 +113,7 @@ struct Parser {
         return v;
       }
       while (true) {
-        v.arr.push_back(value());
+        v.arr.push_back(value(depth + 1));
         char d = peek();
         p++;
         if (d == ']') break;
@@ -127,12 +138,16 @@ struct Parser {
       }
       std::string num = s.substr(p, q - p);
       p = q;
-      if (integral) {
-        v.t = Json::T::Int;
-        v.i = std::stoll(num);
-      } else {
-        v.t = Json::T::Num;
-        v.d = std::stod(num);
+      try {
+        if (integral) {
+          v.t = Json::T::Int;
+          v.i = std::stoll(num);
+        } else {
+          v.t = Json::T::Num;
+          v.d = std::stod(num);
+        }
+      } catch (const std::exception&) {
+        fail("bad number");
       }
     } else {
       fail("unexpected token");
@@ -159,7 +174,7 @@ const Json* Json::get(const std::string& key) const {
 
 Json Json::parse(const std::string& text) {
   Parser ps{text};
-  Json v = ps.value();
+  Json v = ps.value(0);
   ps.ws();
   if (ps.p != text.size()) ps.fail("trailing data");
   return v;
@@ -186,12 +201,18 @@ Checkpoint Checkpoint::open(const std::string& dir) {
   if (!d) die("opendir %s: %s", dir.c_str(), std::strerror(errno));
   while (dirent* e = ::readdir(d)) {
     std::string n = e->d_name;
-    if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0) ck.shards.push_back(dir + "/" + n);
+    if (n.size() <= 12 || n.compare(n.size() - 12, 12, ".safetensors") != 0) continue;
+    const std::string p = dir + "/" + n;
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    ck.shards.push_back(p);
   }
   ::closedir(d);
   std::sort(ck.shards.begin(), ck.shards.end());
   if (ck.shards.empty()) die("no .safetensors files in %s", dir.c_str());
 
+  const char* ov_env = std::getenv("DSGB10_ALLOW_SHARD_OVERRIDE");
+  const bool allow_override = ov_env && *ov_env && std::strcmp(ov_env, "0") != 0;
   for (int si = 0; si < (int)ck.shards.size(); si++) {
     int fd = open_or_die(ck.shards[si], O_RDONLY);
     uint64_t fsz = file_size_of(fd);
@@ -207,29 +228,45 @@ Checkpoint Checkpoint::open(const std::string& dir) {
     uint64_t base = 8 + hlen;
     for (auto& [name, v] : h.obj) {
       if (name == "__metadata__") continue;
+      if (v.t != Json::T::Obj) die("%s: %s is not an object", ck.shards[si].c_str(), name.c_str());
       const Json* dt = v.get("dtype");
       const Json* sh = v.get("shape");
       const Json* off = v.get("data_offsets");
-      if (!dt || !sh || !off || off->arr.size() != 2) die("%s: malformed entry %s", ck.shards[si].c_str(), name.c_str());
+      if (!dt || !sh || !off || dt->t != Json::T::Str || sh->t != Json::T::Arr || off->t != Json::T::Arr ||
+          off->arr.size() != 2)
+        die("%s: malformed entry %s", ck.shards[si].c_str(), name.c_str());
+      for (const Json& x : off->arr)
+        if (x.t != Json::T::Int || x.i < 0)
+          die("%s: malformed data_offsets for %s", ck.shards[si].c_str(), name.c_str());
       SrcTensor t;
       t.name = name;
       t.shard = si;
       t.dtype = dt->s;
+      const uint32_t eb = st_dtype_bytes(t.dtype);
       uint64_t n = 1;
-      for (auto& x : sh->arr) {
-        t.shape.push_back((uint64_t)x.i);
-        n *= (uint64_t)x.i;
+      for (const Json& x : sh->arr) {
+        if (x.t != Json::T::Int || x.i < 0)
+          die("%s: malformed shape for %s", ck.shards[si].c_str(), name.c_str());
+        const uint64_t d = (uint64_t)x.i;
+        if (d != 0 && n > UINT64_MAX / d) die("%s: shape overflow for %s", ck.shards[si].c_str(), name.c_str());
+        n *= d;
+        t.shape.push_back(d);
       }
-      t.offset = base + (uint64_t)off->arr[0].i;
-      t.bytes = (uint64_t)(off->arr[1].i - off->arr[0].i);
-      if (t.bytes != n * st_dtype_bytes(t.dtype)) die("%s: size mismatch for %s", ck.shards[si].c_str(), name.c_str());
-      if (t.offset + t.bytes > fsz) die("%s: %s runs past the end of the file", ck.shards[si].c_str(), name.c_str());
-      {
+      if (eb != 0 && n > UINT64_MAX / eb) die("%s: size overflow for %s", ck.shards[si].c_str(), name.c_str());
+      const uint64_t off0 = (uint64_t)off->arr[0].i, off1 = (uint64_t)off->arr[1].i;
+      if (off1 < off0 || off0 > fsz - base || off1 > fsz - base)
+        die("%s: %s runs past the end of the file", ck.shards[si].c_str(), name.c_str());
+      t.offset = base + off0;
+      t.bytes = off1 - off0;
+      if (t.bytes != n * eb) die("%s: size mismatch for %s", ck.shards[si].c_str(), name.c_str());
       auto found = ck.tensors.find(name);
-      if (found == ck.tensors.end()) ck.tensors.emplace(name, std::move(t));
-      else if (ck.shards[si].find("wo_b_l10_35") != std::string::npos) found->second = std::move(t);
-      else die("tensor %s appears twice", name.c_str());
-    }
+      if (found == ck.tensors.end()) {
+        ck.tensors.emplace(name, std::move(t));
+      } else if (allow_override && ck.shards[si].find("wo_b_l10_35") != std::string::npos) {
+        found->second = std::move(t);
+      } else {
+        die("tensor %s appears twice", name.c_str());
+      }
     }
   }
 
@@ -237,15 +274,21 @@ Checkpoint Checkpoint::open(const std::string& dir) {
   std::string idx_path = dir + "/model.safetensors.index.json";
   if (::access(idx_path.c_str(), R_OK) == 0) {
     Json idx = Json::parse(read_text(idx_path));
+    if (idx.t != Json::T::Obj) die("%s is not an object", idx_path.c_str());
     const Json* wm = idx.get("weight_map");
-    if (!wm) die("%s has no weight_map", idx_path.c_str());
+    if (!wm || wm->t != Json::T::Obj) die("%s has no weight_map", idx_path.c_str());
     if (wm->obj.size() != ck.tensors.size())
       die("index names %zu tensors, shards hold %zu", wm->obj.size(), ck.tensors.size());
+    std::set<std::string> seen;
     for (auto& [name, file] : wm->obj) {
+      if (!seen.insert(name).second) die("index names %s twice", name.c_str());
+      if (file.t != Json::T::Str) die("index puts %s in a non-string", name.c_str());
       auto it = ck.tensors.find(name);
       if (it == ck.tensors.end()) die("index names %s, which no shard holds", name.c_str());
       const std::string& path = ck.shards[it->second.shard];
-      if (path.size() < file.s.size() || path.compare(path.size() - file.s.size(), file.s.size(), file.s) != 0)
+      const size_t slash = path.rfind('/');
+      const std::string fname = slash == std::string::npos ? path : path.substr(slash + 1);
+      if (file.s != fname)
         die("index puts %s in %s, found in %s", name.c_str(), file.s.c_str(), path.c_str());
     }
   }
