@@ -152,7 +152,8 @@ __device__ __forceinline__ TileKeys load_tile(const ScoreArgs& a, uint32_t e0, c
   int g = lane >> 2, t = lane & 3;
   TileKeys k;
   if (blist) {
-    int b0 = blist[i0 >> 3], b1 = (i0 >> 3) + 1 < a.nblocks ? blist[(i0 >> 3) + 1] : -1;
+    const int bi = i0 >> 3;
+    int b0 = bi < a.nblocks ? blist[bi] : -1, b1 = bi + 1 < a.nblocks ? blist[bi + 1] : -1;
     k.p0 = b0 < 0 ? -1 : b0 * 8 + g;
     k.p1 = b1 < 0 ? -1 : b1 * 8 + g;
   } else {
@@ -186,7 +187,8 @@ __device__ __forceinline__ TileKeys load_tile_ef(const ScoreArgs& a, uint32_t e0
   int g = lane >> 2, t = lane & 3;
   TileKeys k;
   if (blist) {
-    int b0 = blist[i0 >> 3], b1 = (i0 >> 3) + 1 < a.nblocks ? blist[(i0 >> 3) + 1] : -1;
+    const int bi = i0 >> 3;
+    int b0 = bi < a.nblocks ? blist[bi] : -1, b1 = bi + 1 < a.nblocks ? blist[bi + 1] : -1;
     k.p0 = b0 < 0 ? -1 : b0 * 8 + g;
     k.p1 = b1 < 0 ? -1 : b1 * 8 + g;
   } else {
@@ -959,11 +961,14 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
     const uint32_t e0 = kSlots ? (uint32_t)sslot[r0] * s.slot_entries : 0u;
     int c = s_cfg[6];
     int it = 0;
-    TileKeys cur = load_tile(s, e0, rb, c * kDensePos + warp * 16, n, 0, lane);
+    TileKeys cur{};
+    if (c < nchunks && c * kDensePos + warp * 16 < n)
+      cur = load_tile(s, e0, rb, c * kDensePos + warp * 16, n, 0, lane);
     for (; c < nchunks; c += stride) {
       const int i0 = c * kDensePos + warp * 16;
       TileKeys nxt = cur;
-      if (c + stride < nchunks) nxt = load_tile(s, e0, rb, i0 + stride * kDensePos, n, 0, lane);
+      if (c + stride < nchunks && i0 + stride * kDensePos < n)
+        nxt = load_tile(s, e0, rb, i0 + stride * kDensePos, n, 0, lane);
       if (i0 < n)
         for (int r = r0; r < r1; ++r)
           score_tile_row(cur, sq[r - q0], ssc + (r - q0) * kIdxHeads, sw + (r - q0) * kIdxHeads, slen[r], i0, 0,
@@ -1161,11 +1166,12 @@ __global__ void __launch_bounds__(512, 2) index_blocks_wide_512_kernel(IndexDens
   constexpr int kPos512 = 16 * 16;  // 256
   const int nchunks = (n + kPos512 - 1) / kPos512;
   if (nchunks > 0) {
-    TileKeys cur = load_tile(s, e0, rb, warp * 16, n, 0, lane);
+    TileKeys cur{};
+    if (warp * 16 < n) cur = load_tile(s, e0, rb, warp * 16, n, 0, lane);
     for (int c = 0; c < nchunks; ++c) {
       const int i0 = c * kPos512 + warp * 16;
       TileKeys nxt = cur;
-      if (c + 1 < nchunks) nxt = load_tile(s, e0, rb, i0 + kPos512, n, 0, lane);
+      if (c + 1 < nchunks && i0 + kPos512 < n) nxt = load_tile(s, e0, rb, i0 + kPos512, n, 0, lane);
       if (i0 < n) score_tile_row<false>(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shist, nullptr);
       cur = nxt;
     }
@@ -1254,11 +1260,12 @@ __global__ void __launch_bounds__(kSelThreads) index_blocks_wide_kernel(IndexDen
   const uint32_t e0 = kSlots ? keys_of(s, r) : 0u;
   const int nchunks = (n + kDensePos - 1) / kDensePos;
   if (nchunks > 0) {
-    TileKeys cur = load_tile(s, e0, rb, warp * 16, n, 0, lane);
+    TileKeys cur{};
+    if (warp * 16 < n) cur = load_tile(s, e0, rb, warp * 16, n, 0, lane);
     for (int c = 0; c < nchunks; ++c) {
       const int i0 = c * kDensePos + warp * 16;
       TileKeys nxt = cur;
-      if (c + 1 < nchunks) nxt = load_tile(s, e0, rb, i0 + kDensePos, n, 0, lane);
+      if (c + 1 < nchunks && i0 + kDensePos < n) nxt = load_tile(s, e0, rb, i0 + kDensePos, n, 0, lane);
       if (i0 < n) score_tile_row<false>(cur, sq, ssc, sw, len, i0, 0, skeys, nullptr, lane, shist, nullptr);
       cur = nxt;
     }
@@ -1765,7 +1772,8 @@ void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, con
 void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* pos, const float2* table, int rows,
                         int ratio, IndexKeys ik, const int* blocks, int nblocks, uint16_t* keys, int keys_stride,
                         IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand) {
-  if (rows < 1 || rows > kOvCap || !blocks || keys_stride < nblocks * 8 || nblocks * 8 > kDenseBmax)
+  const int min_kstride = rows > kMaxDecodeRows ? nblocks * 8 : ((nblocks * 8 + 15) & ~15);
+  if (rows < 1 || rows > kOvCap || !blocks || keys_stride < min_kstride || nblocks * 8 > kDenseBmax)
     die("index_dense_blocks: %d rows, %d blocks, stride %d", rows, nblocks, keys_stride);
   const int sms = dense_sms();
   IndexScan scan{};
