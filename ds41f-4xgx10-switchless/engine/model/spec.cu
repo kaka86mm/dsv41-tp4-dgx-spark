@@ -2348,6 +2348,7 @@ void Model::Impl::spec_fill(ops::StepIn& in, int mode, const SpecCfg& c) {
 }
 
 uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c) {
+  detail::pf_l2_pin_disarm(st);
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   if (!spec) die("model: launch_spec without bind_spec");
   const int pos_last = pos0 + R - 1;
@@ -2543,6 +2544,7 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
 }
 
 uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
+  detail::pf_l2_pin_disarm(st);
   dsk::l2pf_tune_tick();  // DSGB10_L2PF=@FILE
   spec_batch_check(b, true);
   const uint64_t n = n_steps;

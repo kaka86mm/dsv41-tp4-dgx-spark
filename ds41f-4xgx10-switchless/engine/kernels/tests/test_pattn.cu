@@ -226,6 +226,126 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
   tr.report(name, "attn");
 }
 
+// 64-head fused DP sparse attention (sparse_attn_dp32_p) against FP64 truth and the 16-head attn kernel,
+// covering out_fmt=0 (bf16) and out_fmt=1 (e4m3 + ue8m0 scales) on the same synthetic rows. With
+// DSGB10_PF_ATTN32=2 this checks the lossless attn_p32_v2_kernel pipeline (both head groups + out_fmt paths).
+void test_attn_dp32_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) {
+  char name[96];
+  std::snprintf(name, sizeof name, "attn dp32 synth R=%d ctx=%d kmax=%d%s", R, ctx, kmax, win_lo ? " win_lo" : "");
+  const int p0 = ctx - R, maxpos = ctx + 16, ncap = ctx / 2 + 1;
+  Dev<float2> table((size_t)maxpos * 32);
+  attn::rope_table_build(table.p, maxpos, true, 0);
+  std::vector<int> ph(R);
+  for (int r = 0; r < R; ++r) ph[r] = p0 + r;
+  Dev<int> pos(ph.data(), R);
+  Dev<uint16_t> q((size_t)R * 64 * 512);
+  rnd_bf16(q, 3.0f);
+  const int slots = R + 127;
+  Dev<uint8_t> wkv((size_t)slots * 512), wsc((size_t)slots * 16), ckv((size_t)ncap * 256), csc((size_t)ncap * 32);
+  rnd_u8(wkv, 0x77, 0);
+  rnd_u8(wsc, 7, winscale_lo);
+  rnd_u8(ckv, 0xFF, 0);
+  rnd_u8(csc, 0x1F, 0x10);
+  Dev<float> sink(64);
+  rnd_f32(sink, 2.0f);
+  std::vector<int> th((size_t)R * std::max(kmax, 1), -1);
+  std::mt19937 rng(4321 + R);
+  for (int r = 0; r < R && kmax > 0; ++r) {
+    int n = (ph[r] + 1) / 2, k = std::min(kmax, n);
+    if (r % 97 == 5) k = std::min(k, 37);
+    std::vector<int> pick;
+    std::uniform_int_distribution<int> u(0, n - 1);
+    std::vector<uint8_t> used(n, 0);
+    while ((int)pick.size() < k) {
+      int x = u(rng);
+      if (!used[x]) used[x] = 1, pick.push_back(x);
+    }
+    std::sort(pick.begin(), pick.end());
+    for (int i = 0; i < k; ++i) th[(size_t)r * kmax + i] = pick[i];
+  }
+  Dev<int> topk(th.data(), th.size());
+  attn::Window win{wkv.p, wsc.p, -1, p0 - 127};
+  attn::Compressed cc{ckv.p, csc.p, ncap};
+  Dev<uint16_t> out0((size_t)R * 64 * 512);
+  dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, out0.p, 0,
+                          win_lo, 0, nullptr);
+  const size_t oq_b = (size_t)R * 64 * 512, os_b = (size_t)R * 64 * 16;
+  Dev<uint8_t> out1(oq_b + os_b);
+  dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p,
+                          reinterpret_cast<uint16_t*>(out1.p), 0, win_lo, 1, nullptr);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  // 16-head reference output for the four head-group slices.
+  Dev<uint16_t> qh((size_t)R * 16 * 512), outa((size_t)R * 16 * 512);
+  Dev<float> po((size_t)16 * 16 * 512), pml((size_t)16 * 16 * 2);
+  std::vector<int> lh(R);
+  for (int r = 0; r < R; ++r) lh[r] = std::max(win_lo, ph[r] - 127);
+  Dev<int> lo(lh.data(), R);
+  auto hq = q.host();
+  std::vector<uint16_t> ref64((size_t)R * 64 * 512);
+  for (int hs = 0; hs < 4; ++hs) {
+    std::vector<uint16_t> slice((size_t)R * 16 * 512);
+    for (int r = 0; r < R; ++r)
+      std::memcpy(slice.data() + (size_t)r * 16 * 512, hq.data() + ((size_t)r * 64 + hs * 16) * 512, 16 * 512 * 2);
+    CUDA_CHECK(cudaMemcpy(qh.p, slice.data(), slice.size() * 2, cudaMemcpyHostToDevice));
+    attn::sparse_attn(qh.p, pos.p, attn::WinBounds{win_lo ? lo.p : nullptr, nullptr}, R, table.p, win, cc,
+                      kmax ? topk.p : nullptr, kmax, sink.p + hs * 16, outa.p, 1, attn::AttnScratch{po.p, pml.p, 16}, 0);
+    auto ho = outa.host();
+    for (int r = 0; r < R; ++r)
+      std::memcpy(ref64.data() + ((size_t)r * 64 + hs * 16) * 512, ho.data() + (size_t)r * 16 * 512, 16 * 512 * 2);
+  }
+  auto h0 = out0.host();
+  report(std::string(name) + " fmt0 vs attn_p", cmp_bf16(h0.data(), ref64.data(), (int64_t)h0.size()), false, false);
+
+  // out_fmt=0 relative L2 against FP64 truth over sampled rows and all 64 heads.
+  auto hk = wkv.host(), hs = wsc.host(), hc = ckv.host(), hcs = csc.host();
+  auto ht = table.host();
+  auto hsink = sink.host();
+  Truth tr;
+  std::vector<double> o;
+  for (int r : {0, 1, 63, R / 2, R - 2, R - 1}) {
+    if (r < 0 || r >= R) continue;
+    int p = ph[r];
+    std::vector<std::vector<float>> keys;
+    for (int kp = std::max(win_lo, p - 127); kp <= p; ++kp) keys.push_back(win_key(hk, hs, kp - (p0 - 127)));
+    for (int i = 0; i < kmax; ++i) {
+      int e = th[(size_t)r * kmax + i];
+      if (e >= 0) keys.push_back(ckv_key(hc, hcs, e));
+    }
+    const float* tb = reinterpret_cast<const float*>(ht.data()) + (size_t)p * 64;
+    for (int h = 0; h < 64; ++h) {
+      size_t off = ((size_t)r * 64 + h) * 512;
+      auto qr = q_rope(hq.data() + off, tb);
+      attn_truth(qr.data(), keys, hsink[h], tb, o);
+      tr.add(o, h0.data() + off, ref64.data() + off);
+    }
+  }
+  tr.report(std::string(name) + " fmt0 vs fp64", "attn_p");
+
+  // out_fmt=1: dequantize e4m3 * ue8m0 scale per 32 dims and check parity with the bf16 output.
+  auto h1 = out1.host();
+  double max_rel1 = 0;
+  int bad1 = 0;
+  for (int r = 0; r < R; r += std::max(1, R / 8)) {
+    for (int h = 0; h < 64; ++h) {
+      const uint8_t* oq = h1.data() + ((size_t)r * 64 + h) * 512;
+      const uint8_t* os = h1.data() + oq_b + ((size_t)r * 64 + h) * 16;
+      double nt = 0, e = 0;
+      for (int d = 0; d < 512; ++d) {
+        double ref = bf2f(h0[((size_t)r * 64 + h) * 512 + d]);
+        double dec = (double)h_e4m3(oq[d]) * std::ldexp(1.0f, (int)os[d >> 5] - 127);
+        nt += ref * ref;
+        e += (dec - ref) * (dec - ref);
+      }
+      double rel = std::sqrt(e / std::max(nt, 1e-30));
+      max_rel1 = std::max(max_rel1, rel);
+      if (rel > 6e-2) ++bad1;
+    }
+  }
+  if (bad1) ++g_failures;
+  std::printf("%-40s fmt1 e4m3 vs fmt0 bf16: rel L2 max %.2e %s\n", name, max_rel1, bad1 ? "FAIL" : "ok");
+}
+
 // ---- reference cases (gen_attn.py) -------------------------------------------------------------------
 struct Case {
   std::string dir, json;
@@ -932,6 +1052,8 @@ int main(int argc, char** argv) {
     test_attn_synth(128, 65536, 512, 114, 65536 - 128);  // CED's decoder replay: the window inside the chunk
     for (const char* c : {"l0", "l2", "l20"})
       if (npy_exists(g_root + "/" + c + "/manifest.json")) test_attn_case(g_root + "/" + c);
+    test_attn_dp32_synth(128, 4096, 512, 112);
+    test_attn_dp32_synth(96, 20000, 128, 116);
   }
   if (want("index")) {
     test_index_synth(300, 4096, 2, false, 64);

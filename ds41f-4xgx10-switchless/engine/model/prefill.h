@@ -128,4 +128,6 @@ struct Prefill {
   PLayer pl[kLayers];
 };
 
+void pf_l2_pin_disarm(cudaStream_t st);
+
 }  // namespace model::detail
