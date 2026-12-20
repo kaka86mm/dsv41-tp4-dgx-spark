@@ -234,6 +234,7 @@ __device__ __forceinline__ void score_tile_row(const TileKeys& k, const uint8_t 
                                                uint32_t* hb = nullptr) {
   int g = lane >> 2, t = lane & 3;
   float acc0 = 0.f, acc1 = 0.f;
+  const uint32_t zero_u = 0u;
 #pragma unroll
   for (int nt = 0; nt < 4; ++nt) {
     int h = nt * 8 + g;
@@ -242,21 +243,41 @@ __device__ __forceinline__ void score_tile_row(const TileKeys& k, const uint8_t 
     float d[4] = {0.f, 0.f, 0.f, 0.f};
     mma_fp4(d, k.k0.x, k.k1.x, k.k0.y, k.k1.y, qv.x, qv.y, k.sa & 0xffff, qs & 0xffff);
     mma_fp4(d, k.k0.z, k.k1.z, k.k0.w, k.k1.w, qv.z, qv.w, k.sa >> 16, qs >> 16);
-    float w0 = sw[nt * 8 + 2 * t], w1 = sw[nt * 8 + 2 * t + 1];
-    acc0 = __fadd_rn(acc0, bfround(__fmul_rn(fmaxf(bfround(d[0]), 0.f), w0)));
-    acc0 = __fadd_rn(acc0, bfround(__fmul_rn(fmaxf(bfround(d[1]), 0.f), w1)));
-    acc1 = __fadd_rn(acc1, bfround(__fmul_rn(fmaxf(bfround(d[2]), 0.f), w0)));
-    acc1 = __fadd_rn(acc1, bfround(__fmul_rn(fmaxf(bfround(d[3]), 0.f), w1)));
+    const float2 ww = *reinterpret_cast<const float2*>(&sw[nt * 8 + 2 * t]);
+    const uint32_t wpk = (__float_as_uint(ww.y) & 0xffff0000u) | (__float_as_uint(ww.x) >> 16);
+    uint32_t d01, d23, u01, u23;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(d01) : "f"(d[0]), "f"(d[1]));
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(d23) : "f"(d[2]), "f"(d[3]));
+    asm("max.bf16x2 %0, %1, %3; mul.rn.bf16x2 %0, %0, %2;" : "=r"(u01) : "r"(d01), "r"(wpk), "r"(zero_u));
+    asm("max.bf16x2 %0, %1, %3; mul.rn.bf16x2 %0, %0, %2;" : "=r"(u23) : "r"(d23), "r"(wpk), "r"(zero_u));
+    acc0 = __fadd_rn(acc0, __uint_as_float(u01 << 16));
+    acc0 = __fadd_rn(acc0, __uint_as_float(u01 & 0xffff0000u));
+    acc1 = __fadd_rn(acc1, __uint_as_float(u23 << 16));
+    acc1 = __fadd_rn(acc1, __uint_as_float(u23 & 0xffff0000u));
   }
-  acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 1));
-  acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 2));
-  acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, 1));
-  acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, 2));
-  uint32_t key0 = (k.p0 >= 0 && k.p0 < len) ? key_from_bf16(f2bf(acc0)) : 0u;
-  uint32_t key1 = (k.p1 >= 0 && k.p1 < len) ? key_from_bf16(f2bf(acc1)) : 0u;
-  if (t == 0) krow[i0 + g] = (uint16_t)key0;
-  if (t == 1) krow[i0 + 8 + g] = (uint16_t)key1;
-  if (hk && t < 2 && (t ? key1 : key0)) hist_add(hk, t ? key1 : key0);
+  // 2-SHFL bit-exact butterfly: t=0,2 reduce acc0; t=1,3 reduce acc1
+  const float x_me = (t & 1) ? acc1 : acc0;
+  const float x_nb = __shfl_xor_sync(0xffffffffu, (t & 1) ? acc0 : acc1, 1);
+  float sum = __fadd_rn(x_me, x_nb);
+  sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
+  const int p_mine = (t == 0) ? k.p0 : k.p1;
+  const uint32_t k_mine = (t < 2 && p_mine >= 0 && p_mine < len) ? key_from_bf16(f2bf(sum)) : 0u;
+  // Coalesced 32-byte sector write (8 lanes x uint32_t) instead of 16 scattered u16 stores!
+  const int src_lo = ((lane & 3) << 3) | (lane >> 2);
+  const int src_hi = src_lo + 4;
+  const uint32_t klo = __shfl_sync(0xffffffffu, k_mine, src_lo);
+  const uint32_t khi = __shfl_sync(0xffffffffu, k_mine, src_hi);
+  if (lane < 8) {
+    const uint32_t packed = klo | (khi << 16);
+    if (len >= 65536) __stcs(reinterpret_cast<uint32_t*>(krow + i0) + lane, packed);
+    else reinterpret_cast<uint32_t*>(krow + i0)[lane] = packed;
+  }
+  if (hk && t < 2 && k_mine) hist_add(hk, k_mine);
+  uint32_t key0 = 0u, key1 = 0u;
+  if (brow) {
+    key0 = __shfl_sync(0xffffffffu, k_mine, (g << 2) | 0);
+    key1 = __shfl_sync(0xffffffffu, k_mine, (g << 2) | 1);
+  }
   if (brow) {  // block maxima over g (lanes 4g): blocks i0/8 and i0/8 + 1
 #pragma unroll
     for (int o = 4; o < 32; o <<= 1) {

@@ -403,6 +403,8 @@ struct PrefillTuning {
   int down_m = 0;  // the down kernel by column groups (dgrp 10) and tile order 1 for chunks of down_m rows or more
 };
 void prefill_tuning(const PrefillTuning& t);
+// Test-only runtime override of DSGB10_WIDE_OPT (-1: read the env/default, >= 0: force value).
+void prefill_wide_opt_override(int mode);
 // DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M] (unset or empty: today's kernels). hc: the split mHC boundary
 // (hc_boundary_split) for chunks of up to ROWS rows a rank (default 344); gate / sh / small (= both): the small tiles
 // for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096).
@@ -417,6 +419,7 @@ struct MoePCfg {
   const uint8_t* sh_xq4 = nullptr;  // Wave 6A: MXFP4 shared-expert activations (uses w.sh_w1_4/w3_4/w2_4)
   const uint8_t* sh_xs4 = nullptr;
   int tile_rows = 0;                // Wave 11C: 16 or 32 for small-bucket wide decode MoE (0: default 64)
+  bool decode_wide = false;         // DSGB10_WIDE_OPT: persistent L1-streaming wide decode MoE up/down
 };
 void quant_mxf4_perm_p(const __nv_bfloat16* x, int M, int K, uint8_t* xq4, uint8_t* xs4, cudaStream_t st);
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
@@ -459,7 +462,7 @@ struct L2pfState {  // device memory: how far a layer's windows got (they run in
 // 4 its all-reduce. arrived, finished: the ring's counters (comm::DevChannel::ready and ::seq), which end the
 // prefetch once the window's collective has arrived; nullptr for the attention.
 void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int R, const unsigned long long* arrived,
-                 const unsigned long long* finished, L2pfState* state, cudaStream_t s);
+                 const unsigned long long* finished, L2pfState* state, cudaStream_t s, int n_colls = 1);
 // DSGB10_L2PF=SPEC or @FILE (unset: the kernel and launches above, unchanged). With it, every window
 // launches k_l2pf2, which takes its plan (targets) and budgets by row class from device memory, so a running engine
 // can be switched (a paired measurement in one engine start): l2pf_tune_poll() re-reads FILE when it changes.

@@ -1423,12 +1423,18 @@ class RingComm final : public dspark::Comm {
   void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) override {
     if (n > (size_t)dspark::kWideRows * dspark::kDim) die("spec: all_reduce of %zu", n);
     static const bool war = getenv("DSGB10_WIDE_AR") && atoi(getenv("DSGB10_WIDE_AR")) != 0;
+    static const int draft_ar_bulk = [] {
+      const char* e = getenv("DSGB10_DRAFT_AR_BULK");
+      const int v = e && *e ? atoi(e) : 32;
+      return v > 0 ? v : 32;
+    }();
+    const size_t bulk_rows = (size_t)draft_ar_bulk * dspark::kDim;
     if (!f32) {
-      if (n * 2 > ch_.cap || (war && n >= (size_t)32 * dspark::kDim))
+      if (n * 2 > ch_.cap || (war && n >= bulk_rows))
         comm::allreduce_bulk_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
       else
         comm::allreduce_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
-    } else if (n * 4 > ch_.cap || (war && n >= (size_t)32 * dspark::kDim)) {
+    } else if (n * 4 > ch_.cap || (war && n >= bulk_rows)) {
       comm::allreduce_bulk_f32_bf16_wire(ch_, static_cast<const float*>(src), reinterpret_cast<bf16*>(dst), n, s);
     } else {
       comm::allreduce_f32(ch_, static_cast<const float*>(src), f32_, n, s);

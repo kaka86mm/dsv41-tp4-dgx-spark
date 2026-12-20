@@ -53,17 +53,21 @@ __device__ __forceinline__ unsigned long long gtimer() {
 // One warp: from chunk max(first, where the layer's earlier windows ended) of the queue, up to budget chunks, one
 // due every ns_chunk ns (a poll issues those due, up to 32). It ends early once the window's collective has arrived
 // (the next kernel is about to start): *arrived changed since the start, or is ahead of *finished (the collectives
-// run one at a time, so the one in flight has arrived, perhaps before this started). It leaves where it ended in
-// *state.
+// run one at a time, so the one in flight has arrived, perhaps before this started). With n_colls > 1 (a bulk
+// all-reduce that runs several collectives in one kernel) it ends only once arrived >= finished_at_start + n_colls.
+// It leaves where it ended in *state.
 __global__ void __launch_bounds__(32) k_l2pf(const __grid_constant__ Queue q, int layer, uint32_t first,
                                              uint32_t budget, uint32_t ns_chunk, const unsigned long long* arrived,
-                                             const unsigned long long* finished, L2pfState* state) {
+                                             const unsigned long long* finished, L2pfState* state, int n_colls) {
   const int lane = threadIdx.x;
   uint32_t c0 = 0;
-  unsigned long long a0 = 0;
+  unsigned long long a0 = 0, f0 = 0;
   if (lane == 0) {
     if (state->layer == layer) c0 = state->chunk;
-    if (arrived) a0 = ld_volatile(arrived);
+    if (arrived) {
+      a0 = ld_volatile(arrived);
+      f0 = ld_volatile(finished);
+    }
   }
   c0 = max(__shfl_sync(~0u, c0, 0), first);
   const uint32_t total = q.count ? q.end[q.count - 1] : 0, last = min(total, c0 + budget);
@@ -78,7 +82,7 @@ __global__ void __launch_bounds__(32) k_l2pf(const __grid_constant__ Queue q, in
       const unsigned long long dt64 = gtimer() - t0;
       if (arrived) {
         const unsigned long long a = ld_volatile(arrived);
-        quit = a != a0 || a > ld_volatile(finished);
+        quit = n_colls > 1 ? (a >= f0 + (unsigned long long)n_colls) : (a != a0 || a > ld_volatile(finished));
       }
       const uint32_t cap = min(last, done + 32);
       const uint32_t steps = dt64 < 0x100000000ull ? div_recip_u32((uint32_t)dt64, ns_chunk, rc) : last;
@@ -128,13 +132,13 @@ struct Queue2 {  // every target's ranges, in the order the step reads them
 
 __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, int layer, int window, int R, int idx,
                                               const unsigned long long* arrived, const unsigned long long* finished,
-                                              L2pfState* state, const Tune* tune) {
+                                              L2pfState* state, const Tune* tune, int n_colls) {
   __shared__ uint32_t s_end[kRanges * 2];
   __shared__ uint32_t s_par[4];  // first, budget, ns_chunk, where the layer's earlier windows ended
   __shared__ uint32_t s_lim;     // the chunks up to the window's last allowed target
   __shared__ uint32_t s_post[2]; // the post phase's first chunk, and its budget in chunks (0: none)
   const int lane = threadIdx.x;
-  unsigned long long a0 = 0;
+  unsigned long long a0 = 0, f0 = 0;
   if (lane == 0) {
     const int cls = R == 1 ? 0 : R <= 8 ? 1 : R <= 16 ? 2 : 3;
     const bool cu = tune->custom[cls] != 0;
@@ -174,7 +178,10 @@ __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, 
     s_par[3] = state->layer == layer ? state->chunk : 0;
     const float pus = cu && arrived && R <= (int)tune->prow[cls] ? tune->post[cls][window - 1] : 0.f;
     s_post[1] = pus > 0 ? (uint32_t)(pus * 1000 / ns_chunk) : 0u;
-    if (arrived) a0 = ld_volatile(arrived);
+    if (arrived) {
+      a0 = ld_volatile(arrived);
+      f0 = ld_volatile(finished);
+    }
   }
   __syncwarp();
   const uint32_t first = s_par[0], budget = s_par[1], ns_chunk = s_par[2];
@@ -192,7 +199,7 @@ __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, 
       const unsigned long long dt64 = gtimer() - t0;
       if (arrived) {
         const unsigned long long a = ld_volatile(arrived);
-        quit = a != a0 || a > ld_volatile(finished);
+        quit = n_colls > 1 ? (a >= f0 + (unsigned long long)n_colls) : (a != a0 || a > ld_volatile(finished));
       }
       const uint32_t cap = min(last, done + 32);
       const uint32_t steps = dt64 < 0x100000000ull ? div_recip_u32((uint32_t)dt64, ns_chunk, rc) : last;
@@ -222,7 +229,8 @@ __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, 
       int quit = 0;
       if (lane == 0) {
         const unsigned long long a = ld_volatile(arrived);
-        quit = a != a0 || a > ld_volatile(finished) || gtimer() - t0 > 80000ull;
+        quit = (n_colls > 1 ? (a >= f0 + (unsigned long long)n_colls) : (a != a0 || a > ld_volatile(finished))) ||
+               gtimer() - t0 > 80000ull;
       }
       if (__shfl_sync(~0u, quit, 0)) break;
       __nanosleep(64);
@@ -502,7 +510,7 @@ bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cuda
 }
 
 void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int R, const unsigned long long* arrived,
-                 const unsigned long long* finished, L2pfState* state, cudaStream_t s) {
+                 const unsigned long long* finished, L2pfState* state, cudaStream_t s, int n_colls) {
   if (!arrived != !finished) die("l2pf_window: arrived and finished go together");
   if (window < 1 || window > 4) die("l2pf_window: window %d", window);
   // DSGB10_L2PF: every target's ranges; the plan and budgets come from device memory. A fixed spec
@@ -518,7 +526,7 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
         q2.n[q2.count] = (uint32_t)n;
         q2.tgt[q2.count++] = (uint8_t)i;
       }
-    k_l2pf2<<<1, 32, 0, s>>>(q2, layer, window, R, t[kL2pfWqb].n[2] > 0, arrived, finished, state, g_tune_d);
+    k_l2pf2<<<1, 32, 0, s>>>(q2, layer, window, R, t[kL2pfWqb].n[2] > 0, arrived, finished, state, g_tune_d, n_colls);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
@@ -552,7 +560,7 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
                    : window == 3 ? (idx ? 30 : 11)
                                  : 14 + 1.2f * (r - 1);
   const uint32_t ns_chunk = (uint32_t)(kChunk / kGbps + 0.5f), budget = (uint32_t)(us * 1000 / ns_chunk);
-  k_l2pf<<<1, 32, 0, s>>>(q, layer, first, budget, ns_chunk, arrived, finished, state);
+  k_l2pf<<<1, 32, 0, s>>>(q, layer, first, budget, ns_chunk, arrived, finished, state, n_colls);
   CUDA_CHECK(cudaGetLastError());
 }
 

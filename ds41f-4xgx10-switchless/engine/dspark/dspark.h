@@ -72,6 +72,9 @@ struct BlockW {
   // their 9 collectives.
   const float *attn_fn_all = nullptr, *ffn_fn_all = nullptr;
   const uint8_t* gate_all = nullptr;
+  // Optional drafter-only FP8 copy of the router rows (DSGB10_DRAFT_GATE_FP8=1): gate_all (128 experts) or
+  // gate (32, when gate_all is absent) quantized once at init BF16 L2 -> e4m3 L1 + ue8m0 scales; target untouched.
+  const uint8_t *gate_fp8 = nullptr, *gate_fp8_s = nullptr;
 };
 struct Weights {
   BlockW b[kBlocks];
