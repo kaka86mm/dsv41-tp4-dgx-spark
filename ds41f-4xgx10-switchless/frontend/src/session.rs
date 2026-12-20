@@ -366,7 +366,7 @@ impl SessionTable {
             let mut at = 0;
             for &x in &ids {
                 let len = tok.token_bytes(x).len();
-                if tok.is_special(x) && len > 0 {
+                if tok.is_added(x) && len > 0 {
                     special_spans.push((at, at + len));
                 }
                 at += len;
@@ -717,7 +717,7 @@ impl SessionTable {
                 let mut at = text.len();
                 for &id in generated {
                     let len = tok.token_bytes(id).len();
-                    if tok.is_special(id) && len > 0 {
+                    if tok.is_added(id) && len > 0 {
                         spans.push((at, at + len));
                     }
                     at += len;
