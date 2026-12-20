@@ -16,8 +16,12 @@ if [ ! -f "$FLEET_FILE" ]; then
   exit 1
 fi
 
+# Strip CR (CRLF fleet.conf hazard) before sourcing, and fail if it cannot be parsed.
 # shellcheck disable=SC1090
-source "$FLEET_FILE"
+if ! source <(tr -d '\r' < "$FLEET_FILE"); then
+  echo "ERROR: failed to parse $FLEET_FILE" >&2
+  exit 1
+fi
 
 D0_F0="${D0_F0:-enp1s0f0np0}"
 D0_F1="${D0_F1:-enp1s0f1np1}"
@@ -35,23 +39,46 @@ query_node() {
   if [ -z "$ssh_target" ]; then
     bash -lc "$cmd"
   else
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$ssh_target" "$cmd"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$ssh_target" "$cmd"
   fi
 }
 
+# Run each query explicitly (not in a process substitution) so a failed local/remote command fails
+# closed instead of producing an empty or truncated MAC list. Strip CR from remote output too.
+query_rank() {
+  local idx="$1" target="$2" out
+  if ! out=$(query_node "$target"); then
+    echo "ERROR: failed to query 4 MACs from rank $idx (command/ssh failed)" >&2
+    exit 1
+  fi
+  out=${out//$'\r'/}
+  mapfile -t "N$idx" <<< "$out"
+}
+
 echo "Discovering ConnectX-7 MACs across all 4 ranks..."
-mapfile -t N0 < <(query_node "")
-mapfile -t N1 < <(query_node "$RANK1_SSH")
-mapfile -t N2 < <(query_node "$RANK2_SSH")
-mapfile -t N3 < <(query_node "$RANK3_SSH")
+declare -a N0 N1 N2 N3
+query_rank 0 ""
+query_rank 1 "$RANK1_SSH"
+query_rank 2 "$RANK2_SSH"
+query_rank 3 "$RANK3_SSH"
 
 for idx in 0 1 2 3; do
   arr="N${idx}[@]"
   vals=("${!arr}")
   if [ "${#vals[@]}" -ne 5 ]; then
-    echo "ERROR: failed to query 4 MACs from rank $idx (got ${#vals[@]} lines)"
+    echo "ERROR: failed to query 4 MACs from rank $idx (got ${#vals[@]} lines)" >&2
     exit 1
   fi
+  if [ -z "${vals[0]:-}" ]; then
+    echo "ERROR: rank $idx returned an empty hostname" >&2
+    exit 1
+  fi
+  for j in 1 2 3 4; do
+    if ! [[ "${vals[$j]:-}" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]]; then
+      echo "ERROR: rank $idx returned invalid MAC '${vals[$j]:-}'" >&2
+      exit 1
+    fi
+  done
 done
 
 cat > "$OUT_FILE" <<EOF
@@ -116,6 +143,6 @@ EOF
 echo "Wrote $OUT_FILE"
 echo "Next steps:"
 echo "  1. Build cx7_tx_tag: gcc -O2 -Wall networking/cx7_tx_tag.c -o networking/cx7_tx_tag -libverbs -lmlx5"
-echo "  2. Copy networking/{setup-nic-hairpin.sh,hairpin.conf,cx7_tx_tag} to ~/dsgb10/ on all 4 Sparks"
-echo "  3. On each Spark run: sudo bash ~/dsgb10/setup-nic-hairpin.sh up"
-echo "  4. Verify hardware rules: sudo bash ~/dsgb10/setup-nic-hairpin.sh status"
+echo "  2. Copy networking/{setup-nic-hairpin.sh,hairpin.conf,cx7_tx_tag} to /opt/dsgb10-hairpin/ on all 4 Sparks"
+echo "  3. On each Spark run: sudo bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh up"
+echo "  4. Verify hardware rules: sudo bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh status"

@@ -35,6 +35,8 @@ HashMap HashMap::load(const std::string& path) {
   m.n_tokens = h[1];
   m.vocab = h[2];
   m.pad = h[3];
+  if (m.n_tokens <= 0 || m.n_tokens > (1LL << 24) || m.vocab <= 0)
+    die("engram: %s: bad counts (n_tokens=%lld, vocab=%lld)", path.c_str(), (long long)m.n_tokens, (long long)m.vocab);
   bool ok = std::fread(m.layer_ids, 8, kLayers, f) == kLayers && std::fread(m.num_embeddings, 8, kLayers, f) == kLayers &&
             std::fread(m.mult, 8, kLayers * kMaxNgram, f) == size_t(kLayers * kMaxNgram) &&
             std::fread(m.prime, 8, kLayers * kCols, f) == size_t(kLayers * kCols) &&

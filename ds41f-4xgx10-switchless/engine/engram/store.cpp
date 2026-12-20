@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -28,6 +29,7 @@ namespace {
 
 constexpr uint32_t kNone = kNoSlot;
 constexpr unsigned kWin = 1024;  // the largest aligned window around a record of <= 264 bytes
+constexpr uint8_t kMaxReadRetries = 16;
 constexpr uint64_t kShardMagic = 0x31344E4531565344ull;
 constexpr uint64_t kDiscard = uint64_t(1) << 63;  // user_data of reads whose data is not wanted:
 constexpr uint64_t kKeepAlive = kDiscard | 1;       //   keeping the SSD awake
@@ -97,9 +99,18 @@ struct Store::Impl {
     uint8_t parts_left = 0;
     uint16_t rec_off[2] = {0, 0};
     uint16_t need[2] = {0, 0};  // bytes the read must return (a window may run past the end of the file)
+    uint8_t retries = 0;
+    int part_file[2] = {-1, -1};
+    uint64_t part_off[2] = {0, 0};
+    unsigned part_len[2] = {0, 0};
+  };
+  struct Retry {
+    uint32_t si;
+    uint8_t idx;
   };
   std::vector<Slot> slots;
   std::vector<uint32_t> free_slots;
+  std::vector<Retry> retry_q;
 
   struct Miss {
     uint64_t key = kNoKey;
@@ -187,6 +198,7 @@ struct Store::Impl {
     ring->register_buffers(&iov, 1);
     slots.resize(qd);
     for (int i = qd - 1; i >= 0; i--) free_slots.push_back(uint32_t(i));
+    retry_q.reserve(size_t(qd) * 2);
     const size_t max_miss = size_t(1) << 17, max_wait = size_t(1) << 19;
     misses.resize(max_miss);
     for (size_t i = max_miss; i-- > 0;) free_misses.push_back(uint32_t(i));
@@ -210,12 +222,12 @@ struct Store::Impl {
     if (cfg.source == Source::KitShard) {
       if (cfg.rank < 0) die("engram: the kit shards hold one rank each; single-box mode reads the checkpoint");
       for (int l = 0; l < kLayers; l++) {
-        const int fd = open(cfg.shard[l].c_str(), O_RDONLY | O_DIRECT);
+        const int fd = open(cfg.shard[l].c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (fd < 0) die("engram: open %s: %s", cfg.shard[l].c_str(), strerror(errno));
         uint64_t h[6];
         if (pread(fd, h, sizeof(h), 0) != sizeof(h)) {
           // O_DIRECT may refuse a small unaligned read; fall back to a buffered descriptor
-          const int bfd = open(cfg.shard[l].c_str(), O_RDONLY);
+          const int bfd = open(cfg.shard[l].c_str(), O_RDONLY | O_CLOEXEC);
           if (bfd < 0 || pread(bfd, h, sizeof(h), 0) != sizeof(h)) die("engram: %s: header", cfg.shard[l].c_str());
           close(bfd);
         }
@@ -226,6 +238,13 @@ struct Store::Impl {
           die("engram: %s holds rows [%llu, %llu), rank %d owns [%lld, %lld)", cfg.shard[l].c_str(),
               (unsigned long long)h[2], (unsigned long long)h[3], cfg.rank, (long long)sp.lo[l][cfg.rank],
               (long long)sp.lo[l][cfg.rank + 1]);
+        struct stat fst;
+        if (fstat(fd, &fst) != 0) die("engram: %s: fstat: %s", cfg.shard[l].c_str(), strerror(errno));
+        if (!S_ISREG(fst.st_mode)) die("engram: %s is not a regular file", cfg.shard[l].c_str());
+        const uint64_t need_bytes = 4096 + (h[3] - h[2]) * uint64_t(kRowBytes);
+        if (fst.st_size < 0 || uint64_t(fst.st_size) < need_bytes)
+          die("engram: %s: truncated shard (%lld bytes, needs at least %llu)", cfg.shard[l].c_str(),
+              (long long)fst.st_size, (unsigned long long)need_bytes);
         src[l] = {int(fds.size()), -1, 4096, 0, h[2], h[3]};
         fds.push_back(fd);
       }
@@ -233,10 +252,15 @@ struct Store::Impl {
       const dsw::Checkpoint ck = dsw::Checkpoint::open(cfg.checkpoint);
       two_part = true;
       std::vector<int> shard_file(ck.shards.size(), -1);
+      std::vector<off_t> shard_size(ck.shards.size(), 0);
       auto file_of = [&](int shard) {
         if (shard_file[shard] < 0) {
-          const int fd = open(ck.shards[shard].c_str(), O_RDONLY | O_DIRECT);
+          const int fd = open(ck.shards[shard].c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
           if (fd < 0) die("engram: open %s: %s", ck.shards[shard].c_str(), strerror(errno));
+          struct stat fst;
+          if (fstat(fd, &fst) != 0) die("engram: %s: fstat: %s", ck.shards[shard].c_str(), strerror(errno));
+          if (!S_ISREG(fst.st_mode)) die("engram: %s is not a regular file", ck.shards[shard].c_str());
+          shard_size[shard] = fst.st_size;
           shard_file[shard] = int(fds.size());
           fds.push_back(fd);
         }
@@ -249,7 +273,13 @@ struct Store::Impl {
         if (int64_t(w.shape[0]) != m.num_embeddings[l] || w.shape[1] != uint64_t(kWeightBytes) ||
             s.shape[1] != uint64_t(kRowBytes - kWeightBytes))
           die("engram: checkpoint table shapes do not match");
-        src[l] = {file_of(w.shard), file_of(s.shard), w.offset, s.offset, 0, uint64_t(m.num_embeddings[l])};
+        const int wf = file_of(w.shard), sf = file_of(s.shard);
+        const uint64_t wneed = w.offset + uint64_t(m.num_embeddings[l]) * kWeightBytes;
+        const uint64_t sneed = s.offset + uint64_t(m.num_embeddings[l]) * (kRowBytes - kWeightBytes);
+        if (shard_size[w.shard] < 0 || uint64_t(shard_size[w.shard]) < wneed || shard_size[s.shard] < 0 ||
+            uint64_t(shard_size[s.shard]) < sneed)
+          die("engram: checkpoint shard truncated for layer %d", m.layer_ids[l]);
+        src[l] = {wf, sf, w.offset, s.offset, 0, uint64_t(m.num_embeddings[l])};
       }
     }
   }
@@ -440,11 +470,33 @@ struct Store::Impl {
     return did;
   }
 
+  // Re-issues transiently failed / short part reads without popping a new slot.
+  bool issue_retries() {
+    bool did = false;
+    while (!retry_q.empty() && ring->sq_free() >= 1) {
+      const Retry r = retry_q.back();
+      retry_q.pop_back();
+      Slot& s = slots[r.si];
+      io_uring_sqe* q = ring->sqe();
+      if (!q) {
+        retry_q.push_back(r);
+        break;
+      }
+      uint8_t* buf = bounce + size_t(r.si) * 2 * kWin + size_t(r.idx) * kWin;
+      ring->prep_read_fixed(q, s.part_file[r.idx], buf, s.part_len[r.idx], s.part_off[r.idx], 0,
+                            (uint64_t(r.si) << 1) | unsigned(r.idx));
+      unseen++;
+      did = true;
+    }
+    return did;
+  }
+
   // Starts reads for pending misses while slots are free (strict demand priority over prefetch).
   bool issue() {
     bool did = false;
     const size_t reserve = qd <= 1 ? 0 : std::min<size_t>(16, std::max<size_t>(1, size_t(qd) / 4));
     while (!free_slots.empty()) {
+      if (ring->sq_free() < (two_part ? 2u : 1u)) break;
       uint32_t mi = kNone;
       if (pend_head != kNone) {
         mi = pend_head;
@@ -463,6 +515,7 @@ struct Store::Impl {
       free_slots.pop_back();
       Slot& s = slots[si];
       s.miss = mi;
+      s.retries = 0;
       const int layer = int(misses[mi].key >> 32);
       const uint64_t row = misses[mi].key & 0xffffffffu;
       const Src& sr = src[layer];
@@ -471,7 +524,11 @@ struct Store::Impl {
         const uint64_t a = off & ~uint64_t(511), e = (off + len + 511) & ~uint64_t(511);
         io_uring_sqe* q = ring->sqe();
         if (!q) die("engram: submission ring full");
-        ring->prep_read_fixed(q, file, buf + idx * kWin, unsigned(e - a), a, 0, (uint64_t(si) << 1) | unsigned(idx));
+        const unsigned rlen = unsigned(e - a);
+        s.part_file[idx] = file;
+        s.part_off[idx] = a;
+        s.part_len[idx] = rlen;
+        ring->prep_read_fixed(q, file, buf + idx * kWin, rlen, a, 0, (uint64_t(si) << 1) | unsigned(idx));
         unseen++;
         s.rec_off[idx] = uint16_t(off - a);
         s.need[idx] = uint16_t(off - a + len);
@@ -506,6 +563,7 @@ struct Store::Impl {
     ka_rnd ^= ka_rnd >> 7;
     ka_rnd ^= ka_rnd << 17;
     const Src& sr = src[0];
+    if (sr.hi < sr.lo || sr.hi - sr.lo <= 2) return false;
     const uint64_t rows = (sr.hi - sr.lo) - 2;  // keep the window inside the table
     const uint64_t off = two_part ? sr.base + (ka_rnd % rows) * kWeightBytes : sr.base + (ka_rnd % rows) * kRowBytes;
     io_uring_sqe* q = ring->sqe();
@@ -535,7 +593,24 @@ struct Store::Impl {
       const uint32_t si = uint32_t(c.user_data >> 1);
       const unsigned idx = unsigned(c.user_data & 1);
       Slot& s = slots[si];
-      if (c.res < int(s.need[idx])) die("engram: read returned %d, needed %u", c.res, unsigned(s.need[idx]));
+      if (c.res < 0) {
+        const int err = -c.res;
+        if (err == EINTR || err == EAGAIN) {
+          if (++s.retries > kMaxReadRetries)
+            die("engram: read failed after %u retries: %s", unsigned(s.retries) - 1, strerror(err));
+          retry_q.push_back(Retry{si, uint8_t(idx)});
+          continue;
+        }
+        die("engram: read returned %d, needed %u", c.res, unsigned(s.need[idx]));
+      }
+      if (c.res == 0) die("engram: read returned 0, needed %u", unsigned(s.need[idx]));
+      if (c.res < int(s.need[idx])) {
+        if (++s.retries > kMaxReadRetries)
+          die("engram: short read returned %d, needed %u after %u retries", c.res, unsigned(s.need[idx]),
+              unsigned(s.retries) - 1);
+        retry_q.push_back(Retry{si, uint8_t(idx)});
+        continue;
+      }
       if (--s.parts_left == 0) finish(si);
     }
     ring->cq_advance(n);
@@ -590,13 +665,20 @@ struct Store::Impl {
     for (;;) {
       bool did = reap();
       did |= scan();
-      if (!did) did = scan_prefetch();
+      if (!did && clear_state.load(std::memory_order_acquire) != 1) did = scan_prefetch();
+      const bool retried = issue_retries();
       const bool issued = issue();
-      if (issued || ring->sq_pending()) {
-        ring->submit();
-        did = true;
+      if (issued || retried) did = true;
+      if (issued || retried || ring->sq_pending()) {
+        if (ring->submit() > 0) did = true;
       }
       did |= reap();
+      if (!did && ring->sq_pending()) {
+        ring->poll();
+        did = reap();
+        if (stop.load(std::memory_order_relaxed)) break;
+        if (!did) sched_yield();
+      }
       if (did) {
         last = now_ns();
         continue;
@@ -616,8 +698,8 @@ struct Store::Impl {
         continue;
       }
       if (t - last < spin_ns) continue;  // spin: lowest latency for the next request or completion
-      if (n_inflight_reads) {
-        ring->submit(1);  // block until a read completes
+      if (n_inflight_reads || ring->sq_pending()) {
+        ring->submit(n_inflight_reads ? 1 : 0);  // block until a read completes or flush pending SQEs
         continue;
       }
       // idle: sleep until submit() wakes us or the next keep-alive read is due

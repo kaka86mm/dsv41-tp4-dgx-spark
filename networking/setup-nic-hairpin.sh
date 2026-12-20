@@ -11,14 +11,14 @@
 #      8192-deep ConnectX-7 hardware hairpin queue out the sibling port (0 software packets).
 #   3. Receiver NIC gets standard 0x0800 RoCE v2 packets directly into its opposite-rank QP.
 #
-# Prerequisites:
+# Prerequisites (install under /opt/dsgb10-hairpin/ on each Spark):
 #   - Generate hairpin.conf via: bash networking/generate-hairpin-conf.sh ./fleet.conf
 #   - Compile cx7_tx_tag via:    gcc -O2 -Wall cx7_tx_tag.c -o cx7_tx_tag -libverbs -lmlx5
 #
 # Usage (WITH sudo on EACH of the 4 Sparks):
-#   sudo bash setup-nic-hairpin.sh up
-#   sudo bash setup-nic-hairpin.sh status
-#   sudo bash setup-nic-hairpin.sh down
+#   sudo bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh up
+#   sudo bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh status
+#   sudo bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh down
 
 set -euo pipefail
 
@@ -38,6 +38,10 @@ fi
 
 # shellcheck disable=SC1090
 source "$CONF_FILE"
+
+tx_tag_systemd() {
+  systemctl cat cx7-tx-tag.service >/dev/null 2>&1 || [ -f /etc/systemd/system/cx7-tx-tag.service ]
+}
 
 add_hairpin_pair() {
   local in_dev="$1" out_dev="$2" new_smac="$3" new_dmac="$4"
@@ -112,6 +116,9 @@ bump_hairpin_queues() {
         ib_port_active "$ib" || echo "  $ib: port 1 not ACTIVE" >&2
       done
     fi
+    # NetworkManager may have flushed routes while the driver reinitialised: re-apply them now
+    # that IPv4/carrier are stable.
+    apply_routes
   fi
 }
 
@@ -170,6 +177,27 @@ set_host_params() {
   esac
 }
 
+apply_routes() {
+  local attempt ok i deadline=$(( $(date +%s) + ${HAIRPIN_ROUTE_WAIT_S:-60} ))
+  while :; do
+    ok=1
+    for i in 0 1; do
+      if ! ip route replace "${ROUTE_IPS[$i]}/32" via "${ROUTE_VIAS[$i]}" dev "${ROUTE_DEVS[$i]}" src "${ROUTE_SRCS[$i]}" 2>/dev/null; then
+        ok=0
+      fi
+    done
+    [ "$ok" -eq 1 ] && return 0
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "[$HOST] ERROR: failed to install hairpin /32 routes after ${HAIRPIN_ROUTE_WAIT_S:-60}s (NetworkManager/link still coming up?)" >&2
+      for i in 0 1; do
+        echo "  expected: ${ROUTE_IPS[$i]}/32 via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]} src ${ROUTE_SRCS[$i]}" >&2
+      done
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
 do_up_net() {
   if [ "$(id -u)" -ne 0 ]; then echo "Run with sudo"; exit 1; fi
   set_host_params
@@ -180,10 +208,14 @@ do_up_net() {
     sysctl -qw "net.ipv4.conf.${dev}.rp_filter=0"
   done
   bump_hairpin_queues
-  clear_tc
-  for i in 0 1; do
-    ip route replace "${ROUTE_IPS[$i]}/32" via "${ROUTE_VIAS[$i]}" dev "${ROUTE_DEVS[$i]}" src "${ROUTE_SRCS[$i]}"
+  sysctl -qw net.ipv4.ip_forward=1
+  sysctl -qw net.ipv4.conf.all.rp_filter=0
+  sysctl -qw net.ipv4.conf.default.rp_filter=0
+  for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
+    sysctl -qw "net.ipv4.conf.${dev}.rp_filter=0"
   done
+  clear_tc
+  apply_routes
   case "$HOST" in
     "$R0_HOST")
       add_hairpin_pair "$D1_F0" "$D1_F1" "$R0_D1_F1_MAC" "$R3_D1_F0_MAC"
@@ -205,11 +237,37 @@ do_up_net() {
 }
 
 stop_tx_tag() {
+  local pid="" i
   if [ -f "$PID_FILE" ]; then
-    kill "$(cat "$PID_FILE")" 2>/dev/null || true
-    rm -f "$PID_FILE"
+    pid=$(cat "$PID_FILE" 2>/dev/null || true)
   fi
-  pkill -x cx7_tx_tag 2>/dev/null || true
+  if [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for i in $(seq 1 50); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "[$HOST] cx7_tx_tag pid $pid did not exit in 5s; SIGKILL" >&2
+      kill -KILL "$pid" 2>/dev/null || true
+      for i in $(seq 1 10); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+    fi
+  fi
+  rm -f "$PID_FILE"
+  # Also stop any stray instance that was not tracked by PID_FILE, waiting for it to exit cleanly.
+  if pgrep -x cx7_tx_tag >/dev/null 2>&1; then
+    pkill -TERM -x cx7_tx_tag 2>/dev/null || true
+    for i in $(seq 1 50); do
+      pgrep -x cx7_tx_tag >/dev/null 2>&1 || break
+      sleep 0.1
+    done
+    if pgrep -x cx7_tx_tag >/dev/null 2>&1; then
+      pkill -KILL -x cx7_tx_tag 2>/dev/null || true
+    fi
+  fi
 }
 
 do_down_net() {
@@ -261,16 +319,39 @@ case "$ACTION" in
   verify)
     set_host_params
     bad=0
-    if ! pgrep -x cx7_tx_tag >/dev/null; then
+    if tx_tag_systemd; then
+      if ! systemctl is-active --quiet cx7-tx-tag.service 2>/dev/null || ! pgrep -x cx7_tx_tag >/dev/null; then
+        echo "[$HOST] missing: cx7-tx-tag.service / cx7_tx_tag not running" >&2
+        bad=1
+      fi
+    elif ! pgrep -x cx7_tx_tag >/dev/null; then
       echo "[$HOST] missing: cx7_tx_tag process not running" >&2
       bad=1
     fi
-    routes=$(ip -4 route show 2>/dev/null || true)
+    if [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)" != 1 ]; then
+      echo "[$HOST] missing: net.ipv4.ip_forward != 1" >&2
+      bad=1
+    fi
+    for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
+      if [ "$(cat "/proc/sys/net/ipv4/conf/$dev/rp_filter" 2>/dev/null || echo 1)" != 0 ]; then
+        echo "[$HOST] missing: net.ipv4.conf.$dev.rp_filter != 0" >&2
+        bad=1
+      fi
+    done
     for i in 0 1; do
-      if ! grep -F "${ROUTE_IPS[$i]} via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" <<< "$routes" >/dev/null && \
-         ! grep -F "${ROUTE_IPS[$i]}/32 via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" <<< "$routes" >/dev/null; then
+      rline=$(ip -4 route show "${ROUTE_IPS[$i]}/32" 2>/dev/null || true)
+      if [ -z "$rline" ] || ! grep -F "via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" <<< "$rline" >/dev/null; then
         echo "[$HOST] missing: route ${ROUTE_IPS[$i]}/32 via ${ROUTE_VIAS[$i]} dev ${ROUTE_DEVS[$i]}" >&2
         bad=1
+      else
+        if grep -qw "linkdown" <<< "$rline"; then
+          echo "[$HOST] bad: route ${ROUTE_IPS[$i]}/32 is linkdown" >&2
+          bad=1
+        fi
+        if [ -n "${ROUTE_SRCS[$i]:-}" ] && ! grep -F "src ${ROUTE_SRCS[$i]}" <<< "$rline" >/dev/null; then
+          echo "[$HOST] bad: route ${ROUTE_IPS[$i]}/32 lacks src ${ROUTE_SRCS[$i]}" >&2
+          bad=1
+        fi
       fi
     done
     for dev in "${INGRESS_DEVS[@]}"; do
@@ -280,14 +361,31 @@ case "$ACTION" in
         bad=1
       fi
     done
+    expected_q=${HAIRPIN_QUEUE_SIZE_EXPECTED:-8192}
+    for pci in pci/0000:01:00.0 pci/0000:01:00.1 pci/0002:01:00.0 pci/0002:01:00.1; do
+      cur=$(devlink dev param show "$pci" name hairpin_queue_size 2>/dev/null \
+        | awk '/value/{for(i=1;i<=NF;i++) if($i=="value"){print $(i+1); exit}}' || true)
+      if [ -z "$cur" ] || ! [[ "$cur" =~ ^[0-9]+$ ]] || [ "$cur" -lt "$expected_q" ]; then
+        echo "[$HOST] missing: $pci hairpin_queue_size=${cur:-?} (expected >= $expected_q)" >&2
+        bad=1
+      fi
+    done
     [ "$bad" -eq 0 ] || exit 1
     exit 0
     ;;
   up)
-    do_up_net
-    if systemctl cat cx7-tx-tag.service >/dev/null 2>&1 || [ -f /etc/systemd/system/cx7-tx-tag.service ]; then
-      systemctl restart cx7-tx-tag.service
+    if tx_tag_systemd; then
+      # Run up-net once: if cx7-hairpin is already active we run it directly (restarting the tagger
+      # then cannot trigger it again); if it is inactive, let systemd's hairpin restart run it once.
+      if systemctl is-active --quiet cx7-hairpin.service 2>/dev/null; then
+        do_up_net
+        systemctl restart cx7-tx-tag.service
+      else
+        systemctl restart cx7-hairpin.service
+        systemctl restart cx7-tx-tag.service
+      fi
     else
+      do_up_net
       start_tx_tag "${TX_TAG_ARGS[@]}"
     fi
     echo "[$HOST] Hardware ConnectX-7 hairpin UP"
@@ -321,7 +419,7 @@ case "$ACTION" in
       out=$(tc -s filter show dev "$dev" ingress 2>/dev/null || true)
       if [ -n "$out" ]; then
         echo "--- $dev ---"
-        echo "$out" | grep -E "eth_type|in_hw|pedit|mirred|Sent "
+        echo "$out" | grep -E "eth_type|in_hw|pedit|mirred|Sent " || true
       fi
     done
     echo "=== [$HOST] opposite-rank routes ==="
@@ -330,7 +428,7 @@ case "$ACTION" in
     for pci in pci/0000:01:00.0 pci/0000:01:00.1 pci/0002:01:00.0 pci/0002:01:00.1; do
       echo -n "$pci: "
       devlink dev param show "$pci" name hairpin_queue_size 2>/dev/null \
-        | awk '/value/{for(i=1;i<=NF;i++) if($i=="value"){print $(i+1); exit}}'
+        | awk '/value/{for(i=1;i<=NF;i++) if($i=="value"){print $(i+1); exit}}' || true
     done
     ;;
   *)

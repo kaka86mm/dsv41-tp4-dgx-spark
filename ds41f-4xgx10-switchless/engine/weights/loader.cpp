@@ -19,8 +19,10 @@ WeightFile::WeightFile(const std::string& path, int rank, int world) : path_(pat
   if (std::memcmp(h.magic, kMagic, 8) != 0) die("%s: not a dsw file", path.c_str());
   if (h.version < kMinVersion || h.version > kVersion || h.header_bytes != sizeof(Header) ||
       h.toc_entry_bytes != sizeof(TocEntry) || h.alignment != kAlign || h.file_bytes != fsize ||
-      h.data_offset + h.data_bytes != fsize || h.data_offset % kAlign ||
-      h.n_tensors * sizeof(TocEntry) > h.data_offset - h.toc_offset)
+      h.toc_offset < sizeof(Header) || h.toc_offset > h.data_offset ||
+      h.data_offset > fsize || h.data_bytes > fsize - h.data_offset ||
+      h.data_bytes != fsize - h.data_offset || h.data_offset % kAlign ||
+      h.n_tensors > (h.data_offset - h.toc_offset) / sizeof(TocEntry))
     die("%s: bad header (version %u, %llu bytes)", path.c_str(), h.version, (unsigned long long)fsize);
   if (rank >= 0) {
     const std::string why = rank_mismatch(h, uint32_t(rank), uint32_t(world));
@@ -35,18 +37,26 @@ WeightFile::WeightFile(const std::string& path, int rank, int world) : path_(pat
   for (uint32_t i = 0; i < h.n_tensors; i++) {
     const TocEntry& e = toc[i];
     DeviceTensor& t = tensors_[i];
-    t.name.assign(e.name, strnlen(e.name, sizeof e.name));
+    const size_t namelen = strnlen(e.name, sizeof e.name);
+    if (namelen == sizeof e.name) die("%s: TOC tensor name is not NUL-terminated", path.c_str());
+    t.name.assign(e.name, namelen);
+    if (e.dtype < uint32_t(DType::F32) || e.dtype > uint32_t(DType::E2M1X2))
+      die("%s: tensor %s has bad dtype %u", path.c_str(), t.name.c_str(), e.dtype);
     t.dtype = DType(e.dtype);
-    if (e.layout > uint32_t(Layout::L3) || (h.version < 2 && e.layout != 0)) die("%s: bad layout %u", e.name, e.layout);
+    if (e.layout > uint32_t(Layout::L3) || (h.version < 2 && e.layout != 0))
+      die("%s: tensor %s has bad layout %u", path.c_str(), t.name.c_str(), e.layout);
     t.layout = Layout(e.layout);
+    if (e.ndim > 4) die("%s: tensor %s has bad ndim %u", path.c_str(), t.name.c_str(), e.ndim);
     t.ndim = int(e.ndim);
-    for (uint32_t d = 0; d < e.ndim && d < 4; d++) t.shape[d] = int64_t(e.shape[d]);
+    for (uint32_t d = 0; d < e.ndim; d++) t.shape[d] = int64_t(e.shape[d]);
     t.bytes = e.bytes;
     t.file_offset = e.offset;
-    t.offset = e.offset - h.data_offset;
     t.crc32c = e.crc32c;
-    if (e.offset < h.data_offset || e.offset % kAlign || e.offset + e.bytes > fsize) die("%s: bad extent", e.name);
-    if (!index_.emplace(t.name, i).second) die("%s: tensor %s twice", path.c_str(), e.name);
+    if (e.offset < h.data_offset || e.offset % kAlign || e.offset - h.data_offset > h.data_bytes ||
+        e.bytes > h.data_bytes - (e.offset - h.data_offset) || e.bytes > UINT64_MAX - (kAlign - 1))
+      die("%s: tensor %s has bad extent", path.c_str(), t.name.c_str());
+    t.offset = e.offset - h.data_offset;
+    if (!index_.emplace(t.name, i).second) die("%s: tensor %s twice", path.c_str(), t.name.c_str());
   }
 }
 
@@ -69,7 +79,8 @@ const DeviceTensor& WeightFile::operator[](const std::string& name) const {
 
 LoadStats WeightFile::load(const LoadOptions& opt) {
   if (arena_) die("%s: already loaded", path_.c_str());
-  const uint64_t chunk = align_up(opt.chunk);
+  if (opt.chunk > (1ull << 62)) die("%s: bad load chunk", path_.c_str());
+  const uint64_t chunk = align_up(opt.chunk ? opt.chunk : (64ull << 20));
 
   // The chosen tensors, packed in file order (with no selection the arena is the file's data region
   // byte for byte); runs of tensors adjacent in the file are read as one extent.
@@ -83,7 +94,7 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
     DeviceTensor& t = tensors_[i];
     if (opt.select && !opt.select(t)) continue;
     const uint64_t padded = align_up(t.bytes);
-    if (opt.limit && total + padded > opt.limit) break;
+    if (opt.limit && (padded > opt.limit || total > opt.limit - padded)) break;
     t.offset = total;
     chosen.push_back(i);
     if (!ext.empty() && ext.back().file + ext.back().len == t.file_offset) ext.back().len += padded;
@@ -91,8 +102,14 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
     total += padded;
   }
   if (!total) die("%s: no tensor selected", path_.c_str());
+  uint64_t max_job = 0;
   for (auto& x : ext)
-    for (uint64_t o = 0; o < x.len; o += chunk) jobs.push_back({x.file + o, x.arena + o, std::min(chunk, x.len - o)});
+    for (uint64_t o = 0; o < x.len; o += chunk) {
+      const uint64_t len = std::min(chunk, x.len - o);
+      jobs.push_back({x.file + o, x.arena + o, len});
+      max_job = std::max(max_job, len);
+    }
+  const uint64_t stage = max_job ? align_up(max_job) : kAlign;
   CUDA_CHECK(cudaMalloc(&arena_, total));
   arena_bytes_ = total;
 
@@ -104,7 +121,7 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
     cudaStream_t st;
     CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     for (int b = 0; b < 2; b++) {
-      CUDA_CHECK(cudaHostAlloc(&buf[b], chunk, cudaHostAllocDefault));
+      CUDA_CHECK(cudaHostAlloc(&buf[b], stage, cudaHostAllocDefault));
       CUDA_CHECK(cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming));
     }
     bool pending[2] = {false, false};
@@ -138,12 +155,12 @@ LoadStats WeightFile::load(const LoadOptions& opt) {
   if (opt.verify_crc) {
     double t1 = now_s();
     void* host;
-    CUDA_CHECK(cudaHostAlloc(&host, chunk, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&host, stage, cudaHostAllocDefault));
     for (auto& t : tensors_) {
       if (!t.data) continue;
       uint32_t crc = 0;
-      for (uint64_t o = 0; o < t.bytes; o += chunk) {
-        uint64_t n = std::min(chunk, t.bytes - o);
+      for (uint64_t o = 0; o < t.bytes; o += stage) {
+        uint64_t n = std::min(stage, t.bytes - o);
         CUDA_CHECK(cudaMemcpy(host, static_cast<uint8_t*>(t.data) + o, n, cudaMemcpyDeviceToHost));
         crc = crc32c(host, n, crc);
       }

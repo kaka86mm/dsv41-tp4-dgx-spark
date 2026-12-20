@@ -19,6 +19,7 @@ set -u
 NAME=dsgb10_rank
 BIN=${BIN:-$(dirname "$0")/../build/server/$NAME}
 T=${TIMEOUT:-3600}
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ControlMaster=no -o ControlPath=none)
 . "$(dirname "$0")/ringlock.sh"  # the fleet file (fleet.sh) and the ring lock
 W1=$FLEET_RANK1_SSH W2=$FLEET_RANK2_SSH W3=$FLEET_RANK3_SSH  # ranks 1, 2, 3
 # the binaries' and the logs' directories as written, for the workers' shells (a leading ~/ is theirs);
@@ -28,6 +29,23 @@ LBD=$(fleet_local "$BD") LLD=$(fleet_local "$LD")
 reap() {  # wait up to $1 s for the ranks to exit by themselves, then pkill, 10 s more, then kill -9
   echo "for i in \$(seq $((2 * $1))); do pgrep -x $NAME > /dev/null || exit 0; sleep 0.5; done; pkill -x $NAME; for i in \$(seq 20); do pgrep -x $NAME > /dev/null || exit 0; sleep 0.5; done; pkill -9 -x $NAME"
 }
+HAVE_RING=0
+cleanup() {  # reap worker ranks if startup fails or the user hits Ctrl-C (only while we own the ring)
+  local rc=$? ps=() w
+  trap - EXIT INT TERM
+  if [ "${HAVE_RING:-0}" = 1 ]; then
+    bash -c "$(reap 0)" >/dev/null 2>&1 6>&- 8>&- 9>&- || true
+    for w in $W1 $W2 $W3; do
+      ssh "${SSH_OPTS[@]}" "$w" "$(reap 0)" >/dev/null 2>&1 6>&- 8>&- 9>&- &
+      ps+=($!)
+    done
+    [ ${#ps[@]} -gt 0 ] && wait "${ps[@]}" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [ "${1:-}" = stop ]; then
   # the service's ranks are its supervisor's to stop (service.sh stop), not a job's
   if grep -q "^[0-9-]* [0-9:]* pid [0-9]* service: " "$RING_OWNER" 2> /dev/null && ! flock -n "$LOCK" true; then
@@ -38,36 +56,44 @@ if [ "${1:-}" = stop ]; then
   # and all four leave the ring together. A worker killed first fails the others in the middle of that
   # ("socket read: peer closed", core dumps). Then whatever is left.
   pkill -x $NAME
-  bash -c "$(reap 30)"
-  ssh $W1 "$(reap 10)" &
-  ssh $W2 "$(reap 10)" &
-  ssh $W3 "$(reap 10)" &
+  bash -c "$(reap 30)" 6>&- 8>&- 9>&-
+  ssh "${SSH_OPTS[@]}" "$W1" "$(reap 10)" 6>&- 8>&- 9>&- &
+  ssh "${SSH_OPTS[@]}" "$W2" "$(reap 10)" 6>&- 8>&- 9>&- &
+  ssh "${SSH_OPTS[@]}" "$W3" "$(reap 10)" 6>&- 8>&- 9>&- &
   wait
   exit 0
 fi
 ring_take "run4.sh $*" || exit 75
+HAVE_RING=1
 [ "$RING_NESTED" = 1 ] || echo "$(date '+%F %T') pid $$ ${OWNER:-?}: run4.sh $*" > "$RING_OWNER"
-ARGS="$*"
+ARGS=("$@")
+ARGS_STR=""
+if [ ${#ARGS[@]} -gt 0 ]; then
+  for _a in "${ARGS[@]}"; do
+    printf -v _q '%q' "$_a"
+    ARGS_STR+="$_q "
+  done
+fi
 WR=${WRAP_RANK:-0}
 wrap() { [ "$WR" = "$1" ] && echo "${WRAP:-}"; }
 start() {  # host rank; a worker's timeout is a minute longer, so that rank 0's stops it (a server: cleanly)
-  ssh "$1" "pkill -x $NAME; mkdir -p $LD; setsid nohup timeout $((T + 60)) $(wrap $2) $BD/$NAME --rank $2 $ARGS > $LD/$NAME.$2.log 2>&1 < /dev/null &"
+  ssh "${SSH_OPTS[@]}" "$1" "echo 0 > /proc/self/oom_score_adj 2>/dev/null || true; pkill -x $NAME; mkdir -p $LD; setsid nohup timeout $((T + 60)) $(wrap $2) $BD/$NAME --rank $2 $ARGS_STR > $LD/$NAME.$2.log 2>&1 < /dev/null &"
 }
 run() {  # the run, under ring_run: stopped (exit 76) if the service takes the ring back
   # Stray ranks of an earlier job go first: workers outlive a failed rank 0 by up to their connect
   # timeout, and a copy onto their running binary fails ("text busy"), which left the workers running
   # the old binary with the new arguments.
-  bash -c "$(reap 0)" &
-  ssh $W1 "mkdir -p $BD $LD; $(reap 0)" &
-  ssh $W2 "mkdir -p $BD $LD; $(reap 0)" &
-  ssh $W3 "mkdir -p $BD $LD; $(reap 0)" &
+  bash -c "$(reap 0)" 6>&- 8>&- 9>&- &
+  ssh "${SSH_OPTS[@]}" "$W1" "mkdir -p $BD $LD; $(reap 0)" 6>&- 8>&- 9>&- &
+  ssh "${SSH_OPTS[@]}" "$W2" "mkdir -p $BD $LD; $(reap 0)" 6>&- 8>&- 9>&- &
+  ssh "${SSH_OPTS[@]}" "$W3" "mkdir -p $BD $LD; $(reap 0)" 6>&- 8>&- 9>&- &
   wait
   # the model files' page cache goes too: CUDA on GB10 allocates only from free pages (tools/evict_cache.py)
   EVICT=$(dirname "$0")/tools/evict_cache.py
-  bash -c "python3 '$EVICT' $(fleet_model_files 0)" &
-  ssh $W1 "python3 - $(fleet_model_files 1)" < "$EVICT" &
-  ssh $W2 "python3 - $(fleet_model_files 2)" < "$EVICT" &
-  ssh $W3 "python3 - $(fleet_model_files 3)" < "$EVICT" &
+  bash -c "python3 '$EVICT' $(fleet_model_files 0)" 6>&- 8>&- 9>&- &
+  ssh "${SSH_OPTS[@]}" "$W1" "python3 - $(fleet_model_files 1)" 6>&- 8>&- 9>&- < "$EVICT" &
+  ssh "${SSH_OPTS[@]}" "$W2" "python3 - $(fleet_model_files 2)" 6>&- 8>&- 9>&- < "$EVICT" &
+  ssh "${SSH_OPTS[@]}" "$W3" "python3 - $(fleet_model_files 3)" 6>&- 8>&- 9>&- < "$EVICT" &
   wait
   # copies under a temporary name, then renamed (a rename works even onto a busy file); any failure
   # stops. The fleet file goes beside the binary on every box, where the engine reads it.
@@ -75,20 +101,24 @@ run() {  # the run, under ring_run: stopped (exit 76) if the service takes the r
   cp "$BIN" "$LBD/$NAME.new" && cp "$FLEET" "$LBD/fleet.conf.new" &&
     mv -f "$LBD/$NAME.new" "$LBD/$NAME" && mv -f "$LBD/fleet.conf.new" "$LBD/fleet.conf" ||
     { echo "run4.sh: copying the binary failed here" >&2; exit 1; }
-  for w in $W1 $W2 $W3; do
-    scp -q "$BIN" "$w:$(fleet_rel "$BD")/$NAME.new" &&
-      ssh $w "cat > $BD/fleet.conf.new && mv -f $BD/$NAME.new $BD/$NAME && mv -f $BD/fleet.conf.new $BD/fleet.conf" < "$FLEET" ||
+  for w in "$W1" "$W2" "$W3"; do
+    scp -q "${SSH_OPTS[@]}" "$BIN" "$w:$(fleet_rel "$BD")/$NAME.new" 6>&- 8>&- 9>&- &&
+      ssh "${SSH_OPTS[@]}" "$w" "cat > $BD/fleet.conf.new && mv -f $BD/$NAME.new $BD/$NAME && mv -f $BD/fleet.conf.new $BD/fleet.conf" 6>&- 8>&- 9>&- < "$FLEET" ||
       { echo "run4.sh: copying the binary to $w failed" >&2; exit 1; }
   done
-  start $W1 1
-  start $W2 2
-  start $W3 3
-  timeout "$T" $(wrap 0) "$LBD/$NAME" --rank 0 "$@" 2>&1 | tee "$LLD/$NAME.0.log"
+  start "$W1" 1
+  start "$W2" 2
+  start "$W3" 3
+  if [ ${#ARGS[@]} -gt 0 ]; then
+    timeout "$T" $(wrap 0) "$LBD/$NAME" --rank 0 "${ARGS[@]}" 2>&1 | tee "$LLD/$NAME.0.log"
+  else
+    timeout "$T" $(wrap 0) "$LBD/$NAME" --rank 0 2>&1 | tee "$LLD/$NAME.0.log"
+  fi
   rc=${PIPESTATUS[0]}
   sleep 2
-  echo "--- rank 1 (${FLEET_RANK1_NAME:-$W1})"; ssh $W1 "tail -n 3 $LD/$NAME.1.log"
-  echo "--- rank 2 (${FLEET_RANK2_NAME:-$W2})"; ssh $W2 "tail -n 3 $LD/$NAME.2.log"
-  echo "--- rank 3 (${FLEET_RANK3_NAME:-$W3})"; ssh $W3 "tail -n 3 $LD/$NAME.3.log"
+  echo "--- rank 1 (${FLEET_RANK1_NAME:-$W1})"; ssh "${SSH_OPTS[@]}" "$W1" "tail -n 3 $LD/$NAME.1.log"
+  echo "--- rank 2 (${FLEET_RANK2_NAME:-$W2})"; ssh "${SSH_OPTS[@]}" "$W2" "tail -n 3 $LD/$NAME.2.log"
+  echo "--- rank 3 (${FLEET_RANK3_NAME:-$W3})"; ssh "${SSH_OPTS[@]}" "$W3" "tail -n 3 $LD/$NAME.3.log"
   exit "$rc"
 }
 ring_run run "$@"

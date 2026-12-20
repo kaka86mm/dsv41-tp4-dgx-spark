@@ -259,6 +259,7 @@ void check_scale_pair(const OutTensor& w, const OutTensor& s) {
     if (st.dtype != "F8_E8M0") die("%s: scale dtype %s", st.name.c_str(), st.dtype.c_str());
     uint64_t br, bc, epb;
     block_of(wt, br, bc, epb);
+    if (wt.shape.empty()) die("%s: weight has no shape", wt.name.c_str());
     uint64_t R = wt.shape[0], C = (wt.shape.size() == 2 ? wt.shape[1] : 1) * epb;
     if (st.shape.size() != 2 || st.shape[0] != (R + br - 1) / br || st.shape[1] != (C + bc - 1) / bc)
       die("%s: scale shape %s does not match weight %s", st.name.c_str(), shape_str(st.shape).c_str(),

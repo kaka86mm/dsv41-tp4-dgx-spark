@@ -60,6 +60,7 @@ void pin_self(int cpu) {
 }
 
 Watchdog::Watchdog(int timeout_s, comm::Ring& ring) {
+  if (timeout_s <= 0) return;  // disabled cleanly (no thread to join)
   th = std::thread([this, timeout_s, &ring] {
     while (!stop) {
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -79,7 +80,7 @@ Watchdog::Watchdog(int timeout_s, comm::Ring& ring) {
 
 Watchdog::~Watchdog() {
   stop = true;
-  th.join();
+  if (th.joinable()) th.join();
 }
 
 void apply_state(model::Model& m, const StateOp& o) {
@@ -95,7 +96,7 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStDropSnap: m.state_drop_snap(o.h, o.a); break;
     case kStSnap: m.state_snap(o.h, o.a); break;
     case kStSpill: m.state_spill(o.h); break;
-    case kStUnspill: m.state_unspill(o.h); break;
+    case kStUnspill: m.state_unspill(o.h, o.a); break;
     case kStKeep: m.state_keep((uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32); break;
     case kStDropCache: m.state_disk_drop_cache(); break;
     default: die("state: unknown operation %d", o.op);
@@ -1154,7 +1155,14 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       launch(false, false);
       late_rows(q.back());
     }
-    if (c.ahead && !sw_exit && q.size() == 1 && fits()) launch(false, true);
+    bool snap_near = false;
+    if (copy && kn.rows >= 65 && c.snap_every > 0) {
+      for (int k = 0; k < n && !snap_near; ++k) {
+        if (!on_now(k) || next_snap[k] == INT32_MAX) continue;
+        if (next_snap[k] <= nx[k].pos0 + kn.rows + 16) snap_near = true;
+      }
+    }
+    if (c.ahead && !sw_exit && q.size() == 1 && fits() && !snap_near) launch(false, true);
     g_t_launch.push_back(now_s());
   }
   m.use_slot(slot0);
@@ -1200,7 +1208,13 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       CUDA_CHECK(cudaProfilerStart());
       prof = true;
     }
-    wd.arm("apply_ops", c.op, c.n_ops, &m);
+    bool disk_op = false;
+    for (int i = 0; i < c.n_ops; ++i)
+      if (c.ops[i].op == kStKeep || c.ops[i].op == kStSpill || c.ops[i].op == kStUnspill) {
+        disk_op = true;
+        break;
+      }
+    if (!disk_op) wd.arm("apply_ops", c.op, c.n_ops, &m);  // slow disk ops are not step hangs
     apply_ops(m, c);         // first, whatever the command
     wd.started = 0;
     (void)m.state_evicted();  // rank 0's server keeps track of the sessions

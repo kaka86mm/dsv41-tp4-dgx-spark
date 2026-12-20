@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -150,6 +151,7 @@ struct SynthSpec {
   bool has_lids = true;
   std::string lids = "1";
   bool has_sha = true;
+  float alpha_default = 1.f;
   std::string sha;  // empty: compute correct
   std::vector<std::pair<int, std::vector<float>>> tensors;
 };
@@ -165,7 +167,7 @@ std::string write_synth(const SynthSpec& s) {
   g.kv_str("glp.mode", s.mode);
   g.kv_u32("glp.spec_version", s.spec_version);
   g.kv_str("glp.hook_point", s.hook);
-  g.kv_f32("glp.alpha_default", 1.0f);
+  g.kv_f32("glp.alpha_default", s.alpha_default);
   g.kv_f32("general.version", 1.0f);
   if (s.has_lids) g.kv_str("glp.layer_ids_zero_based", s.lids);
   std::vector<std::pair<int, const std::vector<float>*>> sorted;
@@ -211,11 +213,11 @@ std::vector<float> unit_dir(float scale = 1.f) {
 
 void test_fail_closed(const std::string& real_path) {
   std::printf("-- fail-closed synthetic GGUFs --\n");
-  auto run_bad = [&](const SynthSpec& s, const char* what) {
+  auto run_bad = [&](const SynthSpec& s, const char* what, float alpha_override = -1.f) {
     const std::string p = write_synth(s);
     model::GlpState gs;
     std::string err;
-    const bool ok = gs.load(p, model::kDim, model::kLayers, -1.f, &err);
+    const bool ok = gs.load(p, model::kDim, model::kLayers, alpha_override, &err);
     std::remove(p.c_str());
     check(!ok && !gs.loaded && gs.n_armed == 0 && gs.d_dirs == nullptr, what);
     if (ok) std::printf("  unexpectedly loaded; err='%s'\n", err.c_str());
@@ -261,6 +263,23 @@ void test_fail_closed(const std::string& real_path) {
     s.tensors = {{1, unit_dir()}};
     s.sha = std::string(64, '0');
     run_bad(s, "reject bad glp.content_sha256");
+  }
+  {
+    SynthSpec s;
+    s.has_sha = false;
+    s.tensors = {{1, unit_dir()}};
+    run_bad(s, "reject missing glp.content_sha256");
+  }
+  {
+    SynthSpec s;
+    s.alpha_default = -1.0f;
+    s.tensors = {{1, unit_dir()}};
+    run_bad(s, "reject negative glp.alpha_default");
+  }
+  {
+    SynthSpec s;
+    s.tensors = {{1, unit_dir()}};
+    run_bad(s, "reject NaN alpha_override", std::numeric_limits<float>::quiet_NaN());
   }
   {
     SynthSpec s;

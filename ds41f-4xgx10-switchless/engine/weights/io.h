@@ -105,6 +105,10 @@ inline void pwrite_all(int fd, const void* buf, size_t n, uint64_t off) {
 // most `chunk` bytes. The file must extend to at least align_up(off+n) or end exactly at off+n.
 inline void direct_read(int fd, uint64_t file_size, uint64_t off, uint64_t n, uint8_t* dst, AlignedBuf& scratch,
                         uint64_t chunk = 64ull << 20) {
+  if (off > file_size || n > file_size - off)
+    die("direct_read: range [%llu, +%llu) past file_size %llu", (unsigned long long)off,
+        (unsigned long long)n, (unsigned long long)file_size);
+  chunk = std::max<uint64_t>(align_up(chunk), kAlign);
   while (n) {
     uint64_t a0 = off / kAlign * kAlign;
     uint64_t take = std::min<uint64_t>(n, chunk - (off - a0));
@@ -116,12 +120,15 @@ inline void direct_read(int fd, uint64_t file_size, uint64_t off, uint64_t n, ui
     auto* p = scratch.p;
     uint64_t got = 0;
     while (got < want) {
+      if (a0 + got >= file_size) break;  // EOF: the final partial block is already read
       ssize_t r = ::pread(fd, p + got, want - got, static_cast<off_t>(a0 + got));
       if (r < 0 && errno == EINTR) continue;
       if (r < 0) die("pread O_DIRECT(%llu at %llu): %s", (unsigned long long)(want - got),
                      (unsigned long long)(a0 + got), std::strerror(errno));
       if (r == 0) break;  // EOF inside the final partial block
       got += r;
+      if ((got % kAlign) != 0 && a0 + got < file_size)
+        die("direct_read: unaligned short read at %llu", (unsigned long long)(a0 + got));
     }
     if (got < off - a0 + take) die("short read at %llu", (unsigned long long)off);
     std::memcpy(dst, p + (off - a0), take);

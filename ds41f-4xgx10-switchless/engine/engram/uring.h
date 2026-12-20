@@ -37,6 +37,7 @@ class Uring {
 
   unsigned sq_entries() const { return sq_entries_; }
   unsigned cq_entries() const { return cq_entries_; }
+  unsigned sq_free() const { return sq_entries_ - (local_tail_ - __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE)); }
   bool sq_pending() const { return local_tail_ != __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE); }
 
   void register_files(const int* fds, unsigned n) {
@@ -101,7 +102,11 @@ class Uring {
                              nullptr, 0);
       if (r >= 0) return int(r);
       if (errno == EINTR) continue;
-      if (errno == EAGAIN || errno == EBUSY) return 0;  // completions pending; the caller reaps and retries
+      if (errno == EAGAIN) return 0;  // completions pending; the caller reaps and retries
+      if (errno == EBUSY) {
+        if (!wait_nr) poll();  // flush kernel CQ overflow / task_work before returning
+        return 0;
+      }
       die("io_uring_enter: %s", strerror(errno));
     }
   }

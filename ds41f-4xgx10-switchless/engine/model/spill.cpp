@@ -63,10 +63,12 @@ struct UringChunk {
 
 SpillFile::SpillFile(const std::string& base, size_t bytes, size_t staging, bool reuse) {
   const size_t cut = base.rfind('/');
-  const std::string dir = cut == std::string::npos ? "." : base.substr(0, cut);
+  const std::string dir = cut == std::string::npos ? "." : (cut == 0 ? "/" : base.substr(0, cut));
   mkdirs(dir);
   struct stat ds;
-  if (stat(dir.c_str(), &ds) == 0 && ds.st_uid == getuid() && (ds.st_mode & 077)) chmod(dir.c_str(), 0700);
+  if (stat(dir.c_str(), &ds) == 0 && ds.st_uid == getuid() && (ds.st_mode & 077) && dir != "/" && dir != "/tmp" &&
+      dir != "/var/tmp" && dir != "." && (ds.st_mode & S_ISVTX) == 0)
+    chmod(dir.c_str(), 0700);
   path_ = base + ".spill";
   size_ = bytes / kPoolGrain * kPoolGrain;
   const char* buf_env = std::getenv("DSGB10_SPILL_BUFFERED");
@@ -538,9 +540,9 @@ void SpillFile::writer() {
     } else {
       const Job& j = batch.front();
       io_all(true, fd_, stage_ + j.at, j.n, j.off, path_);
-      if (!direct_) {
-        if (j.last) fdatasync(fd_);  // once per flush batch, not per 3.5 MiB block
-        posix_fadvise(fd_, (off_t)j.off, (off_t)j.n, POSIX_FADV_DONTNEED);
+      if (!direct_ && j.last) {
+        if (fdatasync(fd_) != 0) die("spill: fdatasync %s: %s", path_.c_str(), std::strerror(errno));
+        posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
       }
       if (j.last) {
         float sum_ms = 0, copy_ms = 0;
