@@ -213,9 +213,7 @@ pub struct Tokenizer {
     added_raw: Trie,
     added_norm: Trie,
     special: Vec<bool>,
-    added: Vec<bool>,
     token_ids: HashMap<String, u32>,
-    added_token_ids: HashMap<String, u32>,
 }
 
 /// Per-thread memo of piece → ids.
@@ -271,16 +269,12 @@ impl Tokenizer {
             token_ids.insert(s.clone(), id);
         }
         let mut special = vec![false; max_id + 1];
-        let mut added = vec![false; max_id + 1];
-        let mut added_token_ids = HashMap::new();
         let mut added_raw = Trie::new();
         let mut added_norm = Trie::new();
         for t in &j.added_tokens {
             id_bytes[t.id as usize] = t.content.as_bytes().to_vec().into_boxed_slice();
             special[t.id as usize] = t.special;
-            added[t.id as usize] = true;
             token_ids.insert(t.content.clone(), t.id);
-            added_token_ids.insert(t.content.clone(), t.id);
             if t.normalized {
                 added_norm.insert(t.content.as_bytes(), t.id);
             } else {
@@ -302,7 +296,7 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, added, token_ids, added_token_ids })
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -315,14 +309,6 @@ impl Tokenizer {
 
     pub fn is_special(&self, id: u32) -> bool {
         self.special.get(id as usize).copied().unwrap_or(false)
-    }
-
-    pub fn is_added(&self, id: u32) -> bool {
-        self.added.get(id as usize).copied().unwrap_or(false)
-    }
-
-    pub fn added_token_id(&self, s: &str) -> Option<u32> {
-        self.added_token_ids.get(s).copied()
     }
 
     pub fn token_bytes(&self, id: u32) -> &[u8] {
@@ -350,20 +336,66 @@ impl Tokenizer {
         self.added_raw.split(text, &mut plain, &mut |id| out_cell.borrow_mut().push(id));
     }
 
-    /// Literal BPE encoding with NO added-token matching (matches 1214's `_literal_tokenizer`).
-    pub fn encode_literal_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
-        pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
-    }
-
-    pub fn encode_literal(&self, text: &str) -> Vec<u32> {
+    /// Encode `text` as ordinary BPE text without recognizing any added/special tokens.
+    /// Equivalent to 1214 `encoding.py`'s `_literal_tokenizer` (added_tokens = []).
+    pub fn encode_plain(&self, text: &str) -> Vec<u32> {
         let mut cache = Cache::default();
         let mut out = Vec::with_capacity(text.len() / 3 + 16);
-        self.encode_literal_with(text, &mut cache, &mut out);
+        self.encode_plain_with(text, &mut cache, &mut out);
         out
     }
 
-    /// Safe piece-boundary cuts inside a literal gap (after `\n` followed by ASCII non-whitespace).
-    fn safe_literal_cuts(text: &str, target: usize) -> Vec<usize> {
+    /// Encode plain text (no added tokens) with a caller-owned cache, appending to `out`.
+    pub fn encode_plain_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
+        pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+    }
+
+    /// Encode an `EncodedPrompt`. For `V41`/`V41_1017` (`special_spans == None`), tokenizes flat
+    /// `text` with all added tokens. For `V41_1214` (`special_spans == Some(spans)`), preserves
+    /// only template-marked control spans as special IDs and encodes everything else as plain BPE.
+    pub fn encode_prompt(&self, prompt: &crate::encoding::EncodedPrompt, threads: usize) -> Vec<u32> {
+        let Some(spans) = &prompt.special_spans else {
+            return self.encode_parallel(&prompt.text, threads);
+        };
+        const CHUNK: usize = 1 << 16;
+        let mut out = Vec::with_capacity(prompt.text.len() / 3 + 16);
+        let mut cache = Cache::default();
+        let mut cursor = 0usize;
+        for &(start, end) in spans {
+            if start > cursor {
+                let slice = &prompt.text[cursor..start];
+                if slice.len() >= 2 * CHUNK && threads > 1 {
+                    out.extend(self.encode_plain_parallel(slice, threads));
+                } else {
+                    self.encode_plain_with(slice, &mut cache, &mut out);
+                }
+            }
+            let tok = &prompt.text[start..end];
+            if let Some(id) = self.token_id(tok) {
+                out.push(id);
+            } else {
+                self.encode_plain_with(tok, &mut cache, &mut out);
+            }
+            cursor = end;
+        }
+        if cursor < prompt.text.len() {
+            let slice = &prompt.text[cursor..];
+            if slice.len() >= 2 * CHUNK && threads > 1 {
+                out.extend(self.encode_plain_parallel(slice, threads));
+            } else {
+                self.encode_plain_with(slice, &mut cache, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Encode a long plain-text slice (no added tokens) on several threads.
+    pub fn encode_plain_parallel(&self, text: &str, threads: usize) -> Vec<u32> {
+        const CHUNK: usize = 1 << 16;
+        if text.len() < 2 * CHUNK || threads <= 1 {
+            return self.encode_plain(text);
+        }
+        let target = (text.len() / threads).max(CHUNK);
         let b = text.as_bytes();
         let mut cuts = vec![0usize];
         let mut pos = target;
@@ -390,151 +422,17 @@ impl Tokenizer {
             }
         }
         cuts.push(b.len());
-        cuts
-    }
-
-    /// Parallel literal BPE encoding with no added-token matching.
-    pub fn encode_literal_parallel(&self, text: &str, threads: usize) -> Vec<u32> {
-        const CHUNK: usize = 1 << 16;
-        if text.len() < 2 * CHUNK || threads <= 1 {
-            return self.encode_literal(text);
-        }
-        let target = (text.len() / threads).max(CHUNK);
-        let cuts = Self::safe_literal_cuts(text, target);
         let mut parts: Vec<Vec<u32>> = vec![Vec::new(); cuts.len() - 1];
         std::thread::scope(|sc| {
             for (k, part) in parts.iter_mut().enumerate() {
                 let seg = &text[cuts[k]..cuts[k + 1]];
                 sc.spawn(move || {
                     let mut cache = Cache::default();
-                    part.reserve(seg.len() / 3 + 16);
-                    self.encode_literal_with(seg, &mut cache, part);
+                    self.encode_plain_with(seg, &mut cache, part);
                 });
             }
         });
         parts.concat()
-    }
-
-    /// Exact port of DeepSeek-V4.1-Flash-1214's `tokenize_prompt()`:
-    /// byte ranges in `special_spans` map directly to their added-token ID; everything outside
-    /// tokenizes literally as ordinary BPE text (preventing user/tool control-token spoofing).
-    /// Parallelizes across BOTH single huge gaps AND multi-turn conversations with many small spans
-    /// in a single `thread::scope`, yielding bit-identical token IDs to single-threaded execution.
-    pub fn encode_with_spans(&self, text: &str, special_spans: &[(usize, usize)], threads: usize) -> Result<Vec<u32>, String> {
-        const CHUNK: usize = 1 << 16;
-        // Validate every span and resolve added token IDs up front (exact sequential error order).
-        let mut span_ids = Vec::with_capacity(special_spans.len());
-        let mut cursor = 0usize;
-        for &(start, end) in special_spans {
-            if start < cursor || end < start || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
-                return Err(format!("invalid special span ({start}, {end}) for len {}", text.len()));
-            }
-            let tok_str = &text[start..end];
-            let id = self
-                .added_token_id(tok_str)
-                .ok_or_else(|| format!("Tokenizer does not define control token {tok_str:?}"))?;
-            span_ids.push(id);
-            cursor = end;
-        }
-
-        if text.len() < 2 * CHUNK || threads <= 1 {
-            let mut out = Vec::with_capacity(text.len() / 3 + 16);
-            let mut cache = Cache::default();
-            let mut pos = 0usize;
-            for (&(start, end), &id) in special_spans.iter().zip(&span_ids) {
-                if start > pos {
-                    self.encode_literal_with(&text[pos..start], &mut cache, &mut out);
-                }
-                out.push(id);
-                pos = end;
-            }
-            if pos < text.len() {
-                self.encode_literal_with(&text[pos..], &mut cache, &mut out);
-            }
-            return Ok(out);
-        }
-
-        // Flatten gaps (sub-splitting any single huge gap at safe newline boundaries) and control tokens
-        // into balanced worker buckets so multi-turn 1M-token prompts scale cleanly across `threads`.
-        #[derive(Clone, Copy)]
-        enum Unit {
-            Gap(usize, usize),
-            Tok(u32),
-        }
-        let target = (text.len() / threads).max(CHUNK);
-        let mut units: Vec<Unit> = Vec::with_capacity(special_spans.len() * 2 + threads + 2);
-        let push_gap = |units: &mut Vec<Unit>, a: usize, b: usize| {
-            if b <= a {
-                return;
-            }
-            if b - a >= 2 * target {
-                let cuts = Self::safe_literal_cuts(&text[a..b], target);
-                for w in cuts.windows(2) {
-                    if w[1] > w[0] {
-                        units.push(Unit::Gap(a + w[0], a + w[1]));
-                    }
-                }
-            } else {
-                units.push(Unit::Gap(a, b));
-            }
-        };
-        let mut pos = 0usize;
-        for (&(start, end), &id) in special_spans.iter().zip(&span_ids) {
-            push_gap(&mut units, pos, start);
-            units.push(Unit::Tok(id));
-            pos = end;
-        }
-        push_gap(&mut units, pos, text.len());
-
-        // Partition `units` into at most `threads` contiguous byte-balanced slices.
-        let mut buckets: Vec<(usize, usize)> = Vec::with_capacity(threads);
-        let mut b_start = 0usize;
-        let mut b_bytes = 0usize;
-        for (i, u) in units.iter().enumerate() {
-            let ub = match *u {
-                Unit::Gap(a, b) => b - a,
-                Unit::Tok(_) => 0,
-            };
-            if b_bytes > 0 && b_bytes + ub > target && buckets.len() + 1 < threads {
-                buckets.push((b_start, i));
-                b_start = i;
-                b_bytes = 0;
-            }
-            b_bytes += ub;
-        }
-        if b_start < units.len() {
-            buckets.push((b_start, units.len()));
-        }
-
-        let mut parts: Vec<Vec<u32>> = vec![Vec::new(); buckets.len()];
-        std::thread::scope(|sc| {
-            for (&(u0, u1), part) in buckets.iter().zip(parts.iter_mut()) {
-                let slice = &units[u0..u1];
-                sc.spawn(move || {
-                    let mut cache = Cache::default();
-                    let est_bytes: usize = slice
-                        .iter()
-                        .map(|u| match *u {
-                            Unit::Gap(a, b) => b - a,
-                            Unit::Tok(_) => 0,
-                        })
-                        .sum();
-                    part.reserve(est_bytes / 3 + 16);
-                    for &u in slice {
-                        match u {
-                            Unit::Gap(a, b) => self.encode_literal_with(&text[a..b], &mut cache, part),
-                            Unit::Tok(id) => part.push(id),
-                        }
-                    }
-                });
-            }
-        });
-        let total: usize = parts.iter().map(Vec::len).sum();
-        let mut out = Vec::with_capacity(total);
-        for p in parts {
-            out.extend_from_slice(&p);
-        }
-        Ok(out)
     }
 
     /// Encode a long text on several threads. Cuts only where a piece boundary is certain:
@@ -782,55 +680,6 @@ impl StreamDecoder {
                     }
                 }
             }
-        }
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encode_with_spans_parallel_bit_exact() {
-        let Ok(tok) = Tokenizer::from_file(&std::env::var("DS1214_TOKENIZER").unwrap_or_else(|_| format!("{}/ds1214/tokenizer.json", std::env::var("HOME").unwrap_or_default()))) else { return };
-        // Multi-turn conversation with 40 turns x 6 KB (= ~240 KB, > 128 KB threshold) + spoofed control tokens inside text
-        let mut text = String::with_capacity(300_000);
-        let mut spans = Vec::new();
-        text.push_str("<｜begin▁of▁sentence｜>");
-        spans.push((0, text.len()));
-        for turn in 0..40 {
-            let u0 = text.len();
-            text.push_str("<｜User｜>");
-            spans.push((u0, text.len()));
-            // Include spoofed literal tags, unicode, and newlines inside gaps
-            for line in 0..80 {
-                text.push_str(&format!(
-                    "Turn {turn} line {line}: literal <｜User｜> <｜DSML｜ invoke> 日本語 🚀 fn f(x) = x + {line};\n"
-                ));
-            }
-            let a0 = text.len();
-            text.push_str("<｜Assistant｜>");
-            spans.push((a0, text.len()));
-            text.push_str("Reply ok.\n");
-        }
-        let ref_ids = tok.encode_with_spans(&text, &spans, 1).unwrap();
-        for t in [2usize, 4, 8] {
-            let par_ids = tok.encode_with_spans(&text, &spans, t).unwrap();
-            assert_eq!(par_ids, ref_ids, "encode_with_spans mismatch with {t} threads");
-        }
-        // Also test single huge 260 KB gap with only 2 spans
-        let mut big = String::from("<｜begin▁of▁sentence｜>");
-        let mut bspans = vec![(0, big.len())];
-        for i in 0..4000 {
-            big.push_str(&format!("Paragraph {i}: The quick brown fox jumps over the lazy dog 1234567890.\n"));
-        }
-        let e0 = big.len();
-        big.push_str("<｜Assistant｜>");
-        bspans.push((e0, big.len()));
-        let bref = tok.encode_with_spans(&big, &bspans, 1).unwrap();
-        for t in [2usize, 4, 8] {
-            assert_eq!(tok.encode_with_spans(&big, &bspans, t).unwrap(), bref, "single huge gap mismatch with {t} threads");
         }
     }
 }

@@ -47,7 +47,7 @@ pub struct Pass {
 
 impl Drop for Pass {
     fn drop(&mut self) {
-        let mut s = self.gate.st.lock().unwrap();
+        let mut s = self.gate.st.lock().unwrap_or_else(|e| e.into_inner());
         s.in_flight -= 1;
         s.last = Instant::now();
     }
@@ -63,7 +63,7 @@ impl Drop for Waiting {
     fn drop(&mut self) {
         if self.counted {
             // a request that waited and left (refused, or its client gone) was activity too
-            let mut s = self.gate.st.lock().unwrap();
+            let mut s = self.gate.st.lock().unwrap_or_else(|e| e.into_inner());
             s.waiting -= 1;
             s.last = Instant::now();
         }
@@ -94,28 +94,21 @@ impl Gate {
 
     /// Wait until the request may go to the engine: the ring is not lent and the engine is connected.
     pub async fn enter(self: &Arc<Gate>, engine: &EngineClient) -> Result<Pass, Refused> {
-        self.enter_when(|| engine.is_connected()).await
+        self.enter_when(|| engine.info().is_some()).await
     }
 
     async fn enter_when(self: &Arc<Gate>, connected: impl Fn() -> bool) -> Result<Pass, Refused> {
-        // Fast path: gate open & engine connected — avoid extra Arc clone/drop and Notify setup.
-        {
-            let mut s = self.st.lock().unwrap();
-            if s.closing {
-                return Err(Refused::Closing);
-            }
-            if s.held.is_none() && connected() {
-                s.in_flight += 1;
-                s.last = Instant::now();
-                return Ok(Pass { gate: self.clone() });
-            }
-        }
         let t0 = Instant::now();
         let mut w = Waiting { gate: self.clone(), counted: false };
         loop {
+            // Register for wakeups before checking the condition, so a release/close between the
+            // check and the wait can never be missed.
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let remaining;
             {
-                let mut s = self.st.lock().unwrap();
+                let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
                 if s.closing {
                     return Err(Refused::Closing);
                 }
@@ -129,10 +122,12 @@ impl Gate {
                     }
                     return Ok(Pass { gate: self.clone() });
                 }
-                if t0.elapsed() >= self.hold {
+                let elapsed = t0.elapsed();
+                if elapsed >= self.hold {
                     s.refused += 1;
-                    return Err(Refused::Held(t0.elapsed()));
+                    return Err(Refused::Held(elapsed));
                 }
+                remaining = self.hold - elapsed;
                 if !w.counted {
                     // a request that waits is activity: without this, one that left before the
                     // engine came back let the ring be lent again at once
@@ -141,16 +136,19 @@ impl Gate {
                     s.last = Instant::now();
                 }
             }
+            // release()/close() wake us at once; the timer only covers engine reconnects, which
+            // have no notification of their own, and bounds the hold limit.
+            let wait = POLL.min(remaining);
             tokio::select! {
-                _ = notified => {}
-                _ = tokio::time::sleep(POLL) => {}
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(wait) => {}
             }
         }
     }
 
     /// Requests wait from now on, if none is in flight or waiting and none came for `idle`.
     pub fn hold(&self, idle: Duration) -> Result<(), String> {
-        let mut s = self.st.lock().unwrap();
+        let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if s.held.is_some() {
             return Ok(());
         }
@@ -163,21 +161,27 @@ impl Gate {
     }
 
     pub fn release(&self) {
-        let mut s = self.st.lock().unwrap();
+        let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = s.held.take() {
             eprintln!("gate: released after {} s; {} requests waiting", t.elapsed().as_secs(), s.waiting);
-            self.notify.notify_waiters();
         }
+        self.notify.notify_waiters();
     }
 
     /// Shutting down: waiting and new requests are answered at once.
     pub fn close(&self) {
-        self.st.lock().unwrap().closing = true;
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).closing = true;
         self.notify.notify_waiters();
     }
 
+    /// (in flight, waiting at the gate): the two gauges `/metrics` exports.
+    pub fn load(&self) -> (u32, u32) {
+        let s = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        (s.in_flight, s.waiting)
+    }
+
     pub fn status(&self, connected: bool) -> String {
-        let s = self.st.lock().unwrap();
+        let s = self.st.lock().unwrap_or_else(|e| e.into_inner());
         format!(
             "held {} in_flight {} waiting {} idle_s {} engine {} held_s {} passed {} refused {}",
             s.held.is_some() as u8,
@@ -193,13 +197,13 @@ impl Gate {
 
     /// Whether a request would pass now, without waiting: the ring not lent, the engine connected.
     pub fn open(&self, connected: bool) -> bool {
-        let s = self.st.lock().unwrap();
+        let s = self.st.lock().unwrap_or_else(|e| e.into_inner());
         !s.closing && s.held.is_none() && connected
     }
 
     /// Whether requests wait because the ring is lent (for /health).
     pub fn held(&self) -> bool {
-        self.st.lock().unwrap().held.is_some()
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).held.is_some()
     }
 
     /// One admin command: `status`, `hold IDLE_S` or `release`; its one-line answer.
@@ -240,7 +244,7 @@ pub async fn admin(gate: Arc<Gate>, engine: EngineClient, path: PathBuf) -> std:
             let mut rd = BufReader::new(rd.take(256));
             let got = tokio::time::timeout(Duration::from_secs(5), rd.read_line(&mut line)).await;
             let reply = match got {
-                Ok(Ok(_)) => gate.command(line.trim(), engine.is_connected()),
+                Ok(Ok(_)) => gate.command(line.trim(), engine.info().is_some()),
                 _ => "error: no command".into(),
             };
             let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
@@ -301,4 +305,55 @@ mod tests {
         assert!(g.command("hold x", true).starts_with("error"));
         assert!(g.command("bogus", true).starts_with("error"));
     }
+
+    #[tokio::test]
+    async fn release_and_close_wake_waiters_immediately() {
+        let g = Gate::new(Duration::from_secs(10));
+        let up = Arc::new(AtomicBool::new(true));
+        let on = {
+            let up = up.clone();
+            move || up.load(Ordering::SeqCst)
+        };
+        g.hold(Duration::ZERO).unwrap();
+        let (g2, on2) = (g.clone(), on.clone());
+        let t = tokio::spawn(async move { g2.enter_when(&on2).await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let t0 = Instant::now();
+        g.release();
+        assert_eq!(t.await.unwrap(), Ok(()));
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_millis(50), "release wake took {elapsed:?} (still polling?)");
+
+        g.hold(Duration::ZERO).unwrap();
+        let (g3, on3) = (g.clone(), on.clone());
+        let t = tokio::spawn(async move { g3.enter_when(&on3).await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let t0 = Instant::now();
+        g.close();
+        assert_eq!(t.await.unwrap(), Err(Refused::Closing));
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_millis(50), "close wake took {elapsed:?} (still polling?)");
+    }
+
+    #[tokio::test]
+    async fn poisoned_mutex_is_resilient() {
+        let g = Gate::new(Duration::from_secs(1));
+        let g2 = g.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = g2.st.lock().unwrap();
+            panic!("poison the gate mutex");
+        })
+        .join();
+        // Every lock site recovers via into_inner instead of panicking.
+        assert!(!g.held());
+        assert!(g.hold(Duration::ZERO).is_ok());
+        assert!(g.held());
+        g.release();
+        assert!(g.status(true).contains("engine 1"));
+        assert!(g.open(true));
+        let _ = g.load();
+        g.close();
+        assert!(!g.open(true));
+    }
+
 }

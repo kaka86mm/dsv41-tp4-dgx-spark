@@ -202,6 +202,9 @@ pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: 
         // serialised from the records where they are (no copy of them first), and freed once sent:
         // inline images are megabytes each, and the wait for the encoder is the long part
         let body = EncodeRequest { images: records, max_rows }.to_bytes()?;
+        if body.len() > 256 << 20 {
+            return Err("media request exceeds 256 MiB".into());
+        }
         s.write_all(&(body.len() as u32).to_le_bytes()).await.map_err(|e| e.to_string())?;
         s.write_all(&body).await.map_err(|e| e.to_string())?;
         drop(body);
@@ -236,6 +239,9 @@ pub fn expand(ids: &[u32], rows: &[u32]) -> Result<(Vec<u32>, Vec<u32>), String>
     let n = ids.iter().filter(|&&t| t == IMAGE_TOKEN_ID).count();
     if n != rows.len() {
         return Err(format!("the prompt has {n} image placeholders for {} images", rows.len()));
+    }
+    if rows.iter().any(|&r| r == 0) {
+        return Err("image span with no rows".into());
     }
     let extra: usize = rows.iter().map(|&r| r as usize - 1).sum();
     let mut out = Vec::with_capacity(ids.len() + extra);
@@ -316,6 +322,7 @@ pub(crate) mod tests {
         assert_eq!(st, vec![2, 6]);
         assert!(ids[2..5].iter().all(|&t| t == IMAGE_TOKEN_ID) && ids[5] == 6);
         assert!(expand(&[IMAGE_TOKEN_ID], &[3, 3]).is_err());
+        assert!(expand(&[IMAGE_TOKEN_ID], &[0]).is_err(), "a zero-row span is refused instead of underflowing");
     }
 
     /// A stand-in for tools/vision/vision_encoder.py: answers one request with `reply`, then the rows

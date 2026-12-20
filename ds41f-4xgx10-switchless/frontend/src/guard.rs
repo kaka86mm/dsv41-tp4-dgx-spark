@@ -5,20 +5,16 @@
 pub struct StopMatcher {
     stops: Vec<String>,
     buf: String,
+    matched: Option<String>,
 }
 
 impl StopMatcher {
     pub fn new(stops: Vec<String>) -> Self {
-        StopMatcher { stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), buf: String::new() }
-    }
-
-    /// Zero-allocation fast path when no stop strings are configured; borrows `s` directly.
-    pub fn push_cow<'a>(&mut self, s: &'a str) -> (std::borrow::Cow<'a, str>, bool) {
-        if self.stops.is_empty() {
-            return (std::borrow::Cow::Borrowed(s), false);
+        StopMatcher {
+            stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
+            buf: String::new(),
+            matched: None,
         }
-        let (out, hit) = self.push(s);
-        (std::borrow::Cow::Owned(out), hit)
     }
 
     /// Text that can be passed on, and whether a stop string ended it.
@@ -27,7 +23,20 @@ impl StopMatcher {
             return (s.to_string(), false);
         }
         self.buf.push_str(s);
-        if let Some(p) = self.stops.iter().filter_map(|st| self.buf.find(st.as_str())).min() {
+        let mut hit: Option<(usize, &str)> = None;
+        for st in &self.stops {
+            if let Some(p) = self.buf.find(st.as_str()) {
+                let better = match hit {
+                    None => true,
+                    Some((bp, bs)) => p < bp || (p == bp && st.len() > bs.len()),
+                };
+                if better {
+                    hit = Some((p, st.as_str()));
+                }
+            }
+        }
+        if let Some((p, st)) = hit {
+            self.matched = Some(st.to_string());
             let out = self.buf[..p].to_string();
             self.buf.clear();
             return (out, true);
@@ -46,6 +55,11 @@ impl StopMatcher {
         let out = self.buf[..n].to_string();
         self.buf.drain(..n);
         (out, false)
+    }
+
+    /// The stop string that ended the stream, once one has matched.
+    pub fn matched(&self) -> Option<&str> {
+        self.matched.as_deref()
     }
 
     /// End of the stream: the held-back tail is ordinary text after all.
@@ -102,35 +116,21 @@ impl LoopGuard {
             }
         }
         if self.ngram > 0 && self.repeats > 0 {
-            let last = ids[n - 1];
             let max_p = self.ngram_max.max(self.ngram).min(n / self.repeats);
             for period in self.ngram..=max_p {
-                if ids[n - 1 - period] != last {
-                    continue;
-                }
                 let unit = &ids[n - period..];
                 if (1..self.repeats).all(|r| &ids[n - (r + 1) * period..n - r * period] == unit) {
                     return Some(n - (self.repeats - 1) * period);
                 }
             }
         }
-        if self.line_repeats > 0 && self.line_min > 0 && !tail_text.is_empty() {
-            let mut it = tail_text
-                .rsplit(is_line_break)
-                .map(|l| l.trim_end_matches(py_space))
-                .filter(|l| !l.trim_matches(py_space).is_empty());
-            if let Some(last) = it.next() {
-                if last.len() >= self.line_min && last.chars().count() >= self.line_min {
-                    let mut count = 1usize;
-                    while count < self.line_repeats {
-                        match it.next() {
-                            Some(l) if l == last => count += 1,
-                            _ => break,
-                        }
-                    }
-                    if count == self.line_repeats {
-                        return Some(n);
-                    }
+        if self.line_repeats > 0 && self.line_min > 0 {
+            let lines: Vec<&str> =
+                tail_text.split(is_line_break).filter(|l| !l.trim_matches(py_space).is_empty()).map(|l| l.trim_end_matches(py_space)).collect();
+            if lines.len() >= self.line_repeats {
+                let last = lines[lines.len() - 1];
+                if last.chars().count() >= self.line_min && lines[lines.len() - self.line_repeats..].iter().all(|l| *l == last) {
+                    return Some(n);
                 }
             }
         }
@@ -167,4 +167,29 @@ mod tests {
         assert_eq!(g.check(&[1, 2, 3], &text), Some(3));
         assert_eq!(g.check(&[1, 2, 3], &"short\n".repeat(8)), None);
     }
+
+    #[test]
+    fn matched_reports_earliest_stop_and_longest_on_tie() {
+        let mut m = StopMatcher::new(vec!["WORLD".into(), "HELLO".into()]);
+        assert_eq!(m.matched(), None);
+        let (out, stopped) = m.push("hi HELLO x WORLD");
+        assert!(stopped);
+        assert_eq!(out, "hi ");
+        assert_eq!(m.matched(), Some("HELLO"), "earliest in buffer, not first in list");
+
+        let mut m = StopMatcher::new(vec!["AB".into(), "ABC".into(), "STOP".into()]);
+        let (out, stopped) = m.push("xABC");
+        assert!(stopped);
+        assert_eq!(out, "x");
+        assert_eq!(m.matched(), Some("ABC"), "longest on a tie");
+
+        let mut m = StopMatcher::new(vec!["STOP".into()]);
+        let (a, s1) = m.push("no stop here");
+        assert_eq!((a.as_str(), s1, m.matched()), ("no stop here", false, None));
+        let (b, s2) = m.push(" then ST");
+        assert_eq!((b.as_str(), s2, m.matched()), (" then ", false, None));
+        let (c, s3) = m.push("OP!");
+        assert_eq!((c.as_str(), s3, m.matched()), ("", true, Some("STOP")));
+    }
+
 }
