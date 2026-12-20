@@ -44,6 +44,12 @@ def req_sse(path, body, headers=None, timeout=120):
     return events
 
 
+def list_models():
+    st, _, txt = req_raw("GET", "/v1/models")
+    assert st == 200, (st, txt)
+    return [x["id"] for x in json.loads(txt).get("data", [])]
+
+
 def test_cors_and_errors():
     # 1. CORS preflight echoes x-stainless-* and sets Max-Age
     st, hdrs, _ = req_raw(
@@ -270,12 +276,15 @@ def test_responses_codex():
     assert st3 == 400, st3
     print(f"[PASS] Responses previous_response_id: recalled ZEBRA-7749, unknown id -> 400")
 
-    # 3. GLP model still works on /v1/responses
-    st4, _, t4 = req_raw("POST", "/v1/responses", {
-        "model": M_GLP, "max_output_tokens": 24, "temperature": 0.0, "input": "Reply with: GLP_RESP_OK",
-    })
-    assert st4 == 200 and json.loads(t4)["model"] == M_GLP, (st4, t4)
-    print(f"[PASS] Responses GLP model echo verified: {M_GLP}")
+    # 3. GLP model still works on /v1/responses (when GLP is armed)
+    if M_GLP in list_models():
+        st4, _, t4 = req_raw("POST", "/v1/responses", {
+            "model": M_GLP, "max_output_tokens": 24, "temperature": 0.0, "input": "Reply with: GLP_RESP_OK",
+        })
+        assert st4 == 200 and json.loads(t4)["model"] == M_GLP, (st4, t4)
+        print(f"[PASS] Responses GLP model echo verified: {M_GLP}")
+    else:
+        print(f"[SKIP] Responses GLP model not armed ({M_GLP}); set GLP_FILE to enable")
 
 
 if __name__ == "__main__":

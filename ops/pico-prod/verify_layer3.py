@@ -16,6 +16,13 @@ import time
 import urllib.request
 
 BASE = "http://127.0.0.1:8000"
+M_BASE = "deepseek-v4.1-flash"
+M_GLP = "deepseek-v4.1-flash-weightless"
+
+
+def list_models(timeout=30):
+    with urllib.request.urlopen(f"{BASE}/v1/models", timeout=timeout) as r:
+        return [x["id"] for x in json.loads(r.read().decode()).get("data", [])]
 
 
 def metrics_running():
@@ -213,9 +220,10 @@ def test_cold_prefill_74k_needle(mode_tag):
     assert needle_ok, f"74K needle missed! expected={needle!r} got={ans!r}"
 
 
-def test_c1_and_concurrency(mode_tag):
-    """Benchmark C1 thinkOFF (base & GLP), C16, and C64."""
-    for m in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-weightless"):
+def test_c1_and_concurrency(mode_tag, has_glp=True):
+    """Benchmark C1 thinkOFF (base & optional GLP), C16, and C64."""
+    models = (M_BASE, M_GLP) if has_glp else (M_BASE,)
+    for m in models:
         bg = metrics_running()
         r1, dt1 = post({
             "model": m,
@@ -248,10 +256,14 @@ def test_c1_and_concurrency(mode_tag):
 
 def main():
     mode_tag = (sys.argv[1] if len(sys.argv) > 1 else "LOSSLESS").upper()
-    test_glp_prefill_batch(mode_tag)
+    has_glp = M_GLP in list_models()
+    if has_glp:
+        test_glp_prefill_batch(mode_tag)
+    else:
+        print(f"[{mode_tag}] [SKIP] GLP_BATCH_PREFILL ({M_GLP} not armed)")
     test_engram_cross_user_isolation(mode_tag)
     test_cold_prefill_74k_needle(mode_tag)
-    test_c1_and_concurrency(mode_tag)
+    test_c1_and_concurrency(mode_tag, has_glp=has_glp)
     print(f"[{mode_tag}] ALL LAYER 3 LIVE CHECKS PASSED")
 
 

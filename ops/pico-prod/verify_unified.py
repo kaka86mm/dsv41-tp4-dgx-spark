@@ -31,11 +31,13 @@ def get_json(path, timeout=30):
 def check_models():
     m = get_json("/v1/models")
     ids = [x["id"] for x in m["data"]]
-    assert ids == [M_BASE, M_GLP], f"unexpected /v1/models: {ids}"
+    assert ids in ([M_BASE, M_GLP], [M_BASE]), f"unexpected /v1/models: {ids}"
     for mid in ids:
         d = get_json(f"/v1/models/{mid}")
         assert d["id"] == mid, f"bad /v1/models/{mid}: {d}"
-    print(f"[PASS] /v1/models -> {ids}")
+    has_glp = M_GLP in ids
+    print(f"[PASS] /v1/models -> {ids} (glp_armed={has_glp})")
+    return has_glp
 
 
 def check_glp_behavior_and_isolation():
@@ -129,9 +131,14 @@ def check_glp_behavior_and_isolation():
     assert glp_matches == 8, f"GLP request drifted in mixed batch! {glp_matches}/8"
 
 
-def bench_perf():
-    # 1. C1 thinkOFF (256 tokens, base & GLP)
-    for label, model in [("C1_thinkOFF_base", M_BASE), ("C1_thinkOFF_glp", M_GLP)]:
+def bench_perf(has_glp=True):
+    # 1. C1 thinkOFF (256 tokens, base & optional GLP)
+    c1_targets = [("C1_thinkOFF_base", M_BASE)]
+    if has_glp:
+        c1_targets.append(("C1_thinkOFF_glp", M_GLP))
+    else:
+        print(f"[SKIP] C1_thinkOFF_glp ({M_GLP} not armed)")
+    for label, model in c1_targets:
         r, dt = post_json("/v1/chat/completions", {
             "model": model, "temperature": 0.0, "max_tokens": 256,
             "chat_template_kwargs": {"thinking": False},
@@ -206,9 +213,12 @@ def bench_perf():
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
-    check_models()
+    has_glp = check_models()
     if mode in ("all", "glp"):
-        check_glp_behavior_and_isolation()
+        if has_glp:
+            check_glp_behavior_and_isolation()
+        else:
+            print(f"[SKIP] GLP behavior & isolation checks ({M_GLP} not armed)")
     if mode in ("all", "perf"):
-        bench_perf()
+        bench_perf(has_glp=has_glp)
     print("=== ALL CHECKS PASSED ===")

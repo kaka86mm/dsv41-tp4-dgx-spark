@@ -3,7 +3,9 @@ set -euo pipefail
 
 ACTION="${1:-status}"
 PROD_DIR="${PROD_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
-ENGINE_DIR="${ENGINE_DIR:-$(cd "$PROD_DIR/../../ds41f-4xgx10-switchless/engine" && pwd)}"
+REPO_ROOT="${REPO_ROOT:-$(cd "$PROD_DIR/../.." && pwd)}"
+ENGINE_DIR="${ENGINE_DIR:-$REPO_ROOT/ds41f-4xgx10-switchless/engine}"
+FRONT_DIR="${FRONT_DIR:-$REPO_ROOT/ds41f-4xgx10-switchless/frontend}"
 _CONF_MODE="$(tr -d '[:space:]' < "$PROD_DIR/mode.conf" 2>/dev/null || true)"
 MODE="${DSGB10_MODE:-${_CONF_MODE:-lossless}}"
 export CKPT="${CKPT:-$HOME/models/DeepSeek-V4.1-Flash-1214}"
@@ -16,15 +18,34 @@ DEFAULT_MAX_TOKENS="${DEFAULT_MAX_TOKENS:-16384}"
 SLOTS="${SLOTS:-224}"
 BIG_SLOTS="${BIG_SLOTS:-1}"
 DISK_GIB="${DISK_GIB:-128}"
+DSGB10_RING_DIRECT="${DSGB10_RING_DIRECT:-3}"
 
 export FLEET="${FLEET:-$HOME/dsgb10/fleet.conf}"
 export DSGB10_HOME="${DSGB10_HOME:-$HOME/dsgb10/pico-prod-service}"
+# Security note: defaults to loopback (127.0.0.1) with auth disabled.
+# If binding a LAN/public interface via DSGB10_ADDR, set DSGB10_KEY_FILE to a mode-600 API key file.
 export DSGB10_KEY_FILE="${DSGB10_KEY_FILE:-none}"
 export DSGB10_ADDR="${DSGB10_ADDR:-127.0.0.1}"
 export DSGB10_PORT="${DSGB10_PORT:-8000}"
 export DSGB10_PROD=1
-export DSGB10_BIN="${DSGB10_BIN:-$PROD_DIR/bin/dsgb10_rank}"
-export DSGB10_FRONT_BIN="${DSGB10_FRONT_BIN:-$PROD_DIR/bin/dsfront}"
+if [ -z "${DSGB10_BIN:-}" ]; then
+  if [ -x "$PROD_DIR/bin/dsgb10_rank" ]; then
+    DSGB10_BIN="$PROD_DIR/bin/dsgb10_rank"
+  elif [ -x "$ENGINE_DIR/build-cu135-full/server/dsgb10_rank" ]; then
+    DSGB10_BIN="$ENGINE_DIR/build-cu135-full/server/dsgb10_rank"
+  else
+    DSGB10_BIN="$ENGINE_DIR/build/server/dsgb10_rank"
+  fi
+fi
+export DSGB10_BIN
+if [ -z "${DSGB10_FRONT_BIN:-}" ]; then
+  if [ -x "$PROD_DIR/bin/dsfront" ]; then
+    DSGB10_FRONT_BIN="$PROD_DIR/bin/dsfront"
+  else
+    DSGB10_FRONT_BIN="$FRONT_DIR/target/release/dsfront"
+  fi
+fi
+export DSGB10_FRONT_BIN
 export MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-98}"
 export DSGB10_KEEP_GIB="${DSGB10_KEEP_GIB:-4}"
 export DSGB10_STORE_RAM_GIB="${DSGB10_STORE_RAM_GIB:-5}"
@@ -42,17 +63,32 @@ if [ -n "$GLP_FILE" ] && [ "$GLP_FILE" != "none" ] && [ -f "$GLP_FILE" ]; then
   GLP_FRONT_ARG="--glp-model-name ${GLP_MODEL_NAME}"
 fi
 
+if [ -z "${CF_MLP_FILE:-}" ]; then
+  if [ -f "$HOME/dsgb10/cfmlp_1214_w1g.bin" ]; then
+    CF_MLP_FILE="$HOME/dsgb10/cfmlp_1214_w1g.bin"
+  elif [ -f "$REPO_ROOT/cfmlp_1214_w1g.bin" ]; then
+    CF_MLP_FILE="$REPO_ROOT/cfmlp_1214_w1g.bin"
+  elif [ -f "$REPO_ROOT/cfmlp_wave12.bin" ]; then
+    CF_MLP_FILE="$REPO_ROOT/cfmlp_wave12.bin"
+  else
+    CF_MLP_FILE="none"
+  fi
+fi
+CF_MLP_ARGS=""
+if [ -n "$CF_MLP_FILE" ] && [ "$CF_MLP_FILE" != "none" ] && [ -f "$CF_MLP_FILE" ]; then
+  CF_MLP_ARGS="--setenv DSGB10_CF_MLP=${CF_MLP_FILE} --setenv DSGB10_CF_ALPHA=1.0 --setenv DSGB10_CF_MLP_BATCH=1 --setenv DSGB10_GCOUPLE_CF=0.835,-0.044 --setenv DSGB10_GCOUPLE_CFB=1.0,0.0 --setenv DSGB10_CF_TAIL=0.355,0.473"
+fi
+
 COMMON_ENGINE_ARGS="--max-ctx 1048576 --slots ${SLOTS} --big-slots ${BIG_SLOTS} --disk-gib ${DISK_GIB} --keep-days 14 --prefill-rows 16384 ${GLP_ENGINE_ARG} \
   --setenv DSGB10_BUDGET=1 --setenv DSGB10_END_EARLY=1 \
   --setenv DSGB10_SPILL_URING=1 --setenv DSGB10_PARTIAL_UNSPILL=1 \
-  --setenv DSGB10_RING_CUT=8192 --setenv DSGB10_RING_RQP=2 --setenv DSGB10_RING_RO=1 --setenv DSGB10_RING_NSLICE_AX=16 --setenv DSGB10_RING_NSLICE_RS=4 --setenv DSGB10_RING_RSLACK=2 --setenv DSGB10_RING_PIPE=1 --setenv DSGB10_RING_DIRECT=3 --setenv DSGB10_RING_RSBAL=1 \
+  --setenv DSGB10_RING_CUT=8192 --setenv DSGB10_RING_RQP=2 --setenv DSGB10_RING_RO=1 --setenv DSGB10_RING_NSLICE_AX=16 --setenv DSGB10_RING_NSLICE_RS=4 --setenv DSGB10_RING_RSLACK=2 --setenv DSGB10_RING_PIPE=1 --setenv DSGB10_RING_DIRECT=${DSGB10_RING_DIRECT} --setenv DSGB10_RING_RSBAL=1 \
   --setenv DSGB10_SPEC_FUSE_AG=1 --setenv DSGB10_SPEC_FUSE_HC=1 \
   --setenv DSGB10_DRAFT_SC=1 --setenv DSGB10_PLD=12 \
   --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_MAXB=7 \
   --setenv DSGB10_DRAFT_WIDE_ND=64:5,176:4,224:3 --setenv DSGB10_DRAFT_AR_BULK=16 --setenv DSGB10_DRAFT_WIDE_SH_SIDE=1 \
   --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1 \
-  --setenv DSGB10_CF_MLP=$HOME/dsgb10/cfmlp_1214_w1g.bin --setenv DSGB10_CF_ALPHA=1.0 --setenv DSGB10_CF_MLP_BATCH=1 \
-  --setenv DSGB10_GCOUPLE_CF=0.835,-0.044 --setenv DSGB10_GCOUPLE_CFB=1.0,0.0 --setenv DSGB10_CF_TAIL=0.355,0.473 \
+  ${CF_MLP_ARGS} \
   --setenv DSGB10_CERT=2 --setenv DSGB10_WIDE_CERT=1 --setenv DSGB10_BATCH_CERT=4 --setenv DSGB10_CERT_2T_128=1 \
   --setenv DSGB10_ATTN_SPLITS_AUTO=1 \
   --setenv DSGB10_WIDE=896 --setenv DSGB10_WIDE_THRESH=0.08 \

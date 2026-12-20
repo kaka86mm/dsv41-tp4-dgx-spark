@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <img alt="Release" src="https://img.shields.io/github/v/release/kaka86mm/dsv41-tp4-dgx-spark?style=flat-square&label=release&labelColor=0f172a&color=10b981"/>
   <img alt="Model" src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-0f172a?style=flat-square&labelColor=0f172a&color=a78bfa"/>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&labelColor=0f172a"/>
   <img alt="Prefill" src="https://img.shields.io/badge/84K%20%E5%86%B7%E9%A2%84%E5%A1%AB-16,390%20tok%2Fs%20(100%25%20Pure--FP8)-2563eb?style=flat-square&labelColor=0f172a"/>
@@ -82,7 +83,22 @@
 
 ---
 
+## 仓库目录结构
+
+| 路径 | 用途 |
+|---|---|
+| `ops/pico-prod/` | **主生产启停与验收套件**（`pico-ctl.sh`、`serve-prod.sh`、`verify_*.py`）：默认适配 `DeepSeek-V4.1-Flash-1214`（CUDA 13.5 Full-LTO、224 槽位、端口 `8000`、`lossless`/`speed` 原子切换、可选 GLP-40）。若部署旧版 `1017` 权重，设置 `DSGB10_ENCODING=1017`。 |
+| `ds41f-4xgx10-switchless/engine/` | 加固版 C++/CUDA `sm_121a` TP4 推理引擎（`dsgb10_rank`）与 GPU 单测。 |
+| `ds41f-4xgx10-switchless/frontend/` | 加固版四协议 Rust 前端（`dsfront`，`172/172` 单测）。 |
+| `networking/` | ConnectX-7 硬件 ASIC Hairpin 套件（`cx7_tx_tag.c`、`generate-hairpin-conf.sh`、`setup-nic-hairpin.sh`、`cx7-hairpin.service`、`cx7-tx-tag.service`）。 |
+| `cfmlp_1214_w1g.bin` | 面向 `1214` 校准的单流投机置信度 MLP 表（`5.5 KB`，`pico-ctl.sh` 启动前自动同步至 4 机）。 |
+| `build.sh`、`start.sh`、`prepare-weights.sh`、`.env.example` | 保留的上游 Bonelli 根目录脚本（面向旧版 `1017` / 端口 `8888` / `126` 槽）；权重转换可使用 `prepare-weights.sh`，日常服务请统一使用 `ops/pico-prod/`。 |
+
+---
+
 ## 快速部署（4× NVIDIA DGX Spark）
+
+### 1. 编译引擎、前端与 CX-7 标记器
 
 ```bash
 # 1. 编译 CUDA 13.5 Full-LTO 引擎
@@ -95,20 +111,61 @@ cd ../frontend && cargo build --release
 
 # 3. 编译 ConnectX-7 硬件 Hairpin 标记器
 cd ../../networking && gcc -O2 -Wall -Wextra -o cx7_tx_tag cx7_tx_tag.c -libverbs -lmlx5
+```
 
-# 4. 配置 4 机硬件 ASIC Hairpin（每节点）
-sudo ./networking/generate-hairpin-conf.sh
-sudo ./networking/setup-nic-hairpin.sh up-net
-sudo ./networking/setup-nic-hairpin.sh verify
+### 2. 配置 4 机 ConnectX-7 硬件 ASIC Hairpin
 
-# 5. 将 dsgb10_rank / dsfront 放入 ops/pico-prod/bin/ 后启停与切模
+先将 `fleet.conf.example` 复制到 `$HOME/dsgb10/fleet.conf` 并填入 4 机 SSH 与环网 IP，随后将 Hairpin 套件安装至每台节点的 `/opt/dsgb10-hairpin/` 并启用双 systemd 服务（支持重启持久化及 `service.sh` 启动前自动自愈）：
+
+```bash
+# 在 rank 0 自动发现 4 机网卡 MAC / IP 并生成 hairpin.conf
+bash networking/generate-hairpin-conf.sh "$HOME/dsgb10/fleet.conf" networking/hairpin.conf
+
+# 在全部 4 台节点分别执行（先将 networking/{setup-nic-hairpin.sh,hairpin.conf,cx7_tx_tag,cx7-hairpin.service,cx7-tx-tag.service} 分发至各节点）：
+sudo install -d -m 755 /opt/dsgb10-hairpin
+sudo install -m 755 networking/setup-nic-hairpin.sh networking/cx7_tx_tag /opt/dsgb10-hairpin/
+sudo install -m 644 networking/hairpin.conf /opt/dsgb10-hairpin/
+sudo install -m 644 networking/cx7-hairpin.service networking/cx7-tx-tag.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cx7-hairpin.service cx7-tx-tag.service
+sudo /opt/dsgb10-hairpin/setup-nic-hairpin.sh verify
+```
+
+> **不启用硬件 Hairpin 的降级模式**：若需先在普通两跳中继环（或带交换机的 RoCEv2 网络）上运行，启动时传入 `DSGB10_RING_DIRECT=0`（交换机集群用 `DSGB10_RING_DIRECT=2`）。若需无 systemd 的单次测试，可执行 `sudo /opt/dsgb10-hairpin/setup-nic-hairpin.sh up`。
+
+### 3. 启动与模式切换（`ops/pico-prod/`）
+
+`serve-prod.sh` 会自动探测 `build-cu135-full/server/dsgb10_rank`、`frontend/target/release/dsfront` 及随仓库附带的 `cfmlp_1214_w1g.bin`（也支持放置到 `ops/pico-prod/bin/` 或通过 `DSGB10_BIN` / `DSGB10_FRONT_BIN` / `CF_MLP_FILE` / `CKPT` / `GLP_FILE` / `DSGB10_ENCODING` 覆盖）；`pico-ctl.sh` 启动前会自动将 `cfmlp_1214_w1g.bin` 同步至 4 机 `$HOME/dsgb10/cfmlp_1214_w1g.bin`（若启用 GLP-40，需确保 4 机同路径均有该 `.gguf` 文件，或设 `GLP_FILE=none` 单模型运行）。
+
+```bash
 ./ops/pico-prod/pico-ctl.sh start              # 默认 lossless（100% Pure-FP8 + GLP-40）
+./ops/pico-prod/pico-ctl.sh status
 ./ops/pico-prod/pico-ctl.sh switch speed       # 一键切换至 speed 极速模式
 ./ops/pico-prod/pico-ctl.sh switch lossless    # 一键切回 lossless 模式
 
-# 6. 现网验收
+# 示例：关闭 GLP 且不启用 CX-7 硬件 Hairpin
+GLP_FILE=none DSGB10_RING_DIRECT=0 ./ops/pico-prod/pico-ctl.sh start
+```
+
+> **安全提示**：`serve-prod.sh` 默认仅监听本地回环（`DSGB10_ADDR=127.0.0.1`）且不启用鉴权（`DSGB10_KEY_FILE=none`，适合本机或经带鉴权的 LiteLLM/反向代理接入）。**若需对外网或局域网暴露端口（如 `DSGB10_ADDR=0.0.0.0`），请务必创建 `chmod 600` 密钥文件并设置 `DSGB10_KEY_FILE=/path/to/api.key`。**
+
+### 4. 现网验收与单元测试
+
+验收脚本会自动查询 `/v1/models`，在 `GLP_FILE=none` 模式下自动跳过 GLP 专项检查：
+
+```bash
+# 现网 4 机端到端验收
 python3 ops/pico-prod/verify_api_hardening.py
 python3 ops/pico-prod/verify_layer3.py lossless
+
+# Rust 前端单元测试（172 项，无 GPU 主机亦可运行）
+(cd ds41f-4xgx10-switchless/frontend && cargo test --lib)
+
+# GPU 算子与运行时单元测试（GB10 sm_121a 节点执行）
+cd ds41f-4xgx10-switchless/engine
+cmake --build build-cu135-full --target test_pure_fp8_port test_decode_moe_port test_pattn test_glp spec_batch_test spill_test -j16
+./build-cu135-full/kernels/test_pure_fp8_port && ./build-cu135-full/kernels/test_decode_moe_port && ./build-cu135-full/kernels/test_pattn
+./build-cu135-full/model/test_glp && ./build-cu135-full/model/spec_batch_test && ./build-cu135-full/model/spill_test
 ```
 
 ---

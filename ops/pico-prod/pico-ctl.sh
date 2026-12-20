@@ -45,9 +45,36 @@ tune_nodes() {
   return "$rc"
 }
 
+sync_cfmlp() {
+  [ "${CF_MLP_FILE:-}" = "none" ] && return 0
+  local repo_root dst src h qdst qdir
+  repo_root="$(cd "$PROD_DIR/../.." && pwd)"
+  dst="${CF_MLP_FILE:-$HOME/dsgb10/cfmlp_1214_w1g.bin}"
+  src="$dst"
+  if [ ! -f "$src" ]; then
+    if [ -z "${CF_MLP_FILE:-}" ] && [ -f "$repo_root/cfmlp_1214_w1g.bin" ]; then
+      mkdir -p "$(dirname "$dst")"
+      cp -f "$repo_root/cfmlp_1214_w1g.bin" "$dst"
+      src="$dst"
+    else
+      return 0
+    fi
+  fi
+  printf -v qdst '%q' "$dst"
+  printf -v qdir '%q' "$(dirname "$dst")"
+  for h in "${WORKERS[@]}"; do
+    if ! ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$h" "test -f $qdst" 2>/dev/null; then
+      ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "$h" "mkdir -p $qdir" 2>/dev/null &&
+        scp -q -o BatchMode=yes -o ConnectTimeout=10 "$src" "$h:$dst" ||
+        echo "WARNING: could not sync $dst to $h (ensure all 4 ranks have the same CF_MLP_FILE or set CF_MLP_FILE=none)" >&2
+    fi
+  done
+}
+
 case "$ACTION" in
   start)
     wait_workers
+    sync_cfmlp
     tune_nodes || echo "WARNING: tune_nodes had failures; continuing" >&2
     "$PROD_DIR/serve-prod.sh" start
     ;;
@@ -65,6 +92,7 @@ case "$ACTION" in
     fi
     sleep 2
     wait_workers
+    sync_cfmlp
     tune_nodes || echo "WARNING: tune_nodes had failures; continuing" >&2
     "$PROD_DIR/serve-prod.sh" start
     ;;
@@ -92,6 +120,7 @@ case "$ACTION" in
     fi
     "$PROD_DIR/serve-prod.sh" forget || true
     sleep 2
+    sync_cfmlp
     tune_nodes || echo "WARNING: tune_nodes had failures; continuing" >&2
     printf '%s\n' "$TARGET" > "$PROD_DIR/mode.conf.tmp"
     mv -f "$PROD_DIR/mode.conf.tmp" "$PROD_DIR/mode.conf"
