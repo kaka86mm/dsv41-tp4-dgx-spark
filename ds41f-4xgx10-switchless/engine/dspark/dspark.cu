@@ -1590,6 +1590,7 @@ struct Draft::Buf {
   int* bidx;
   void* bmoe_ws;
   void* bpws;  // wide64: moe_prefill's workspace (the wide pass)
+  cudaStream_t sh_side = nullptr;  // DSGB10_DRAFT_WIDE_SH_SIDE: side stream for the shared expert (created before capture)
   Cand *bcta, *bcand, *bgcand;
   unsigned* bcounter;
   CfStat* bcf_cta;
@@ -1739,6 +1740,11 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
       std::fprintf(stderr, "dspark: block rows %d (one session, DSGB10_DRAFT_MAX), %d (batch passes, DSGB10_DRAFT_MAXB; %d entries a narrow pass)\n",
                    got[0], got[1], batch_ents());
   }
+  if (const char* e = getenv("DSGB10_DRAFT_WIDE_SH_SIDE"); e && *e && atoi(e) != 0) {
+    // Created here, never lazily in draft_batch_wide: the stream must exist before any CUDA graph capture of the pass.
+    CUDA_CHECK(cudaStreamCreateWithFlags(&b.sh_side, cudaStreamNonBlocking));
+    if (rank_ == 0) std::fprintf(stderr, "dspark: rank 0: DSGB10_DRAFT_WIDE_SH_SIDE=1 (shared expert on a side stream)\n");
+  }
   b.cur_nd1 = draft_rows();
   b.cur_ndb = draft_rows_batch();
   if (const char* v = getenv("DSPARK_VROWS")) {  // EXPERIMENT, bench only
@@ -1752,6 +1758,7 @@ Draft::~Draft() {
   cudaFree(b_->arena);
   cudaFree(b_->probe_arena);
   cudaFree(b_->batch_arena);
+  if (b_->sh_side) cudaStreamDestroy(b_->sh_side);
   delete b_;
 }
 
@@ -2427,8 +2434,10 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                       bf(b.bpart) + (size_t)r0 * kDim, cob, s);
       }
     }
-    comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
-    attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    if (!comm_->all_reduce_hc(b.bpart, false, R, b.bxa, b.bpost, b.bcomb, b.bxb, s)) {
+      comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
+      attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    }
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
     if (!w.gate_all) die("dspark::Draft: the wide pass needs the whole router (gate_all)");
     if (w.gate_fp8) {
@@ -2460,13 +2469,22 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     static const int wide_moe_bm_cfg = [] {
       const char* e = std::getenv("DSGB10_WIDE_MOE_BM");
       if (!e || !*e) return 64;
-      if (std::strcmp(e, "auto") == 0) return -1;
+      if (std::strcmp(e, "auto") == 0 || std::strcmp(e, "auto32") == 0) return -1;
       int v = std::atoi(e);
       return (v == 16 || v == 32 || v == -1) ? v : 64;
     }();
     dsk::MoePCfg dsh;
     // DSpark has E=128, topK=3: at R=480 avg rows/expert = 11.25 (99.99% <= 32), so tile_rows=32 up to R<=640 avoids 2x wasted MMA padding.
     dsh.tile_rows = wide_moe_bm_cfg < 0 ? (R <= 160 ? 16 : R <= 640 ? 32 : 64) : wide_moe_bm_cfg;
+    // DSGB10_DRAFT_WIDE_SH_SIDE=1: the shared expert runs on its own stream beside the routed experts (fork-join
+    // events inside moe_prefill, legal in graph capture because sh_side was created in the constructor).
+    if (b.sh_side) dsh.side = b.sh_side;
+    // DSGB10_DRAFT_WIDE_OPT=1: let DSGB10_WIDE_OPT's wide decode MoE kernels accelerate this pass too.
+    static const bool draft_wide_opt = [] {
+      const char* e = std::getenv("DSGB10_DRAFT_WIDE_OPT");
+      return e && atoi(e) != 0;
+    }();
+    if (draft_wide_opt) dsh.decode_wide = true;
     if (w.moe.sh_w1_4 && w.moe.sh_w3_4 && w.moe.sh_w2_4) {
       uint8_t* s4q = reinterpret_cast<uint8_t*>(b.bqb);  // free during FFN: [kWideRows][8192] bf16 >= R * 2720 B
       uint8_t* s4s = s4q + (((size_t)R * (kDim / 2) + 255) & ~(size_t)255);
@@ -2475,8 +2493,10 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
       dsh.sh_xs4 = s4s;
     }
     dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s, dsh);
-    comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
-    attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+    if (!comm_->all_reduce_hc(b.bymoe, true, R, b.bxb, b.bpost, b.bcomb, b.bxa, s)) {
+      comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
+      attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+    }
   }
   draft_batch_head(p, R, ndb, s);
 }

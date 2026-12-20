@@ -1,5 +1,6 @@
 // GPU 0-ULP verification of the tu95 decode MoE port into pico-w4 (all env-gated / default OFF):
-//   - M = 1, 2, 4, 6, 8: baseline (up_opt=0, up16_opt=0, dn_opt=0) vs (1, 1, 1, fused=0)
+//   - M = 1..8: baseline (up_opt=0, up16_opt=0, dn_opt=0) vs (1, 1, 1, fused=0)
+//   - M = 1..8: fused r8 vs baseline, and side-by-side timing up_v2+down_v2_54 vs fused_r8
 //   - M = 9, 12, 16: baseline vs unfused optimized (1, 1, 1, 0) and fused (1, 1, 1, 9)
 //   - both moe() (pre-routed idx/wts) and moe_routed() (logits/bias router)
 //   - both raw scales (cs = false: no ScaleCode pointers) and coded scales (cs = true: dsk::scale_code)
@@ -271,20 +272,20 @@ int main() {
 
   int fails = 0;
   printf("[1] M=1..8: baseline (0,0,0,0) vs optimized (1,1,1,0) [unfused k_moe_up_v2 + down v2]\n");
-  for (int M : {1, 2, 4, 5, 6, 8})
+  for (int M = 1; M <= 8; ++M)
     for (int routed = 0; routed < 2; ++routed)
       for (int coded = 0; coded < 2; ++coded)
         compare(M, coded != 0, routed != 0, "up+dn opt", 1, 1, 1, 0, fails);
 
-  printf("[2b] M=1,2,4,5,6,8: fused r8 (DSGB10_FUSED_MOE_R8=1) vs baseline\n");
-  for (int M : {1, 2, 4, 5, 6, 8})
+  printf("[2b] M=1..8: fused r8 (DSGB10_FUSED_MOE_R8=1) vs baseline\n");
+  for (int M = 1; M <= 8; ++M)
     for (int routed = 0; routed < 2; ++routed)
       for (int coded = 0; coded < 2; ++coded)
         compare(M, coded != 0, routed != 0, "fused r8", 1, 1, 1, 0, fails, 1);
 
-  printf("[2c] MXFP4 shared expert (sh_w1_4/sh_w3_4/sh_w2_4): up_v2+down_v2_54 and fused r8 (M=1,4,6),\n");
+  printf("[2c] MXFP4 shared expert (sh_w1_4/sh_w3_4/sh_w2_4): up_v2+down_v2_54 and fused r8 (M=1..8),\n");
   printf("     up16+down16 and fused r16 (M=9,16) vs baseline\n");
-  for (int M : {1, 4, 6})
+  for (int M = 1; M <= 8; ++M)
     for (int routed = 0; routed < 2; ++routed)
       for (int coded = 0; coded < 2; ++coded) {
         compare(M, coded != 0, routed != 0, "up+dn54 sh4", 1, 1, 1, 0, fails, 0, true);
@@ -304,6 +305,51 @@ int main() {
         compare(M, coded != 0, routed != 0, "up16+dn opt", 1, 1, 1, 0, fails);
         compare(M, coded != 0, routed != 0, "fused r16", 1, 1, 1, 9, fails);
       }
+
+  auto time_mode = [&](int M, bool coded, bool routed, bool use_sh4, int r8_min, int iters) -> float {
+    if (r8_min > 0) {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "%d", r8_min);
+      setenv("DSGB10_FUSED_MOE_R8", buf, 1);
+    } else {
+      unsetenv("DSGB10_FUSED_MOE_R8");
+    }
+    dsk::moe_decode_port_override(1, 1, 1, 0);
+    CK(cudaMemsetAsync(ws, 0, ws_bytes, st));
+    dsk::MoeCfg cfg{};
+    const dsk::MoeWeights& mw = use_sh4 ? (coded ? mw4_coded : mw4_raw) : (coded ? mw_coded : mw_raw);
+    auto call = [&]() {
+      if (routed)
+        dsk::moe_routed(xq, xs, M, dlog, dbias, kE, 1.5f, mw, ws, dy_got, cfg, st, nullptr, nullptr);
+      else
+        dsk::moe(xq, xs, M, didx, dwts, mw, ws, dy_got, cfg, st);
+    };
+    for (int i = 0; i < 5; ++i) call();
+    CK(cudaStreamSynchronize(st));
+    cudaEvent_t ev0, ev1;
+    CK(cudaEventCreate(&ev0));
+    CK(cudaEventCreate(&ev1));
+    CK(cudaEventRecord(ev0, st));
+    for (int i = 0; i < iters; ++i) call();
+    CK(cudaEventRecord(ev1, st));
+    CK(cudaEventSynchronize(ev1));
+    float ms = 0.f;
+    CK(cudaEventElapsedTime(&ms, ev0, ev1));
+    CK(cudaEventDestroy(ev0));
+    CK(cudaEventDestroy(ev1));
+    return ms * 1000.f / (float)iters;
+  };
+
+  printf("[3] timing M=1..8 (coded=true, routed=true, us/iter): up_v2+down_v2_54 vs fused_r8\n");
+  for (int sh4 = 0; sh4 < 2; ++sh4) {
+    printf("    shared=%s\n", sh4 ? "MXFP4" : "FP8");
+    for (int M = 1; M <= 8; ++M) {
+      const float t_un = time_mode(M, true, true, sh4 != 0, 0, 100);
+      const float t_fu = time_mode(M, true, true, sh4 != 0, 1, 100);
+      printf("    M=%2d  up+dn54=%8.2f us  fused_r8=%8.2f us  speedup=%.3f\n", M, t_un, t_fu,
+             t_un / t_fu);
+    }
+  }
 
   dsk::moe_decode_port_override(-1, -1, -1, -1);
   CK(cudaFree(ws));
