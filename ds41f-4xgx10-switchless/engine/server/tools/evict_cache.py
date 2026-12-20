@@ -32,7 +32,8 @@ DIRS = [
     "~/pico-v2/ds41f-4xgx10-switchless/engine/build",
     "~/pico-v2/ds41f-4xgx10-switchless/frontend/target",
     "~/pico-dgx-ds4/ds41f-4xgx10-switchless/engine/build",
-] + ([os.environ["CKPT"]] if os.environ.get("CKPT") else [])
+] + ([os.environ["CKPT"]] if os.environ.get("CKPT") else []) \
+  + ([os.environ["DSGB10_PROD_DIR"]] if os.environ.get("DSGB10_PROD_DIR") else [])
 
 
 def mem_gib(field):

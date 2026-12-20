@@ -1,3 +1,13 @@
+# Changes in `dsv41-tp4-dgx-spark` (v1.0.0, 2026-12-20)
+
+Unified hardened fork of `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` (MIT) with lossless ports from `tu95/tu95-dgx-ds4.1` (MIT):
+- **Unified Pure-FP8 Prefill + Decode (`lossless`) & MXFP4 (`speed`)**: CUDA 13.5 Full-LTO build, lossless `attn_p32_v2` / `attn_p_v35` / `k_moe_up_v7` / `k_moe_down_l2_v5` / `PF_L2_PIN` (`16,390 tok/s` 84K cold prefill + needle), `k_moe_up_v2`/`down_v2_54`/`fused_r8`/`WIDE_OPT=5` (`92.4–93.5` C1, `413–441.7` C16, `930.0` C64 lossless; `104.1–113.5` C1, `449.2` C16, `1,119.3` C64 speed), Consensus PLD, multi-QP cut-through RoCEv2 ring (`rqp=2`, `kSlots=4`, CX-7 HW ASIC hairpin), and high-QD `io_uring` partial-unspill SSD tiering (`6.68 GB/s`).
+- **Dual-Model GLP-40 Steering (`glp_spec_v3`)**: 30-layer GGUF projector (`hc_fold_pre_engram`), mandatory SHA-256 fail-closed & 4-rank parity, per-request `kFlagGlp`/`kSampGlp` masking, strict frontend/backend cache isolation (`0%` base overhead).
+- **Hardened 4-Protocol `dsfront` (`172/172` tests)**: OpenAI Chat/Completions, Responses API (Codex built-ins, `apply_patch`, `previous_response_id`, `store: false`, GET/DELETE), Anthropic Messages API (adaptive thinking, `signature_delta`, `output_config`, incremental tool JSON, SSE ping), `V41_1214` DSML parser hardening, and pinned-IP IPv4/IPv6 SSRF + decompression-bomb defenses.
+- **3-Layer Adversarial Hardening & Scheduler Fixes**: `--keep-gib` SSD unspill fix, `ring_ok` false-resume fix (`+1.44 s` C64 recovery), `coalesce_ready` burst coalescing fix (`+156 ms`), `aarch64` PAC+LTO signal handler fix, vision `PLD=12` sentinel fix, `cert_head_wide` `NaN` bound fix, `sample.cu` shifted `logZ_s` & `INT_MAX` clamp, 1M indexer CTA reservation, `prefill_mhc` stream-0 sync, Speed OEA `atom.acq_rel.gpu`, MXFP4 `ex==254` clamp & Full-LTO `: "memory"` PTX clobbers, and `Flag::seq` RoCEv2 tail-byte ordering.
+
+---
+
 # Changes in pico-dgx-ds4
 
 Fork of blaesus/dsgx10 by Andy Shu (MIT). Changes by Patrick Moorhead.

@@ -40,3 +40,11 @@ Fork of Picom-code/pico-dgx-ds4 (MIT, Patrick Moorhead) / blaesus/dsgx10 (MIT, A
 spark-max engine optimizations, ConnectX-7 hardware ASIC hairpin kit, 4-Spark DSpark
 self-distillation pipeline, cfmlp_wave3.bin, benchmark suite, and recipe scripts by
 Michael De Blok / Bonelli Systems under the same MIT License.
+
+## Unified TP=4 Hardened Fork (`kaka86mm/dsv41-tp4-dgx-spark`)
+
+Built on `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` (MIT) with surgical lossless
+kernel/RDMA/spill ports from `tu95/tu95-dgx-ds4.1` (MIT), GLP v3 residual-stream steering
+integration, multi-API Rust frontend (`dsfront`), dual `lossless`/`speed` production recipes,
+and full 3-layer hardening by `kaka86mm` under the same MIT License. No model or GLP weight
+files are included.
