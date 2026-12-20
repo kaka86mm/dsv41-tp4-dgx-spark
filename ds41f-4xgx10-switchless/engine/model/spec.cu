@@ -327,6 +327,8 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
   __shared__ unsigned long long s_b1[8];
   __shared__ unsigned long long s_b2[8];
   __shared__ int s_emitted;
+  __shared__ int s_pat[8];
+  __shared__ int s_ctx[16];
   const int tid = threadIdx.x;
   const int dr = (dynL > 0 && draft_rows > kTrainedK && ss->count - 1 < dynL) ? kTrainedK : draft_rows;
   const int base_k = min(dr, max(0, in->max_drafts));
@@ -393,15 +395,17 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
   auto search_suffix_top2 = [&](int end_k, int req_ng, unsigned long long& out1, unsigned long long& out2) {
     unsigned long long my_b1 = 0ull, my_b2 = 0ull;
     const int max_m = min(end_k + 1, 8);
-    int pat[8];
-    for (int i = 0; i < end_k && i < 8; ++i) pat[i] = ctok[end_k - 1 - i];
-    if (end_k < 8) pat[end_k] = pld_hist[P & kMask];
+    if (tid < 8) {
+      if (tid < end_k) s_pat[tid] = ctok[end_k - 1 - tid];
+      else if (tid == end_k) s_pat[tid] = pld_hist[P & kMask];
+    }
+    __syncthreads();
     const int lo = max(*pld_lo, P - 4096);
     for (int j = lo + req_ng - 1 + tid; j < P; j += blockDim.x) {
-      if (pld_hist[j & kMask] != pat[0]) continue;
-      if (pld_hist[(j - 1) & kMask] != pat[1]) continue;
+      if (pld_hist[j & kMask] != s_pat[0]) continue;
+      if (pld_hist[(j - 1) & kMask] != s_pat[1]) continue;
       int ng = 2;
-      while (ng < max_m && j - ng >= lo && pld_hist[(j - ng) & kMask] == pat[ng]) ++ng;
+      while (ng < max_m && j - ng >= lo && pld_hist[(j - ng) & kMask] == s_pat[ng]) ++ng;
       if (ng >= req_ng) {
         const unsigned long long sc = ((unsigned long long)ng << 32) | (unsigned int)j;
         ins2(my_b1, my_b2, sc);
@@ -474,11 +478,13 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
     }
     __syncthreads();
     if (use_sg && s_emitted == 0) {
-      int ctx[16];
       const int nh = 16 - base_k;
-      for (int i = 0; i < nh; ++i) ctx[i] = pld_hist[(P - (nh - 1) + i) & kMask];
-      for (int i = 0; i < base_k; ++i) ctx[nh + i] = ctok[i];
-      const int tail0 = ctx[15], tail1 = ctx[14];
+      if (tid == 0) {
+        for (int i = 0; i < nh; ++i) s_ctx[i] = pld_hist[(P - (nh - 1) + i) & kMask];
+        for (int i = 0; i < base_k; ++i) s_ctx[nh + i] = ctok[i];
+      }
+      __syncthreads();
+      const int tail0 = s_ctx[15], tail1 = s_ctx[14];
       const int lo = max(*pld_lo, P - 4096);
       unsigned long long sg1 = 0ull, sg2 = 0ull;
       for (int j = lo + 12 + tid; j < P; j += blockDim.x) {
@@ -486,9 +492,9 @@ __global__ void k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, 
         const int tlen = (pld_hist[(j - 1) & kMask] == tail1) ? 2 : 1;
         int best_sc = 0;
         for (int c = 1; c <= 9 && (15 - tlen - c - 2) >= 0; ++c) {
-          const int a0 = ctx[15 - tlen - c];
-          const int a1 = ctx[15 - tlen - c - 1];
-          const int a2 = ctx[15 - tlen - c - 2];
+          const int a0 = s_ctx[15 - tlen - c];
+          const int a1 = s_ctx[15 - tlen - c - 1];
+          const int a2 = s_ctx[15 - tlen - c - 2];
           for (int g = 1; g <= 12 && (j - tlen - g - 2) >= lo; ++g) {
             if (pld_hist[(j - tlen - g) & kMask] == a0 && pld_hist[(j - tlen - g - 1) & kMask] == a1 &&
                 pld_hist[(j - tlen - g - 2) & kMask] == a2) {
@@ -1415,7 +1421,20 @@ class RingComm final : public dspark::Comm {
       const char* e = getenv("DSGB10_SPEC_FUSE_HC");
       return e && atoi(e) != 0;  // default off
     }();
-    if (!fuse_hc || R < 1 || R > kMaxRows || (size_t)R * kDim * (f32 ? 4 : 2) > ch_.cap) return false;
+    if (!fuse_hc || R < 1 || R > kMaxRows) return false;
+    static const bool war = getenv("DSGB10_WIDE_AR") && atoi(getenv("DSGB10_WIDE_AR")) != 0;
+    static const int draft_ar_bulk = [] {
+      const char* e = getenv("DSGB10_DRAFT_AR_BULK");
+      const int v = e && *e ? atoi(e) : 32;
+      return v > 0 ? v : 32;
+    }();
+    const size_t payload = (size_t)R * kDim * (f32 ? 4 : 2);
+    if (war && (R >= draft_ar_bulk || payload > ch_.cap)) {
+      ops::allreduce_bulk_hc(ch_, src, f32, /*bf16_wire=*/true, R, reinterpret_cast<const ops::bf16*>(res), post, comb,
+                             nullptr, reinterpret_cast<ops::bf16*>(dst), nullptr, nullptr, s);
+      return true;
+    }
+    if (payload > ch_.cap) return false;
     ops::allreduce_hc(ch_, src, f32, R, reinterpret_cast<const ops::bf16*>(res), post, comb, nullptr,
                       reinterpret_cast<ops::bf16*>(dst), nullptr, nullptr, s);
     return true;

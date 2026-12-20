@@ -136,6 +136,24 @@ static size_t diff_u8(const uint8_t* a, const uint8_t* b, size_t n) {
   for (size_t i = 0; i < n; ++i) d += a[i] != b[i];
   return d;
 }
+// Compare per-pick rows (hq/hs) across runs whose scatter permutation may differ: map each
+// original pick r to its row pos_of[r] in each run.
+static size_t diff_u8_mapped(const std::vector<uint8_t>& ref, const std::vector<uint8_t>& got,
+                             const std::vector<int>& ref_pos, const std::vector<int>& got_pos, size_t row_bytes,
+                             int P) {
+  size_t d = 0;
+  for (int r = 0; r < P; ++r) {
+    const int pr = ref_pos[r], pg = got_pos[r];
+    if (pr < 0 || pg < 0 || pr >= P || pg >= P) {
+      d += row_bytes;
+      continue;
+    }
+    const uint8_t* a = ref.data() + (size_t)pr * row_bytes;
+    const uint8_t* b = got.data() + (size_t)pg * row_bytes;
+    for (size_t i = 0; i < row_bytes; ++i) d += a[i] != b[i];
+  }
+  return d;
+}
 static float max_abs_f32(const std::vector<float>& a, const std::vector<float>& b) {
   float m = 0.f;
   for (size_t i = 0; i < a.size(); ++i) m = fmaxf(m, fabsf(a[i] - b[i]));
@@ -251,7 +269,7 @@ static int test_gemm_woa(cudaStream_t st) {
 }
 
 // ---------------------------------------------------------------------------------------------
-struct WsOffsets { size_t hq, hs, total; };
+struct WsOffsets { size_t hq, hs, pos_of, total; };
 static WsOffsets ws_offsets(int M, int E) {
   const size_t P = (size_t)M * 6;
   const size_t maxt = E + P / 16 + 1, maxt128 = E + P / 128 + 1, maxt256 = E + P / 256 + 1;
@@ -272,7 +290,7 @@ static WsOffsets ws_offsets(int M, int E) {
   take(maxt128 * 16);
   take(maxt256 * 16);
   take(P * 4);
-  take(P * 4);
+  const size_t pos_of = take(P * 4);
   take(P * 4);
   take(P * 4);
   const size_t hq = take(P * kInter);
@@ -281,7 +299,7 @@ static WsOffsets ws_offsets(int M, int E) {
   take((size_t)M * (kInter / 32));
   take(P * kDim * 2);
   take((size_t)M * kDim * 2);
-  return {hq, hs, o};
+  return {hq, hs, pos_of, o};
 }
 
 static int test_moe_up(cudaStream_t st) {
@@ -728,8 +746,10 @@ static int test_wide_opt_moe(cudaStream_t st) {
     dsk::moe_prefill(xq, xs, M, idx, wts, E, mw, ws, nullptr, st, p_up);
     CK(cudaStreamSynchronize(st));
     std::vector<uint8_t> ref_hq(hq_bytes), ref_hs(hs_bytes);
+    std::vector<int> ref_pos(P);
     CK(cudaMemcpy(ref_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(ref_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ref_pos.data(), static_cast<uint8_t*>(ws) + off.pos_of, P * 4, cudaMemcpyDeviceToHost));
 
     auto run_full = [&](float* y) {
       dsk::moe_prefill(xq, xs, M, idx, wts, E, mw, ws, y, st, p_full);
@@ -748,10 +768,12 @@ static int test_wide_opt_moe(cudaStream_t st) {
       dsk::moe_prefill(xq, xs, M, idx, wts, E, mw, ws, nullptr, st, p_up);
       CK(cudaStreamSynchronize(st));
       std::vector<uint8_t> got_hq(hq_bytes), got_hs(hs_bytes);
+      std::vector<int> got_pos(P);
       CK(cudaMemcpy(got_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(got_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
-      const size_t dq = diff_u8(ref_hq.data(), got_hq.data(), hq_bytes);
-      const size_t ds = diff_u8(ref_hs.data(), got_hs.data(), hs_bytes);
+      CK(cudaMemcpy(got_pos.data(), static_cast<uint8_t*>(ws) + off.pos_of, P * 4, cudaMemcpyDeviceToHost));
+      const size_t dq = diff_u8_mapped(ref_hq, got_hq, ref_pos, got_pos, kInter, P);
+      const size_t ds = diff_u8_mapped(ref_hs, got_hs, ref_pos, got_pos, kInter / 32, P);
 
       auto run_opt = [&] {
         dsk::moe_prefill(xq, xs, M, idx, wts, E, mw, ws, ygot, st, p_full);

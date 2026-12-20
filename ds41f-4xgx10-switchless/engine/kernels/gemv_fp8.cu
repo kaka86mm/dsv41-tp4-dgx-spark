@@ -327,14 +327,21 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
   const int n_cta = r_cta - segs.row0[si];
   const int KB = K / 32, P = K / 64;
   const int p0 = (P * wi_k) / wk, p1 = (P * (wi_k + 1)) / wk;
+  // Per-warp row bases for the MT == 2 && G >= 4 wide branch: kept in shared memory (volatile
+  // so the loop reloads them) instead of 4 live 64-bit registers across the p loop, which
+  // spilled 8 bytes at REG:128 / STACK:8 with c[4][2][4].
+  __shared__ const uint8_t* volatile s_wbase[16][MT];
+  __shared__ const uint8_t* volatile s_sbase[16][MT];
   const uint8_t* wrow[MT];
   const uint8_t* srow[MT];
+  if constexpr (!(MT == 2 && G >= 4)) {
 #pragma unroll
-  for (int i = 0; i < MT; ++i) {
-    int n = n_cta + wi_n * 8 * MT + 8 * i;
-    n = n < N ? n : 0;
-    wrow[i] = TILED ? W + (size_t)(n / 8) * 8 * K + g * 64 + 16 * t : W + (size_t)(n + g) * K + 16 * t;
-    srow[i] = S + (size_t)(n / 32) * KB;
+    for (int i = 0; i < MT; ++i) {
+      int n = n_cta + wi_n * 8 * MT + 8 * i;
+      n = n < N ? n : 0;
+      wrow[i] = TILED ? W + (size_t)(n / 8) * 8 * K + g * 64 + 16 * t : W + (size_t)(n + g) * K + 16 * t;
+      srow[i] = S + (size_t)(n / 32) * KB;
+    }
   }
   const int off = 16 * (t & 1) + 8 * (t >> 1);
   const bool odd = lane & 1, lo = t < 2;
@@ -352,9 +359,9 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
 #pragma unroll
     for (int i = 0; i < MT; ++i) c[q][i][0] = c[q][i][1] = c[q][i][2] = c[q][i][3] = 0.f;
 
-  auto comp_step = [&](int p, int i, uint4 w) {
+  auto comp_step = [&](int p, int i, uint4 w, const uint8_t* srow_i) {
     const int kb = 2 * p;
-    const uint32_t sfb16 = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(srow[i] + kb));
+    const uint32_t sfb16 = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(srow_i + kb));
     const uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
     const uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
     const uint32_t b00 = lo ? w.x : r0, b01 = lo ? w.y : r1, b10 = lo ? r0 : w.z, b11 = lo ? r1 : w.w;
@@ -377,11 +384,26 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
   };
   if constexpr (MT == 2 && G >= 4) {
     pdl_launch_dependents();
+    if (lane == 0) {
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        int n = n_cta + wi_n * 8 * MT + 8 * i;
+        n = n < N ? n : 0;
+        s_wbase[warp][i] = TILED ? W + (size_t)(n / 8) * 8 * K : W + (size_t)n * K;
+        s_sbase[warp][i] = S + (size_t)(n / 32) * KB;
+      }
+    }
+    __syncthreads();
     pdl_wait();
+    const int wlo = TILED ? g * 64 + 16 * t : g * K + 16 * t;
 #pragma unroll 1
     for (int p = p0; p < p1; ++p) {
-      comp_step(p, 0, ldg_stream128(wrow[0] + p * (TILED ? 512 : 64)));
-      comp_step(p, 1, ldg_stream128(wrow[1] + p * (TILED ? 512 : 64)));
+      const uint8_t* wb0 = s_wbase[warp][0];
+      const uint8_t* sb0 = s_sbase[warp][0];
+      comp_step(p, 0, ldg_stream128(wb0 + wlo + p * (TILED ? 512 : 64)), sb0);
+      const uint8_t* wb1 = s_wbase[warp][1];
+      const uint8_t* sb1 = s_sbase[warp][1];
+      comp_step(p, 1, ldg_stream128(wb1 + wlo + p * (TILED ? 512 : 64)), sb1);
     }
   } else if constexpr (MT == 2) {
     uint4 w0 = p0 < p1 ? ldg_stream128(wrow[0] + p0 * (TILED ? 512 : 64)) : make_uint4(0, 0, 0, 0);
@@ -390,9 +412,9 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
 #pragma unroll 1
     for (int p = p0; p < p1; ++p) {
       const uint4 w1 = ldg_stream128(wrow[1] + p * (TILED ? 512 : 64));
-      comp_step(p, 0, w0);
+      comp_step(p, 0, w0, srow[0]);
       if (p + 1 < p1) w0 = ldg_stream128(wrow[0] + (p + 1) * (TILED ? 512 : 64));
-      comp_step(p, 1, w1);
+      comp_step(p, 1, w1, srow[1]);
     }
   } else {
     uint4 ba[KUL][MT], bb[KUL][MT];
@@ -408,7 +430,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
       for (int u = 0; u < KUL; ++u)
         if (p + u < p1)
 #pragma unroll
-          for (int i = 0; i < MT; ++i) comp_step(p + u, i, b[u][i]);
+          for (int i = 0; i < MT; ++i) comp_step(p + u, i, b[u][i], srow[i]);
     };
     load_w(ba, p0);
     pdl_launch_dependents();
