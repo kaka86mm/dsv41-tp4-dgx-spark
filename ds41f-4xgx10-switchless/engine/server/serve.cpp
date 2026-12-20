@@ -700,7 +700,6 @@ class Server {
     const double t0 = now_s();
     const double max_s = bp.wait_max_ms * 1e-3;
     while ((int)ready_.size() < cap_n) {
-      if ((int)ready_.size() >= bp.min_n) break;  // enough for a batch: stop chasing cap_n up to wait_max_ms
       const double rem = max_s - (now_s() - t0);
       if (rem <= 0) break;
       const int step_ms = ready_.size() == 1 ? bp.wait_probe_ms : bp.wait_gap_ms;
@@ -1702,10 +1701,18 @@ class Server {
         v.push_back({kStDrop, sp->h, 0, 0});
       }
       if (q > 0) ++n_warm;
-      if (pl.how == kCold) sp->lo = sp->clo = sp->w = 0;
-      else if (pl.how == kSnap) sp->lo = pl.snap - 128, sp->clo = q, sp->w = q;
-      else if (pl.how == kEnd) sp->lo = src->end_lo, sp->clo = src->end_clo, sp->w = src->end_w;
-      else sp->lo = src->lo, sp->clo = src->clo, sp->w = src->w;
+      if (pl.how == kCold) {
+        sp->lo = sp->clo = sp->w = 0;
+      } else if (pl.how == kSnap) {
+        sp->lo = pl.snap - 128; sp->clo = q; sp->w = q;
+      } else {
+        const int old_lo  = pl.how == kEnd ? src->end_lo  : src->lo;
+        const int old_clo = pl.how == kEnd ? src->end_clo : src->clo;
+        const int old_w   = pl.how == kEnd ? src->end_w   : src->w;
+        sp->lo  = std::max(0, std::max(old_lo,  old_w - 256));
+        sp->clo = std::min(q, std::max(0, std::max(old_clo, old_w - 16)));
+        sp->w   = q;
+      }
       slot_[s] = h.session_id;
       sp->slot = s;
       sp->mode_flags = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
@@ -2139,11 +2146,20 @@ class Server {
     } else if (src == S) {
       v.push_back({kStDrop, S->h, 0, 0});  // mode changed on its own session: cold restart from 0
     }
-    // the new live state's exact ranges
-    if (pl.how == kCold) S->lo = S->clo = S->w = 0;
-    else if (pl.how == kSnap) S->lo = pl.snap - 128, S->clo = q, S->w = q;
-    else if (pl.how == kEnd) S->lo = src->end_lo, S->clo = src->end_clo, S->w = src->end_w;
-    else S->lo = src->lo, S->clo = src->clo, S->w = src->w;
+    // the new live state's exact ranges: fold src's pre-fork high-water mark into lo/clo and reset w = q
+    // so fresh writes over [q, n) establish valid carries without false ring_ok misses in run().
+    if (pl.how == kCold) {
+      S->lo = S->clo = S->w = 0;
+    } else if (pl.how == kSnap) {
+      S->lo = pl.snap - 128; S->clo = q; S->w = q;
+    } else {
+      const int old_lo  = pl.how == kEnd ? src->end_lo  : src->lo;
+      const int old_clo = pl.how == kEnd ? src->end_clo : src->clo;
+      const int old_w   = pl.how == kEnd ? src->end_w   : src->w;
+      S->lo  = std::max(0, std::max(old_lo,  old_w - 256));
+      S->clo = std::min(q, std::max(0, std::max(old_clo, old_w - 16)));
+      S->w   = q;
+    }
     slot_[s] = h.session_id;
     S->slot = s;
     S->mode_flags = h_mode;
