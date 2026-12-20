@@ -1,8 +1,8 @@
 // GPU 0-ULP verification of the tu95 pure-FP8 prefill kernel port (all env-var gated, default OFF):
 //   1. gemm_fp8_p      SWZ=0,TILE=0 vs SWZ=1,TILE=9      -> bit-exact bf16
 //   2. gemm_woa_p      WOA_VAR=0 vs WOA_VAR=11           -> bit-exact FP8/scale (+ bf16 y)
-//   3. moe_prefill_sliced !fp4_act M=2048 ag_slices 1,2  UP_V2=0 vs UP_V2=2 -> bit-exact hq/hs
-//   4. moe_prefill_down_at !fp4_act M=2048 cols=512      DOWN_V2=0 vs 1, FP32 & BF16 strips
+//   3. moe_prefill_sliced !fp4_act M=2048 ag_slices 1,2   UP_V2=0 vs 1,2,7 -> bit-exact hq/hs
+//   4. moe_prefill_down_at !fp4_act M=2048 cols=512      DOWN_V2=0 vs 1,2,3, FP32 & BF16 strips
 //   5. hc_boundary_p   rows=1024 xq4=nullptr             HC_V2=0 vs HC_V2=6
 // All allocations are released between tests; peak GPU memory stays under 256 MiB.
 #include <cuda_runtime.h>
@@ -265,7 +265,7 @@ static WsOffsets ws_offsets(int M, int E) {
 }
 
 static int test_moe_up(cudaStream_t st) {
-  printf("[3] moe_prefill_sliced !fp4_act M=2048 E=32 UP_V2=0 vs UP_V2=2 (hq/hs 0-ULP)\n");
+  printf("[3] moe_prefill_sliced !fp4_act M=2048 E=32 UP_V2=0 vs UP_V2=1,2,7 (hq/hs 0-ULP)\n");
   const int M = 2048, E = 32, P = M * 6;
   const size_t ws_bytes = dsk::moe_prefill_workspace_bytes(M, E);
   const WsOffsets off = ws_offsets(M, E);
@@ -337,7 +337,7 @@ static int test_moe_up(cudaStream_t st) {
     CK(cudaMemcpy(ref_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(ref_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
 
-    for (int uv : {1, 2}) {
+    for (int uv : {1, 2, 7}) {
       dsk::prefill_pure_fp8_override(0, 0, 0, uv, 0);
       // Poison hq/hs before opt run so any unwritten rows/scales fail immediately!
       CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hq, 0xA5, hq_bytes, st));
@@ -366,7 +366,7 @@ static int test_moe_up(cudaStream_t st) {
 
 // ---------------------------------------------------------------------------------------------
 static int test_moe_down(cudaStream_t st) {
-  printf("[4] moe_prefill_down_at !fp4_act M=2048 E=32 cols=512 DOWN_V2=0 vs DOWN_V2=1\n");
+  printf("[4] moe_prefill_down_at !fp4_act M=2048 E=32 cols=512 DOWN_V2=0 vs 1,2,3\n");
   const int M = 2048, E = 32, P = M * 6;
   const size_t ws_bytes = dsk::moe_prefill_workspace_bytes(M, E);
   const WsOffsets off = ws_offsets(M, E);
@@ -403,8 +403,8 @@ static int test_moe_down(cudaStream_t st) {
   CK(cudaMalloc(&y_strip, ybytes));
   int fails = 0;
 
-  for (int up_v2 : {0, 2}) {
-    // Build bucket/tiles (both 64-row and 128-row lists when up_v2=2) then fill small deterministic h rows.
+  for (int up_v2 : {0, 2, 7}) {
+    // Build bucket/tiles (both 64-row and 128-row lists when up_v2>0) then fill small deterministic h rows.
     CK(cudaMemset(ws, 0, ws_bytes));
     dsk::prefill_pure_fp8_override(0, 0, 0, up_v2, 0);
     dsk::MoePCfg p1;
@@ -438,31 +438,42 @@ static int test_moe_down(cudaStream_t st) {
       }, 2);
       const auto ref = to_u8_bytes(y_strip, out_bytes);
 
-      CK(cudaMemsetAsync(y_strip, 0, out_bytes, st));
-      dsk::prefill_pure_fp8_override(0, 0, 0, up_v2, 1);
-      dsk::moe_prefill_down_at(ws, M, E, mw, y_strip, bf16_strip, 0, cols, st, false);
-      CK(cudaStreamSynchronize(st));
-      const float t_opt = time_ms([&] {
+      std::vector<uint8_t> ref_l2;
+      for (int dv : {1, 2, 3}) {
         CK(cudaMemsetAsync(y_strip, 0, out_bytes, st));
+        dsk::prefill_pure_fp8_override(0, 0, 0, up_v2, dv);
         dsk::moe_prefill_down_at(ws, M, E, mw, y_strip, bf16_strip, 0, cols, st, false);
-      }, 2);
-      const auto got = to_u8_bytes(y_strip, out_bytes);
+        CK(cudaStreamSynchronize(st));
+        const float t_opt = time_ms([&] {
+          CK(cudaMemsetAsync(y_strip, 0, out_bytes, st));
+          dsk::moe_prefill_down_at(ws, M, E, mw, y_strip, bf16_strip, 0, cols, st, false);
+        }, 2);
+        const auto got = to_u8_bytes(y_strip, out_bytes);
 
-      double maxdiff = 0.0;
-      if (bf16_strip) {
-        const uint16_t* a = reinterpret_cast<const uint16_t*>(ref.data());
-        const uint16_t* b = reinterpret_cast<const uint16_t*>(got.data());
-        for (size_t i = 0; i < (size_t)M * cols; ++i) maxdiff = std::max(maxdiff, (double)fabs(bf16_to_f(a[i]) - bf16_to_f(b[i])));
-      } else {
-        const float* a = reinterpret_cast<const float*>(ref.data());
-        const float* b = reinterpret_cast<const float*>(got.data());
-        for (size_t i = 0; i < (size_t)M * cols; ++i) maxdiff = std::max(maxdiff, (double)fabs(a[i] - b[i]));
+        double maxdiff = 0.0;
+        if (bf16_strip) {
+          const uint16_t* a = reinterpret_cast<const uint16_t*>(ref.data());
+          const uint16_t* b = reinterpret_cast<const uint16_t*>(got.data());
+          for (size_t i = 0; i < (size_t)M * cols; ++i) maxdiff = std::max(maxdiff, (double)fabs(bf16_to_f(a[i]) - bf16_to_f(b[i])));
+        } else {
+          const float* a = reinterpret_cast<const float*>(ref.data());
+          const float* b = reinterpret_cast<const float*>(got.data());
+          for (size_t i = 0; i < (size_t)M * cols; ++i) maxdiff = std::max(maxdiff, (double)fabs(a[i] - b[i]));
+        }
+        size_t v2_diffs = 0;
+        if (!bf16_strip) {
+          if (dv == 1) {
+            ref_l2 = got;
+          } else {
+            v2_diffs = diff_u8(ref_l2.data(), got.data(), out_bytes);
+          }
+        }
+        const double tol = bf16_strip ? 2e-2 : 1e-3;
+        const bool ok = maxdiff < tol && (bf16_strip || dv == 1 || v2_diffs == 0);
+        printf("    up_v2=%d down_v2=%d bf16=%d: max|diff|=%.4g (tol %.1g) v2_diffs=%zu  base %.3f ms  ported %.3f ms  %s\n",
+               up_v2, dv, (int)bf16_strip, maxdiff, tol, v2_diffs, t_base, t_opt, ok ? "PASS" : "FAIL");
+        fails += !ok;
       }
-      const double tol = bf16_strip ? 2e-2 : 1e-3;
-      const bool ok = maxdiff < tol;
-      printf("    up_v2=%d bf16=%d: max|diff|=%.4g (tol %.1g)  base %.3f ms  ported %.3f ms  %s\n", up_v2,
-             (int)bf16_strip, maxdiff, tol, t_base, t_opt, ok ? "PASS" : "FAIL");
-      fails += !ok;
     }
   }
   CK(cudaFree(y_strip)); CK(cudaFree(ws)); CK(cudaFree(xq)); CK(cudaFree(xs));

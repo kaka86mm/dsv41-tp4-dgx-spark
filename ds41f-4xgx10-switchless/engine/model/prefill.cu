@@ -203,10 +203,11 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     const int scols = kDim / p.moe_at;
     const size_t elem_b = p.moe_at_bf16 ? 2 : 4;
     const size_t strip_bytes = (size_t)M4 * scols * elem_b;
-    for (int k = 0; k < 2; ++k) {
-      p.ymoe_strip[k] = dalloc<uint8_t>(strip_bytes);
-      CUDA_CHECK(cudaMemset(p.ymoe_strip[k], 0, strip_bytes));
-    }
+    // One contiguous ping-pong allocation so a single persisting-L2 window covers both strips.
+    uint8_t* raw = dalloc<uint8_t>(2 * strip_bytes);
+    CUDA_CHECK(cudaMemset(raw, 0, 2 * strip_bytes));
+    p.ymoe_strip[0] = raw;
+    p.ymoe_strip[1] = raw + strip_bytes;
   }
   if (p.dp_sh) {
     p.shq_dp = dalloc<uint8_t>((size_t)Q * kRanks * kInterPart);
@@ -1151,6 +1152,73 @@ static const int* pf_rsb() {
   return b;
 }
 
+// DSGB10_PF_L2_PIN=1|2: persist the MoE strip buffers in L2 across the FFN strips so the down kernel's
+// atomics and RS stay on-chip. Mode 1 pins the whole ping-pong pair (2 * strip) only; mode 2 also pins a
+// single strip when only it fits. The persisting limit is set once per prefill chunk by PfL2PinGuard.
+static int pf_l2_pin_mode() {
+  static const int v = [] {
+    const char* e = std::getenv("DSGB10_PF_L2_PIN");
+    return (e && *e) ? std::atoi(e) : 0;
+  }();
+  return v;
+}
+static size_t pf_l2_persist_max() {
+  static const size_t v = [] {
+    int dev = 0, max_p = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&max_p, cudaDevAttrMaxPersistingL2CacheSize, dev));
+    return max_p > 0 ? (size_t)max_p : 0;
+  }();
+  return v;
+}
+static void set_l2_persist_window(cudaStream_t s, void* ptr, size_t bytes) {
+  cudaStreamAttrValue attr{};
+  if (bytes > 0) {
+    attr.accessPolicyWindow.base_ptr = ptr;
+    attr.accessPolicyWindow.num_bytes = bytes;
+    attr.accessPolicyWindow.hitRatio = 1.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+  }
+  CUDA_CHECK(cudaStreamSetAttribute(s, cudaStreamAttributeAccessPolicyWindow, &attr));
+}
+static size_t pf_l2_pin_strip_bytes(const Prefill& p, int M) {
+  if (p.moe_at <= 0) return 0;
+  static const bool at_auto =
+      !std::getenv("DSGB10_PF_MOE_AT_AUTO") || std::atoi(std::getenv("DSGB10_PF_MOE_AT_AUTO")) != 0;
+  const int ng = (at_auto && p.moe_at == 10 && p.moe_at_bf16 && M > 4096) ? 20 : p.moe_at;
+  const int scols = kDim / ng;
+  return (size_t)4 * q_rows(M) * scols * (p.moe_at_bf16 ? 2 : 4);
+}
+static size_t pf_l2_pin_limit = 0;
+static void pf_l2_pin_arm(const Prefill& p, cudaStream_t st, int M, int M2 = 0) {
+  const int mode = pf_l2_pin_mode();
+  if (p.moe_at <= 0 || mode <= 0) return;
+  const size_t max_p = pf_l2_persist_max();
+  if (max_p < (4u << 20)) return;
+  const size_t cap = std::min<size_t>(max_p, 18u << 20);
+  size_t need = 0;
+  if (M > 0 && !dsk::moe_prefill_fuses(M)) need = std::max(need, pf_l2_pin_strip_bytes(p, M));
+  if (M2 > 0 && !dsk::moe_prefill_fuses(M2)) need = std::max(need, pf_l2_pin_strip_bytes(p, M2));
+  if (need == 0) return;
+  const size_t pair_bytes = (size_t)(p.ymoe_strip[1] - p.ymoe_strip[0]) + need;
+  size_t active = 0;
+  if (2 * need <= cap && pair_bytes <= cap) active = pair_bytes;
+  else if (mode >= 2 && need <= cap) active = need;
+  if (active > pf_l2_pin_limit) {
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, active));
+    pf_l2_pin_limit = active;
+  }
+}
+void detail::pf_l2_pin_disarm(cudaStream_t st) {
+  if (pf_l2_pin_limit > 0) {
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
+    pf_l2_pin_limit = 0;
+  }
+}
+
 void Model::Impl::ffn_p(int L, int M) {
   NVTX_RANGE("ffn L%02d", L);
   Prefill& p = *pf;
@@ -1291,14 +1359,33 @@ void Model::Impl::ffn_p(int L, int M) {
     return (v == 1 || v == 2 || v == 4) ? v : 0;
   }();
   const bool use_fuse_bf16rs = fuses && p.moe_bf16rs && fstrips > 0;
+  bool pin_clear = false;
+  bool pin_single = false;
   if (!fuses && p.moe_at > 0) {
     static const bool at_auto = !std::getenv("DSGB10_PF_MOE_AT_AUTO") || std::atoi(std::getenv("DSGB10_PF_MOE_AT_AUTO")) != 0;
     const int ng = (at_auto && p.moe_at == 10 && p.moe_at_bf16 && M > 4096) ? 20 : p.moe_at;
     const int scols = kDim / ng;
     const size_t strip_bytes = (size_t)4 * Q * scols * (p.moe_at_bf16 ? 2 : 4);
+    const size_t persist_cap = std::min<size_t>(pf_l2_persist_max(), 18u << 20);
+    const bool pin_on = pf_l2_pin_mode() > 0 && persist_cap >= (4u << 20);
+    const size_t pair_bytes = (size_t)(p.ymoe_strip[1] - p.ymoe_strip[0]) + strip_bytes;
+    if (pin_on && 2 * strip_bytes <= persist_cap && pair_bytes <= persist_cap &&
+        pf_l2_pin_limit >= pair_bytes) {
+      set_l2_persist_window(st, p.ymoe_strip[0], pair_bytes);
+      set_l2_persist_window(p.cs, p.ymoe_strip[0], pair_bytes);
+      pin_clear = true;
+    } else if (pin_on && pf_l2_pin_mode() >= 2 && strip_bytes <= persist_cap &&
+               pf_l2_pin_limit >= strip_bytes) {
+      pin_single = true;
+      pin_clear = true;
+    }
     for (int c = 0; c < ng; ++c) {
       if (c >= 2) CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_rs_done[c & 1], 0));
       void* sbuf = p.ymoe_strip[c & 1];
+      if (pin_single) {
+        set_l2_persist_window(st, sbuf, strip_bytes);
+        set_l2_persist_window(p.cs, sbuf, strip_bytes);
+      }
       static const bool zero_on_consume = [] {
         const char* e = std::getenv("DSGB10_PF_ZERO_ON_CONSUME");
         return e && std::atoi(e) != 0;
@@ -1335,6 +1422,10 @@ void Model::Impl::ffn_p(int L, int M) {
     }
   }
   rs_join(p, st);
+  if (pin_clear) {
+    set_l2_persist_window(st, nullptr, 0);
+    set_l2_persist_window(p.cs, nullptr, 0);
+  }
   if (pr) prof_rec(p, Prefill::kPrFfnBnd, st);
   if (n > 0) {
     if (fuses && !use_fuse_bf16rs) ops::f32_to_bf16(p.ysum, p.sub, n * kDim, st);
@@ -1702,6 +1793,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (uint8_t* b = state_snap_buf(handle, s)) snaps.emplace_back(s, b);  // none: the store had no room
   }
   p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+  pf_l2_pin_arm(p, st, M, ced ? kReplay : 0);
   const int slot = (int)(n_steps % ops::kOutSlots);
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
@@ -2208,6 +2300,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
   const int Q_rep = ced ? q_rows(M_rep) : Q;
   const int r0_rep = rank * Q_rep, n_rep = std::max(0, std::min(Q_rep, M_rep - r0_rep));
   p.rq = Q, p.r0 = r0, p.n = n, p.a_cur = 0, p.ced_end = -1;
+  pf_l2_pin_arm(p, st, M, ced ? M_rep : 0);
   // Pinned metadata layout: pos[M], seg_base[M], seg_len[M], slot[M], acc_pos[4*Q_rep], acc_slot[4*Q_rep],
   // last[N], owner[N], pre[4*N], and (if ced) rep_pos/seg/slen/slot/wlo [M_rep] each.
   int* pos_h = p.pb_meta_h;
