@@ -10,6 +10,7 @@
 // file for the next start (state.cu, "kept sessions"): its sessions' blocks stay where they are, and the
 // next run opens it as it is.
 #pragma once
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -74,7 +75,7 @@ class SpillFile {
   const std::string& path() const { return path_; }
   size_t size() const { return size_; }
   bool direct() const { return direct_; }
-  bool using_uring() const { return uring_on_; }
+  bool using_uring() const { return uring_on_.load(std::memory_order_relaxed); }
   int fd() const { return fd_; }
 
  private:
@@ -93,7 +94,7 @@ class SpillFile {
   size_t size_ = 0;
   bool direct_ = true;
   bool keep_ = false;
-  bool uring_on_ = false;
+  std::atomic<bool> uring_on_{false};
   int write_qd_ = 32;
   int read_qd_ = 16;
   size_t chunk_bytes_ = 1u << 20;

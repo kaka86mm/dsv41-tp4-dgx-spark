@@ -794,6 +794,11 @@ void Model::Impl::state_drop(int h, int from) {
       s.dpool.give_off(ss.dpages.back(), kPageBytes), s.dbytes -= Pool::round(kPageBytes);
       ss.dpages.pop_back();
     }
+    if (ss.disk && ss.dpages.empty() && ss.dsnaps.empty() && ss.dend == Pool::kNone) {
+      ss.disk = false;
+      ss.kept = false;
+      ss.dseq = 0;
+    }
     return;
   }
   for (auto i = ss.snaps.upper_bound(from); i != ss.snaps.end();) {
@@ -830,7 +835,9 @@ void Model::Impl::state_copy_snaps(int src, int dst, int upto) {
   Store& s = store_of();
   const auto it = s.sess.find(src);
   if (it == s.sess.end() || src == dst) return;
+  if (upto < kSnapRows) return;
   if (it->second.disk) {
+    if (it->second.dsnaps.upper_bound(upto) == it->second.dsnaps.begin()) return;
     s.pinned.push_back(dst);
     state_unspill(src);
     s.pinned.pop_back();

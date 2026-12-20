@@ -1056,7 +1056,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (use_wide_woa4) {
     dsk::quant_mxf4_perm_p(o, R, kQ, o8q, o8s, st);
     dsk::gemm_mxf4_woa_p(o8q, o8s, R, w.woa_4, w.soa_4, kOPart, kWoaK, kOGroupRows, oq, os, st);
-    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min && !gs.has_layer(L)) {
+    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min) {
       const int scols = kDim / attn_pipe;
       for (int c = 0; c < attn_pipe; ++c) {
         const int col0 = c * scols;
@@ -1067,7 +1067,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
         CUDA_CHECK(cudaStreamWaitEvent(sa, ev_pipe[c], 0));
         tag_gpu(sa, 2, (uint32_t)L); tag_gpu(sa, 3, 10u + (uint32_t)c);
         ops::allreduce_bulk_hc_strip(ch, pbuf, false, true, R, col0, scols, scols, x, a_post, a_comb, a_pre, mid, yraw,
-                                     dumps ? sub : nullptr, pipe_blocks, sa);
+                                     (dumps || gs.has_layer(L)) ? sub : nullptr, pipe_blocks, sa,
+                                     (!dumps && gs.has_layer(L)) ? in_d : nullptr);
         tag_gpu(sa, 3, 15u + (uint32_t)c);
       }
       attn_ar_done = true;
@@ -1077,7 +1078,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (use_wide_wob4) {
     if (!fuse_o8) dsk::act_quant(o, R, kQ, o8q, o8s, st);
     dsk::gemm_woa_fp8_p(o8q, o8s, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, oq, os, st, true);
-    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min && !gs.has_layer(L)) {
+    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min) {
       const int scols = kDim / attn_pipe;
       for (int c = 0; c < attn_pipe; ++c) {
         const int col0 = c * scols;
@@ -1088,7 +1089,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
         CUDA_CHECK(cudaStreamWaitEvent(sa, ev_pipe[c], 0));
         tag_gpu(sa, 2, (uint32_t)L); tag_gpu(sa, 3, 10u + (uint32_t)c);
         ops::allreduce_bulk_hc_strip(ch, pbuf, false, true, R, col0, scols, scols, x, a_post, a_comb, a_pre, mid, yraw,
-                                     dumps ? sub : nullptr, pipe_blocks, sa);
+                                     (dumps || gs.has_layer(L)) ? sub : nullptr, pipe_blocks, sa,
+                                     (!dumps && gs.has_layer(L)) ? in_d : nullptr);
         tag_gpu(sa, 3, 15u + (uint32_t)c);
       }
       attn_ar_done = true;
@@ -1102,7 +1104,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     } else {
       dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);
     }
-    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min && !gs.has_layer(L)) {
+    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min) {
       const int scols = kDim / attn_pipe;
       for (int c = 0; c < attn_pipe; ++c) {
         const int col0 = c * scols;
@@ -1114,7 +1116,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
         CUDA_CHECK(cudaStreamWaitEvent(sa, ev_pipe[c], 0));
         tag_gpu(sa, 2, (uint32_t)L); tag_gpu(sa, 3, 10u + (uint32_t)c);
         ops::allreduce_bulk_hc_strip(ch, pbuf, false, true, R, col0, scols, scols, x, a_post, a_comb, a_pre, mid, yraw,
-                                     dumps ? sub : nullptr, pipe_blocks, sa);
+                                     (dumps || gs.has_layer(L)) ? sub : nullptr, pipe_blocks, sa,
+                                     (!dumps && gs.has_layer(L)) ? in_d : nullptr);
         tag_gpu(sa, 3, 15u + (uint32_t)c);
       }
       attn_ar_done = true;
@@ -1138,7 +1141,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   join(sa);
   // GLP spec v3 Site A (paired attention writer): project this rank's wo_b partial before its all-reduce;
   // the projection is linear, so the summed stream is the projection of the summed writer. Inactive rows
-  // (StepIn::samp[..].top_k without ops::kSampGlp) are untouched.
+  // (StepIn::samp[..].top_k without ops::kSampGlp) are untouched. With the piped strip all-reduce the
+  // correction folds into mid/yraw after the pipe joins (glp_correct_mid_after_pipe).
+  if (attn_ar_done && gs.has_layer(L))
+    glp_correct_mid_after_pipe(mid, yraw, sub, a_post, a_pre, R, gs.dir(L), gs.alpha, in_d, st);
   if (!attn_ar_done && gs.has_layer(L)) glp_project_1copy(part, R, gs.dir(L), gs.alpha, in_d, st);
   if (!attn_ar_done) {
     if (attn_bulk) {  // fused bulk all-reduce + hc_post_pre (same bits, zero sub round-trip)
@@ -1384,7 +1390,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       int v = atoi(e);
       return (v == 16 || v == 32 || v == -1) ? v : 64;
     }();
-    const int wide_moe_bm = wide_moe_bm_cfg < 0 ? (R <= 96 ? 16 : R <= 160 ? 32 : 64) : wide_moe_bm_cfg;
+    const int wide_moe_bm = wide_moe_bm_cfg < 0 ? (R <= 192 ? 16 : R <= 320 ? 32 : 64) : wide_moe_bm_cfg;
     const bool do_pipe = wide_sh() && wide_pipe >= 2 && R >= wide_pipe_min && ffn_bulk && wide_ar2() && dsk::moe_prefill_fuses(R);
     if (do_pipe) {
       dsk::MoePCfg mc;
@@ -1393,7 +1399,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
       join(sb);
       static const bool bf16rs_env = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
-      const bool bf16rs = bf16rs_env && !wx && !g_xbody;
+      const bool bf16rs = bf16rs_env && wide && !(wx & 8) && !g_xbody;
       const int scols = kDim / wide_pipe;
       for (int c = 0; c < wide_pipe; ++c) {
         mc.phases = 8 | 16;
@@ -1442,7 +1448,7 @@ ffn_after_moe:
   if (ffn_bulk) {  // fused bulk all-reduce + hc_post_pre (DSGB10_WIDE_BF16RS=1: bf16-wire RS like prefill)
     if (wide_ar2()) {
       static const bool bf16rs_env = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
-      const bool bf16rs = bf16rs_env && !wx && !g_xbody;
+      const bool bf16rs = bf16rs_env && wide && !(wx & 8) && !g_xbody;
       ops::allreduce_bulk_hc(ch, ymoe, true, bf16rs, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
     } else {
       comm::allreduce_bulk_f32(ch, ymoe, ymoe, (size_t)R * kDim, st);
@@ -1758,8 +1764,9 @@ static_assert(kVocabPart % kCertRowsCta == 0 && kMaxSessRows <= kCertRows, "cert
 __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x, const float* B, int R, int vocab0,
                                                   float* xn, comm::ArgMax* cand, uint8_t* mask, uint32_t* stats,
                                                   float bscale, const ops::StepIn* in_d, bool sampled) {
-  __shared__ float sv[1024];
-  __shared__ int si[1024];
+  __shared__ float sw32[32];
+  __shared__ int si32[32];
+  __shared__ float s_norm;
   const int b = blockIdx.x, t = threadIdx.x;
   if (b == 0) {
     for (int i = t; i < kCertCtas; i += 1024) mask[i] = 0;
@@ -1769,22 +1776,26 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
     if (t == 0) cand[b] = comm::ArgMax{-INFINITY, INT_MAX};
     return;
   }
+  const int warp = t >> 5, lane = t & 31;
   float s = 0.f;
   for (int i = t; i < kDim; i += 1024) {
     const float v = __bfloat162float(x[(size_t)b * kDim + i]);
     s = fmaf(v, v, s);
   }
-  sv[t] = s;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, o));
+  if (lane == 0) sw32[warp] = s;
   __syncthreads();
   if (t == 0) {
     float a = 0.f;
-    for (int i = 0; i < 1024; ++i) a += sv[i];
-    si[0] = __float_as_int(sqrtf(a) * 1.001f * bscale);
-    xn[b] = __int_as_float(si[0]);
+#pragma unroll
+    for (int w = 0; w < 32; ++w) a = __fadd_rn(a, sw32[w]);
+    const float nv = sqrtf(a) * 1.001f * bscale;
+    s_norm = nv;
+    xn[b] = nv;
   }
   __syncthreads();
-  const float n = __int_as_float(si[0]);
-  __syncthreads();
+  const float n = s_norm;
   const float* c = C + (size_t)b * kVocabPart;
   bool use_gum = false;
   float invT = 1.f;
@@ -1808,12 +1819,21 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
     const float lo = score - nscale * B[i];
     if (lo > m) m = lo, mi = vocab0 + i;
   }
-  sv[t] = m, si[t] = mi;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float om = __shfl_down_sync(0xffffffffu, m, o);
+    const int omi = __shfl_down_sync(0xffffffffu, mi, o);
+    if (om > m || (om == m && omi < mi)) m = om, mi = omi;
+  }
+  if (lane == 0) sw32[warp] = m, si32[warp] = mi;
   __syncthreads();
   if (t == 0) {
-    for (int i = 1; i < 1024; ++i)
-      if (sv[i] > m || (sv[i] == m && si[i] < mi)) m = sv[i], mi = si[i];
-    cand[b] = comm::ArgMax{m - eps, mi};
+    float vm = sw32[0];
+    int vmi = si32[0];
+#pragma unroll
+    for (int w = 1; w < 32; ++w)
+      if (sw32[w] > vm || (sw32[w] == vm && si32[w] < vmi)) vm = sw32[w], vmi = si32[w];
+    cand[b] = comm::ArgMax{vm - eps, vmi};
   }
 }
 // Row b: with g[b].v the largest lower bound over the ranks, a vocabulary row whose upper bound reaches it may hold
@@ -2218,7 +2238,7 @@ __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict_
   // At R > 128 under T=1.0 Gumbel-Max or fallback, direct 4-slot dense64 (2.07..4.54 ms) beats coarse+masked2d
   // across every entropy regime. Also skip coarse at any R when 100% of live rows require fallback (top_p<1/top_k/n_top).
   const bool all_fb = (s_live_cnt > 0u && s_fb_cnt == s_live_cnt) || forced;
-  const bool skip_coarse = allow_skip && (all_fb || R >= 256 || (R > 64 && (s_fb_cnt > 0u || s_gum_cnt >= 16u)));
+  const bool skip_coarse = allow_skip && (all_fb || R >= 256 || (R > 64 && s_fb_cnt > 0u) || (R >= 32 && s_gum_cnt >= 12u));
   const uint64_t fill_val = skip_coarse ? ~0ull : 0ull;
   for (int i = t; i < kCertWideTiles; i += blockDim.x) mask2d[i] = fill_val;
   if (skip_coarse) {
@@ -2896,19 +2916,21 @@ __global__ void __launch_bounds__(1024) k_cert_check_wide(const float* logits, c
 
 void Model::Impl::cert_head(int R) {
   if (R > kCertRows) die("model: a certified body of %d rows", R);
+  const int R_even = (R + 1) & ~1;
+  if (R_even < 2 || (R_even & 1) || R_even > kCertRows) die("model: a certified body of %d rows", R);
   dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
   dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
-  attn::launch(k_cert_lo, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
+  attn::launch(k_cert_lo, dim3(R_even), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale,
                (const ops::StepIn*)in_d, cert.sampled);
-  comm::argmax_rows(ch, cert.cand, cert.gcand, kCertRows, st);  // COLLECTIVE: each row's threshold over the ranks
-  attn::launch(k_cert_mask, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)cert.B,
+  comm::argmax_rows(ch, cert.cand, cert.gcand, R_even, st);  // COLLECTIVE: each row's threshold over the ranks
+  attn::launch(k_cert_mask, dim3(R_even), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)cert.B,
                (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, R, logits, cert.mask, cert.stats, cert.force,
                (const ops::StepIn*)in_d, kVocabPart * rank, cert.relax_solo, cert.sampled);
   dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
   if (cert.check) {
     dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, nullptr, chead, st);
-    attn::launch(k_cert_check, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2,
+    attn::launch(k_cert_check, dim3(R_even), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2,
                  (const float*)cert.clog, (const float*)cert.B, (const float*)cert.xn, R, (const uint8_t*)cert.mask,
                  cert.stats, (const comm::ArgMax*)cert.gcand, (const ops::StepIn*)in_d, kVocabPart * rank, cert.sampled);
   }

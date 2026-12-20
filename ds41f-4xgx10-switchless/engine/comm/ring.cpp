@@ -671,7 +671,9 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     const char* erqp = std::getenv("DSGB10_RING_RQP");
     const bool erqp_nonzero = erqp && *erqp && atoi(erqp) != 0;
     const char* ens = std::getenv("DSGB10_RING_NSLICE");
-    const bool ens_set = ens && *ens;
+    const char* ens_ax = std::getenv("DSGB10_RING_NSLICE_AX");
+    const char* ens_rs = std::getenv("DSGB10_RING_NSLICE_RS");
+    const bool ens_set = (ens && *ens) || (ens_ax && *ens_ax) || (ens_rs && *ens_rs);
     const char* ct = std::getenv("DSGB10_RING_CUT");
     I.cut_from = o.cut_from >= 0 ? o.cut_from
                                  : (ct && *ct ? atoi(ct) : ((fast >= 1 || erqp_nonzero || ens_set) ? 8192 : 0));
@@ -695,8 +697,6 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
       return v > kMaxSlices ? kMaxSlices : v;
     };
     const int ns_def = o.nslices > 0 ? o.nslices : (ens && *ens ? atoi(ens) : (fast >= 2 ? 16 : (fast >= 1 ? 8 : 4)));
-    const char* ens_ax = std::getenv("DSGB10_RING_NSLICE_AX");
-    const char* ens_rs = std::getenv("DSGB10_RING_NSLICE_RS");
     const int raw_ax = o.nslices_ax > 0 ? o.nslices_ax : (ens_ax && *ens_ax ? atoi(ens_ax) : ns_def);
     const int raw_rs = o.nslices_rs > 0 ? o.nslices_rs : (ens_rs && *ens_rs ? atoi(ens_rs) : ns_def);
     I.nslices_ax = clamp_ax(raw_ax);
@@ -704,10 +704,12 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     const char* esl = std::getenv("DSGB10_RING_RSLACK");
     const char* epipe = std::getenv("DSGB10_RING_PIPE");
     const int pipe_on = (epipe && *epipe) ? atoi(epipe) : (fast >= 1 ? 1 : 0);
-    int sl = o.rslack > 0 ? o.rslack : (esl && *esl ? atoi(esl) : ((fast >= 1 || pipe_on) ? 2 : 1));
-    if (pipe_on) sl = 2;
+    int sl = o.rslack >= 0 ? o.rslack
+                           : (esl && *esl ? atoi(esl) : ((fast >= 1 || pipe_on) ? 2 : 1));
     if (sl < 1) sl = 1;
     if (sl > kSlots - 2) sl = kSlots - 2;
+    if (pipe_on && sl < 2)
+      die("comm: relay slack %d is too small for pipelined collectives (DSGB10_RING_RSLACK / rslack: need 2)", sl);
     I.relay_slack = sl;
   }
   if (net || o.rank < 0) I.F = &fleet(o.fleet);
@@ -845,8 +847,8 @@ void Ring::Impl::bootstrap() {
     mine_next[d] = to_next[d].me;
     mine_prev[d] = to_prev[d].me;
   }
-  int32_t hello[6] = {rank, (int32_t)L.cap, direct_mode, cut_from, nslices_ax, nslices_rs};
-  int32_t got_n[6], got_p[6];
+  int32_t hello[8] = {rank, (int32_t)L.cap, direct_mode, cut_from, nslices_ax, nslices_rs, ro_mode, relay_slack};
+  int32_t got_n[8], got_p[8];
   send_all(sock_next, hello, sizeof hello);
   send_all(sock_prev, hello, sizeof hello);
   recv_all(sock_next, got_n, sizeof got_n);
@@ -860,6 +862,10 @@ void Ring::Impl::bootstrap() {
     die("comm: ranks disagree on ax slices (DSGB10_RING_NSLICE_AX: %d/%d/%d)", hello[4], got_n[4], got_p[4]);
   if (got_n[5] != hello[5] || got_p[5] != hello[5])
     die("comm: ranks disagree on rs slices (DSGB10_RING_NSLICE_RS: %d/%d/%d)", hello[5], got_n[5], got_p[5]);
+  if (got_n[6] != hello[6] || got_p[6] != hello[6])
+    die("comm: ranks disagree on read-only mode (DSGB10_RING_RO: %d/%d/%d)", hello[6], got_n[6], got_p[6]);
+  if (got_n[7] != hello[7] || got_p[7] != hello[7])
+    die("comm: ranks disagree on relay slack (DSGB10_RING_RSLACK: %d/%d/%d)", hello[7], got_n[7], got_p[7]);
   send_all(sock_next, mine_next, sizeof mine_next);
   send_all(sock_prev, mine_prev, sizeof mine_prev);
   recv_all(sock_next, theirs_next, sizeof theirs_next);

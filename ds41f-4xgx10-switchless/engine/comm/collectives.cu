@@ -34,7 +34,7 @@ struct FastDiv {
 #ifdef DSGB10_COMM_TEST_HOOKS
 // Test only: compiled into ring_test's copy of this library (dsgb10_comm_test) and out of every other build. One
 // block of a pipelined reduce-scatter, all-to-all or multi-buffer all-gather stalls for ns after posting piece
-// i + 1 and before reading piece i, at i = `piece` (or npieces - 4 if negative: the last piece whose send buffer
+// i + 1 and before reading piece i, at i = `piece` (or npieces - 5 if negative: the last piece whose send buffer
 // the short last piece reuses). That holds open the window wait_posted closes (docs/ring.md, the pipelined
 // reduce-scatters' race); the all-gather needs no wait, as each unit of its send buffer has one thread.
 struct TestStall {
@@ -44,7 +44,7 @@ struct TestStall {
 __device__ TestStall g_test_stall;
 __device__ __forceinline__ void stall_for_test(size_t i, size_t npieces) {
   const TestStall t = g_test_stall;
-  if (!t.ns || (int)blockIdx.x != t.block || (long)i != (t.piece < 0 ? (long)npieces - 4 : (long)t.piece)) return;
+  if (!t.ns || (int)blockIdx.x != t.block || (long)i != (t.piece < 0 ? (long)npieces - 5 : (long)t.piece)) return;
   if (threadIdx.x == 0) {
     uint64_t t0, tn;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -75,10 +76,14 @@ void run_mode(const std::string& dir, int use_uring, int n_pages) {
   }
 
   // Read benchmark + full byte-exact verification
+  const int step = n_pages <= 1 ? 1 : [&] {
+    for (int st = 7;; ++st)
+      if (std::gcd(st, n_pages) == 1) return st;
+  }();
   std::vector<SpillFile::ReadReq> reqs(n_pages);
   for (int i = 0; i < n_pages; ++i) {
     // Interleave offsets slightly to mimic realistic multi-session fragmentation
-    const int idx = (i * 7) % n_pages;
+    const int idx = (int)(((long long)i * step) % n_pages);
     reqs[i] = SpillFile::ReadReq{d_dst + (size_t)idx * rblock, kBlock, (size_t)idx * rblock};
   }
   const double rt0 = now_s();
