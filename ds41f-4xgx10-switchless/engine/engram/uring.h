@@ -19,11 +19,11 @@ namespace engram {
 class Uring {
  public:
   explicit Uring(unsigned entries, unsigned flags = 0) {
-    if (!init(entries, flags)) die("io_uring_setup(%u): %s", entries, strerror(errno));
+    if (!init(entries, flags, false)) die("io_uring_setup(%u): %s", entries, strerror(errno));
   }
   static std::unique_ptr<Uring> create_optional(unsigned entries, unsigned flags = 0) {
     std::unique_ptr<Uring> u(new Uring(NoDie{}));
-    if (!u->init(entries, flags)) return nullptr;
+    if (!u->init(entries, flags, true)) return nullptr;
     return u;
   }
   ~Uring() {
@@ -115,7 +115,7 @@ class Uring {
  private:
   struct NoDie {};
   explicit Uring(NoDie) {}
-  bool init(unsigned entries, unsigned flags) {
+  bool init(unsigned entries, unsigned flags, bool allow_fail) {
     io_uring_params p;
     std::memset(&p, 0, sizeof(p));
     p.flags = flags;
@@ -125,10 +125,17 @@ class Uring {
     cq_sz_ = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
     const bool single = p.features & IORING_FEAT_SINGLE_MMAP;
     if (single) sq_sz_ = cq_sz_ = sq_sz_ > cq_sz_ ? sq_sz_ : cq_sz_;
-    sq_ptr_ = map(sq_sz_, IORING_OFF_SQ_RING);
-    cq_ptr_ = single ? sq_ptr_ : map(cq_sz_, IORING_OFF_CQ_RING);
+    sq_ptr_ = map(sq_sz_, IORING_OFF_SQ_RING, allow_fail);
+    if (!sq_ptr_) return false;
+    if (single) {
+      cq_ptr_ = sq_ptr_;
+    } else {
+      cq_ptr_ = map(cq_sz_, IORING_OFF_CQ_RING, allow_fail);
+      if (!cq_ptr_) return false;
+    }
     sqes_sz_ = p.sq_entries * sizeof(io_uring_sqe);
-    sqes_ = static_cast<io_uring_sqe*>(map(sqes_sz_, IORING_OFF_SQES));
+    sqes_ = static_cast<io_uring_sqe*>(map(sqes_sz_, IORING_OFF_SQES, allow_fail));
+    if (!sqes_) return false;
     auto* sq = static_cast<uint8_t*>(sq_ptr_);
     auto* cq = static_cast<uint8_t*>(cq_ptr_);
     sq_head_ = reinterpret_cast<unsigned*>(sq + p.sq_off.head);
@@ -145,9 +152,12 @@ class Uring {
     local_tail_ = published_ = *sq_tail_;
     return true;
   }
-  void* map(size_t sz, uint64_t off) {
+  void* map(size_t sz, uint64_t off, bool allow_fail) {
     void* p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd_, off);
-    if (p == MAP_FAILED) die("io_uring mmap: %s", strerror(errno));
+    if (p == MAP_FAILED) {
+      if (allow_fail) return nullptr;
+      die("io_uring mmap: %s", strerror(errno));
+    }
     return p;
   }
 

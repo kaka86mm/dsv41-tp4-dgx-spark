@@ -256,7 +256,8 @@ void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, b
 // part has stride part_stride (kDim when sliced from [R][kDim], or cols when contiguous [R][cols]); blocks limits SM share.
 void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, int col0,
                              int cols, int part_stride, const bf16* res, const float* post, const float* comb,
-                             const float* pre, bf16* stream, bf16* yraw, bf16* sub, int blocks, cudaStream_t s);
+                             const float* pre, bf16* stream, bf16* yraw, bf16* sub, int blocks, cudaStream_t s,
+                             const StepIn* glp_in_d = nullptr);
 // allreduce_hc with the sublayer's mixes riding along (single-pass mHC needs them only here): chunks
 // [nchunks][R][25] is attn::hc_project of this rank's copy (columns [5120 rank, 5120 rank + 5120) of
 // res); their sum in chunk order is sent with part, the four ranks' sums are added in rank order, and

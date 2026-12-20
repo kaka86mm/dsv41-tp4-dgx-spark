@@ -77,6 +77,8 @@ static float frnd(uint32_t& r) {
 int main() {
   cudaStream_t st;
   CK(cudaStreamCreate(&st));
+  setenv("DSGB10_MOE_DN_M", "8", 1);  // exercise k_moe_down_v2_54 on M = 5..8
+  unsetenv("DSGB10_FUSED_MOE_R8");
 
   const size_t w_bytes = (size_t)kE * kInter * kDim / 2;   // w1/w3/w2 per-matrix bytes (all equal)
   const size_t s_bytes = (size_t)kE * kInter * (kDim / 32);  // per-matrix tiled scale bytes (all equal)
@@ -122,6 +124,24 @@ int main() {
   CK(cudaFree(src_w));
   CK(cudaFree(src_s));
 
+  // ---- synthetic MXFP4 copies of the shared expert (tiled FP4 weights + ue8m0 scales) ----
+  const size_t sh4_w_bytes = sh_bytes / 2;
+  const size_t sh4_s_bytes = sh_bytes / 32;
+  uint8_t *sh4w1, *sh4s1, *sh4w3, *sh4s3, *sh4w2, *sh4s2;
+  CK(cudaMalloc(&sh4w1, sh4_w_bytes)); CK(cudaMalloc(&sh4s1, sh4_s_bytes));
+  CK(cudaMalloc(&sh4w3, sh4_w_bytes)); CK(cudaMalloc(&sh4s3, sh4_s_bytes));
+  CK(cudaMalloc(&sh4w2, sh4_w_bytes)); CK(cudaMalloc(&sh4s2, sh4_s_bytes));
+  {
+    k_fill_e2m1<<<256, 256, 0, st>>>(sh4w1, sh4_w_bytes, 601);
+    k_fill_e2m1<<<256, 256, 0, st>>>(sh4w3, sh4_w_bytes, 602);
+    k_fill_e2m1<<<256, 256, 0, st>>>(sh4w2, sh4_w_bytes, 603);
+    k_fill_scale_coded<<<64, 256, 0, st>>>(sh4s1, sh4_s_bytes, 611);
+    k_fill_scale_coded<<<64, 256, 0, st>>>(sh4s3, sh4_s_bytes, 612);
+    k_fill_scale_coded<<<64, 256, 0, st>>>(sh4s2, sh4_s_bytes, 613);
+    CK(cudaGetLastError());
+  }
+  CK(cudaStreamSynchronize(st));
+
   dsk::MoeWeights mw_raw{};
   mw_raw.w1 = w1; mw_raw.s1 = s1;
   mw_raw.w3 = w3; mw_raw.s3 = s3;
@@ -145,6 +165,25 @@ int main() {
   mw_coded.c1 = {code, (uint32_t)b1 * 0x01010101u};
   mw_coded.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
   mw_coded.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
+
+  dsk::MoeWeights mw4_raw = mw_raw;
+  mw4_raw.sh_w1_4 = sh4w1; mw4_raw.sh_s1_4 = sh4s1;
+  mw4_raw.sh_w3_4 = sh4w3; mw4_raw.sh_s3_4 = sh4s3;
+  mw4_raw.sh_w2_4 = sh4w2; mw4_raw.sh_s2_4 = sh4s2;
+  const size_t sn13 = dsk::scale_code_words(1, kInter, kDim / 32);
+  const size_t sn2 = dsk::scale_code_words(1, kDim, kInter / 32);
+  uint32_t* shcode;
+  CK(cudaMalloc(&shcode, (2 * sn13 + sn2) * sizeof(uint32_t)));
+  int sb1 = 0, sb3 = 0, sb2 = 0;
+  dsk::scale_code(sh4s1, 1, kInter, kDim / 32, shcode, &sb1, st);
+  dsk::scale_code(sh4s3, 1, kInter, kDim / 32, shcode + sn13, &sb3, st);
+  dsk::scale_code(sh4s2, 1, kDim, kInter / 32, shcode + 2 * sn13, &sb2, st);
+  dsk::MoeWeights mw4_coded = mw4_raw;
+  mw4_coded.c1 = mw_coded.c1; mw4_coded.c3 = mw_coded.c3; mw4_coded.c2 = mw_coded.c2;
+  mw4_coded.sh_c1 = {shcode, (uint32_t)sb1 * 0x01010101u};
+  mw4_coded.sh_c3 = {shcode + sn13, (uint32_t)sb3 * 0x01010101u};
+  mw4_coded.sh_c2 = {shcode + 2 * sn13, (uint32_t)sb2 * 0x01010101u};
+  printf("decode MoE port test: MXFP4 shared scales coded sbases=%d/%d/%d\n", sb1, sb3, sb2);
 
   // ---- activations ----
   uint8_t *xq, *xs;
@@ -185,12 +224,19 @@ int main() {
   CK(cudaMalloc(&dy_got, (size_t)kMmax * kDim * sizeof(float)));
 
   auto run_once = [&](int M, bool coded, bool routed, int up_opt, int up16_opt, int dn_opt, int fused_min,
-                      float* out) {
+                      float* out, int r8_min = 0, bool use_sh4 = false) {
+    if (r8_min > 0) {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "%d", r8_min);
+      setenv("DSGB10_FUSED_MOE_R8", buf, 1);
+    } else {
+      unsetenv("DSGB10_FUSED_MOE_R8");
+    }
     dsk::moe_decode_port_override(up_opt, up16_opt, dn_opt, fused_min);
     CK(cudaMemsetAsync(ws, 0, ws_bytes, st));
     CK(cudaMemsetAsync(out, 0xFF, (size_t)M * kDim * sizeof(float), st));
     dsk::MoeCfg cfg{};
-    const dsk::MoeWeights& mw = coded ? mw_coded : mw_raw;
+    const dsk::MoeWeights& mw = use_sh4 ? (coded ? mw4_coded : mw4_raw) : (coded ? mw_coded : mw_raw);
     if (routed)
       dsk::moe_routed(xq, xs, M, dlog, dbias, kE, 1.5f, mw, ws, out, cfg, st, nullptr, nullptr);
     else
@@ -199,9 +245,9 @@ int main() {
   };
 
   auto compare = [&](int M, bool coded, bool routed, const char* label, int up_opt, int up16_opt, int dn_opt,
-                     int fused_min, int& fails) {
-    run_once(M, coded, routed, 0, 0, 0, 0, dy_ref);
-    run_once(M, coded, routed, up_opt, up16_opt, dn_opt, fused_min, dy_got);
+                     int fused_min, int& fails, int r8_min = 0, bool use_sh4 = false) {
+    run_once(M, coded, routed, 0, 0, 0, 0, dy_ref, 0, use_sh4);
+    run_once(M, coded, routed, up_opt, up16_opt, dn_opt, fused_min, dy_got, r8_min, use_sh4);
     std::vector<float> ref((size_t)M * kDim), got((size_t)M * kDim);
     CK(cudaMemcpy(ref.data(), dy_ref, ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(got.data(), dy_got, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -225,10 +271,31 @@ int main() {
 
   int fails = 0;
   printf("[1] M=1..8: baseline (0,0,0,0) vs optimized (1,1,1,0) [unfused k_moe_up_v2 + down v2]\n");
-  for (int M : {1, 2, 4, 6, 8})
+  for (int M : {1, 2, 4, 5, 6, 8})
     for (int routed = 0; routed < 2; ++routed)
       for (int coded = 0; coded < 2; ++coded)
         compare(M, coded != 0, routed != 0, "up+dn opt", 1, 1, 1, 0, fails);
+
+  printf("[2b] M=1,2,4,5,6,8: fused r8 (DSGB10_FUSED_MOE_R8=1) vs baseline\n");
+  for (int M : {1, 2, 4, 5, 6, 8})
+    for (int routed = 0; routed < 2; ++routed)
+      for (int coded = 0; coded < 2; ++coded)
+        compare(M, coded != 0, routed != 0, "fused r8", 1, 1, 1, 0, fails, 1);
+
+  printf("[2c] MXFP4 shared expert (sh_w1_4/sh_w3_4/sh_w2_4): up_v2+down_v2_54 and fused r8 (M=1,4,6),\n");
+  printf("     up16+down16 and fused r16 (M=9,16) vs baseline\n");
+  for (int M : {1, 4, 6})
+    for (int routed = 0; routed < 2; ++routed)
+      for (int coded = 0; coded < 2; ++coded) {
+        compare(M, coded != 0, routed != 0, "up+dn54 sh4", 1, 1, 1, 0, fails, 0, true);
+        compare(M, coded != 0, routed != 0, "fused r8 sh4", 1, 1, 1, 0, fails, 1, true);
+      }
+  for (int M : {9, 16})
+    for (int routed = 0; routed < 2; ++routed)
+      for (int coded = 0; coded < 2; ++coded) {
+        compare(M, coded != 0, routed != 0, "up16+dn sh4", 1, 1, 1, 0, fails, 0, true);
+        compare(M, coded != 0, routed != 0, "fused r16 sh4", 1, 1, 1, 9, fails, 0, true);
+      }
 
   printf("[2] M=9,12,16: baseline vs unfused optimized (1,1,1,0) and fused (1,1,1,9)\n");
   for (int M : {9, 12, 16})
@@ -255,6 +322,11 @@ int main() {
   CK(cudaFree(shw1)); CK(cudaFree(shs1));
   CK(cudaFree(shw3)); CK(cudaFree(shs3));
   CK(cudaFree(shw2)); CK(cudaFree(shs2));
+  CK(cudaFree(sh4w1)); CK(cudaFree(sh4s1));
+  CK(cudaFree(sh4w3)); CK(cudaFree(sh4s3));
+  CK(cudaFree(sh4w2)); CK(cudaFree(sh4s2));
+  CK(cudaFree(shcode));
+  unsetenv("DSGB10_FUSED_MOE_R8");
   CK(cudaStreamDestroy(st));
   printf("%s (%d failures)\n", fails == 0 ? "ALL DECODE MOE PORT TESTS PASSED" : "DECODE MOE PORT TESTS FAILED",
          fails);

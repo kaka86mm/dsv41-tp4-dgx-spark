@@ -573,13 +573,22 @@ void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, b
   CUDA_CHECK(cudaGetLastError());
 }
 
+__device__ __forceinline__ bool glp_strip_row_on(const StepIn* in_d, int r) {
+  if (in_d == nullptr) return true;
+  if (!(r < in_d->rows)) return false;
+  int s = in_d->sess[r];
+  s = s < 0 ? 0 : (s >= kMaxSess ? kMaxSess - 1 : s);
+  return (in_d->samp[s].top_k & kSampGlp) != 0;
+}
+
 template <bool kInF32, bool kBf16Wire>
 __global__ void __launch_bounds__(1024)
     k_allreduce_bulk_hc_strip(comm::DevChannel ch, const uint8_t* __restrict__ part, size_t nbytes, uint32_t chunk,
                               int col0, int cols, int part_stride, int part_col0, const uint16_t* __restrict__ res,
                               const float* __restrict__ post, const float* __restrict__ comb,
                               const float* __restrict__ pre, uint16_t* __restrict__ stream,
-                              uint16_t* __restrict__ yraw, uint16_t* __restrict__ sub) {
+                              uint16_t* __restrict__ yraw, uint16_t* __restrict__ sub,
+                              const StepIn* __restrict__ glp_in_d) {
   constexpr bool kWireBf16 = !kInF32 || kBf16Wire;
   constexpr int N = kWireBf16 ? 8 : 4;
   using Vec = std::conditional_t<kWireBf16, uint4, uint2>;
@@ -655,7 +664,8 @@ __global__ void __launch_bounds__(1024)
         else sv = __ldcv(reinterpret_cast<const uint2*>(p) + j);
         const uint32_t elem = (uint32_t)(elem_base + ((size_t)k * qchunks + j) * N);
         const int r = (int)(elem / (uint32_t)cols), d0 = col0 + (int)(elem % (uint32_t)cols);
-        if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = sv;
+        if (sub && glp_strip_row_on(glp_in_d, r))
+          *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = sv;
         if constexpr (N == 8) {
           hc_post_pre_u2<false>(make_uint2(sv.x, sv.y), r, d0, res, post, comb, pre, stream, yraw);
           hc_post_pre_u2<false>(make_uint2(sv.z, sv.w), r, d0 + 4, res, post, comb, pre, stream, yraw);
@@ -679,7 +689,8 @@ __global__ void __launch_bounds__(1024)
 
 void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, int col0,
                              int cols, int part_stride, const bf16* res, const float* post, const float* comb,
-                             const float* pre, bf16* stream, bf16* yraw, bf16* sub, int blocks, cudaStream_t s) {
+                             const float* pre, bf16* stream, bf16* yraw, bf16* sub, int blocks, cudaStream_t s,
+                             const StepIn* glp_in_d) {
   if (R < 1 || R > kMaxRows) die("allreduce_bulk_hc_strip: %d rows", R);
   if (col0 < 0 || (col0 & 7) || cols < 128 || (cols & 127) || col0 + cols > kDim)
     die("allreduce_bulk_hc_strip: bad strip col0=%d cols=%d", col0, cols);
@@ -704,13 +715,13 @@ void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool 
   uint16_t* sb_o = reinterpret_cast<uint16_t*>(sub);
   if (!f32)
     k_allreduce_bulk_hc_strip<false, true><<<b, 1024, 0, s>>>(ch, p, nbytes, chunk, col0, cols, part_stride, part_col0,
-                                                              r, post, comb, pre, st_o, yr_o, sb_o);
+                                                              r, post, comb, pre, st_o, yr_o, sb_o, glp_in_d);
   else if (bf16_wire)
     k_allreduce_bulk_hc_strip<true, true><<<b, 1024, 0, s>>>(ch, p, nbytes, chunk, col0, cols, part_stride, part_col0,
-                                                             r, post, comb, pre, st_o, yr_o, sb_o);
+                                                             r, post, comb, pre, st_o, yr_o, sb_o, glp_in_d);
   else
     k_allreduce_bulk_hc_strip<true, false><<<b, 1024, 0, s>>>(ch, p, nbytes, chunk, col0, cols, part_stride, part_col0,
-                                                              r, post, comb, pre, st_o, yr_o, sb_o);
+                                                              r, post, comb, pre, st_o, yr_o, sb_o, glp_in_d);
   CUDA_CHECK(cudaGetLastError());
 }
 

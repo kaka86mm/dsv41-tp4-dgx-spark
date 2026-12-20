@@ -2224,7 +2224,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     }();
     dsk::MoePCfg dsh;
     // DSpark has E=128, topK=3: at R=480 avg rows/expert = 11.25 (99.99% <= 32), so tile_rows=32 up to R<=640 avoids 2x wasted MMA padding.
-    dsh.tile_rows = wide_moe_bm_cfg < 0 ? (R <= 160 ? 16 : 64) : wide_moe_bm_cfg;
+    dsh.tile_rows = wide_moe_bm_cfg < 0 ? (R <= 160 ? 16 : R <= 640 ? 32 : 64) : wide_moe_bm_cfg;
     if (w.moe.sh_w1_4 && w.moe.sh_w3_4 && w.moe.sh_w2_4) {
       uint8_t* s4q = reinterpret_cast<uint8_t*>(b.bqb);  // free during FFN: [kWideRows][8192] bf16 >= R * 2720 B
       uint8_t* s4s = s4q + (((size_t)R * (kDim / 2) + 255) & ~(size_t)255);

@@ -452,6 +452,9 @@ void glp_project_1copy(ops::bf16* sub, int R, const float* dir, float alpha, con
                        cudaStream_t st);
 void glp_project_4copy(ops::bf16* x, ops::bf16* yraw, const float* pre, int R, const float* dir, float alpha,
                        const ops::StepIn* in_d, cudaStream_t st);
+void glp_correct_mid_after_pipe(ops::bf16* mid, ops::bf16* yraw, const ops::bf16* sub, const float* a_post,
+                                const float* a_pre, int R, const float* dir, float alpha,
+                                const ops::StepIn* in_d, cudaStream_t st);
 #endif
 
 }  // namespace model

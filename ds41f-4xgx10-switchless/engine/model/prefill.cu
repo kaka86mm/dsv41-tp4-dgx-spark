@@ -62,8 +62,11 @@ static bool pf_qnorm_fuse_on() {
   static const bool v = pf_env_flag("DSGB10_PF_QNORM_FUSE");
   return v;
 }
-static bool pf_ag_comp_on() {
-  static const bool v = pf_env_flag("DSGB10_PF_AG_COMP");
+static int pf_ag_comp_mode() {
+  static const int v = []() {
+    const char* e = std::getenv("DSGB10_PF_AG_COMP");
+    return (e && *e) ? std::atoi(e) : 0;
+  }();
   return v;
 }
 static bool pf_ag_kvq_on() {
@@ -746,7 +749,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const size_t comp_j0 = ncomp ? (size_t)(a / comp_ratio) : 0;
   const size_t comp_qe = ncomp ? (size_t)(Q / comp_ratio) : 0;
   bool do_ag_comp = false;
-  if (ncomp && pf_ag_comp_on() && M == 4 * Q && (a % (4 * comp_ratio) == 0) && (Q % (4 * comp_ratio) == 0) &&
+  if (ncomp && pf_ag_comp_mode() == 1 && M == 4 * Q && (a % (4 * comp_ratio) == 0) && (Q % (4 * comp_ratio) == 0) &&
       (comp_ratio == 1 || Q >= 16)) {
     const KvSrc& k = kvs[kv_slot(L)];
     if ((k.cap % 4 == 0) && (comp_j0 + 4 * comp_qe <= (size_t)k.cap) &&
@@ -768,7 +771,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   if (pr) prof_rec(p, Prefill::kPrAgAttn, st);
   if (p.dp_attn && L < 20) {
     cs_after(p, st, 0);
-    comm::AgSeg ag[comm::kMaxAgSegs];
+    comm::AgSeg ag[comm::kMaxAgSegs + 2];
     int nag = 0;
     if (do_ag_kvq) {
       uint8_t* lkv0 = p.lin_kv + (size_t)(a - base) * kHead;
@@ -969,7 +972,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     }
     return;
   }
-  comm::AgSeg ag[comm::kMaxAgSegs];
+  comm::AgSeg ag[comm::kMaxAgSegs + 2];
   int nag = 0;
   ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
   if (do_ag_kvq) {
@@ -1521,7 +1524,7 @@ void Model::Impl::ced_project(int M) {
   const KvSrc& k = kvs[kv_slot(L)];
   const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
   const size_t j0 = (size_t)p.a_cur, qe = (size_t)p.rq;
-  const bool do_ag_comp = pf_ag_comp_on() && M == 4 * p.rq && (p.a_cur % 4 == 0) && (p.rq % 4 == 0) &&
+  const bool do_ag_comp = pf_ag_comp_mode() >= 1 && M == 4 * p.rq && (p.a_cur % 4 == 0) && (p.rq % 4 == 0) &&
                           (k.cap % 4 == 0) && (j0 + 4 * qe <= (size_t)k.cap) &&
                           ((((uintptr_t)(k.iksc + j0 * 4)) & 15) == 0);
   if (do_ag_comp) {

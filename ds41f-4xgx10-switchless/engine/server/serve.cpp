@@ -1078,8 +1078,10 @@ class Server {
   // partial unspill (DSGB10_PARTIAL_UNSPILL=1, default): inspect the common prefix before touching SSD
   // — skip disk reads completely on cold starts, and trim discarded tail pages on disk before reading
   // when continuing an own session from an earlier snapshot.
-  void unspill(const fe::SubmitHeader& h, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans,
+  void unspill(const Request& rq, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans,
                bool allow_drop) {
+    if (Io::cancelled(rq)) return;
+    const fe::SubmitHeader& h = rq.h;
     Session* S = find(h.session_id);
     Session* x = S;
     uint64_t id = h.session_id;
@@ -1280,7 +1282,7 @@ class Server {
         const Request& rq = ready_[i];
         const int n = (int)rq.prompt.size();
         if (n < 1 || n > kBatchWarmMaxCtx || !rq.spans.empty() || Io::cancelled(rq)) continue;
-        unspill(rq.h, rq.prompt, rq.spans, false);
+        unspill(rq, rq.prompt, rq.spans, false);
         if (Session* ex = find(rq.h.session_id)) {
           if (!flying_.count(rq.h.session_id) && ex->slot >= 0 && fits(ex->slot, need_clamped(rq)))
             own_res[ex->slot] = 1;
@@ -1405,21 +1407,40 @@ class Server {
             const uint32_t h_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
             if (src->mode_flags != h_mode) {
               src = nullptr;  // different mode: force a cold start, never reuse its KV/snapshots
-            } else if (m_.state_info(src->h).on_disk) {
-              ok = false;
             } else {
-              const int p = std::min(lcp(src->hist, rq.prompt), n - 1);
+              int p = std::min(lcp(src->hist, rq.prompt), n - 1);
+              // Wave 11E: collision-free vision prefix guard: clamp common prefix before any differing image span
+              if (!src->img_spans.empty() || !rq.spans.empty()) {
+                const size_t ncmp = std::max(src->img_spans.size(), rq.spans.size());
+                for (size_t k = 0; k < ncmp; ++k) {
+                  const bool ha = k < src->img_spans.size(), hb = k < rq.spans.size();
+                  if (ha && hb && src->img_spans[k].start == rq.spans[k].start &&
+                      src->img_spans[k].rows == rq.spans[k].rows && src->img_spans[k].hash == rq.spans[k].hash)
+                    continue;
+                  int cut = p;
+                  if (ha) cut = std::min(cut, (int)src->img_spans[k].start);
+                  if (hb) cut = std::min(cut, (int)rq.spans[k].start);
+                  p = std::max(0, cut);
+                  break;
+                }
+                for (const fe::ImageSpan& sp : rq.spans)
+                  if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
+              }
               const Plan fpl = choose(*src, false, p, n);
               if (fpl.how != kCold) {
-                const int new_len = n - fpl.q;
-                const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
-                if (bp_warm && n <= kBatchWarmMaxCtx && !flying_.count(h.base_session_id) && fpl.q > 0 &&
-                    new_len >= 1 && new_len <= max_tok && (plan_dec_ok(*src, fpl) || ced_ok)) {
-                  pl = fpl;
-                  src_id = h.base_session_id;
-                  warm_fork = true;
+                if (m_.state_info(src->h).on_disk) {
+                  ok = false;  // a warm fork needs src's blocks in the store
                 } else {
-                  ok = false;
+                  const int new_len = n - fpl.q;
+                  const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
+                  if (bp_warm && n <= kBatchWarmMaxCtx && !flying_.count(h.base_session_id) && fpl.q > 0 &&
+                      new_len >= 1 && new_len <= max_tok && (plan_dec_ok(*src, fpl) || ced_ok)) {
+                    pl = fpl;
+                    src_id = h.base_session_id;
+                    warm_fork = true;
+                  } else {
+                    ok = false;
+                  }
                 }
               }
             }
@@ -1871,7 +1892,7 @@ class Server {
     Turn resumed;
     Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
     forget_evicted();
-    unspill(h, prompt, f.rq.spans, true);
+    unspill(f.rq, prompt, f.rq.spans, true);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);
@@ -1961,8 +1982,8 @@ class Server {
       if (!src_live && q > 0) v.push_back({kStLoad, src->h, q, 0});
       if (pl.how == kSnap) v.push_back({kStRestore, src->h, pl.snap, 0});
       if (pl.how == kEnd) v.push_back({kStRestoreEnd, src->h, 0, 0});
-      if (src != S) v.push_back({kStCopySnaps, src->h, S->h, q});  // a fork: src's snapshots are S's too
-      else v.push_back({kStDrop, S->h, q, 0});                     // S forgets what follows q
+      if (src != S && q > 0) v.push_back({kStCopySnaps, src->h, S->h, q});  // a fork: src's snapshots are S's too
+      else if (src == S) v.push_back({kStDrop, S->h, q, 0});                // S forgets what follows q
     } else if (src == S) {
       v.push_back({kStDrop, S->h, 0, 0});  // mode changed on its own session: cold restart from 0
     }

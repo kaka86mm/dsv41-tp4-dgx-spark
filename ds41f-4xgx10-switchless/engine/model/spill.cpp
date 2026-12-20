@@ -112,7 +112,7 @@ SpillFile::SpillFile(const std::string& base, size_t bytes, size_t staging, bool
   chunk_bytes_ = ((size_t)chunk_kb * 1024u + kPoolGrain - 1) / kPoolGrain * kPoolGrain;
   if (want_uring) {
     ruring_ = engram::Uring::create_optional(64);
-    uring_on_ = (ruring_ != nullptr);
+    uring_on_.store(ruring_ != nullptr, std::memory_order_relaxed);
   }
   if (const int smib = env_int("DSGB10_SPILL_STAGING_MIB", 0, 0, 2048); smib > 0)
     staging = (size_t)smib << 20;
@@ -154,6 +154,7 @@ SpillFile::~SpillFile() {
 }
 
 uint64_t SpillFile::write(const void* src, size_t bytes, size_t off, cudaStream_t st) {
+  if (bytes == 0) die("spill: a write of 0 bytes at %zu is not supported", off);
   const size_t n = Pool::round(bytes);
   if (off + n > size_) die("spill: a write of %zu bytes at %zu past the file's %zu", n, off, size_);
   size_t at;
@@ -353,8 +354,8 @@ void SpillFile::read_batch(const ReadReq* reqs, size_t n, cudaStream_t st,
       if (sl.rem_bytes == 0) {
         const size_t ridx = sl.req_idx;
         CUDA_CHECK(cudaMemcpyAsync(reqs[ridx].dst, rbuf_[c.owner], sl.total_n, cudaMemcpyHostToDevice, st));
-        if (on_copied) on_copied(ctx, ridx);
         CUDA_CHECK(cudaEventRecord(rev_[c.owner], st));
+        if (on_copied) on_copied(ctx, ridx);
         if (!direct_) posix_fadvise(fd_, (off_t)reqs[ridx].off, (off_t)sl.total_n, POSIX_FADV_DONTNEED);
         sl.active = false;
         --active_slots;
@@ -365,7 +366,9 @@ void SpillFile::read_batch(const ReadReq* reqs, size_t n, cudaStream_t st,
 }
 
 void SpillFile::writer() {
-  std::unique_ptr<engram::Uring> wuring = uring_on_ ? engram::Uring::create_optional(128) : nullptr;
+  std::unique_ptr<engram::Uring> wuring =
+      uring_on_.load(std::memory_order_relaxed) ? engram::Uring::create_optional(128) : nullptr;
+  if (!wuring) uring_on_.store(false, std::memory_order_relaxed);  // writer fell back to pwrite
   cudaEvent_t waited = nullptr;
   double t_landed = 0;
   for (;;) {
@@ -394,13 +397,31 @@ void SpillFile::writer() {
       const size_t nj = batch.size();
       std::vector<size_t> sub_off(nj, 0), rem_bytes(nj, 0);
       std::vector<bool> job_done(nj, false);
-      for (size_t k = 0; k < nj; ++k) rem_bytes[k] = batch[k].n;
+      size_t next_job = 0, head_done = 0, total_done = 0;
+      for (size_t k = 0; k < nj; ++k) {
+        rem_bytes[k] = batch[k].n;
+        if (batch[k].n == 0) {
+          job_done[k] = true;
+          ++total_done;
+        }
+      }
+      bool init_notify = false;
+      if (total_done > 0) {
+        std::lock_guard<std::mutex> l(mu_);
+        const size_t limit = (!direct_ && total_done == nj) ? nj - 1 : nj;
+        while (head_done < limit && job_done[head_done]) {
+          q_.pop_front();
+          done_ = batch[head_done].seq;
+          ++head_done;
+          init_notify = true;
+        }
+      }
+      if (init_notify) cv_.notify_all();
       constexpr int kMaxTok = 128;
       UringChunk toks[kMaxTok];
       std::vector<int> retry_q;
       retry_q.reserve(kMaxTok);
       const int max_qd = std::min(write_qd_, (int)wuring->sq_entries() / 2);
-      size_t next_job = 0, head_done = 0, total_done = 0;
       int inflight = 0;
 
       auto alloc_tok = [&]() -> int {
@@ -471,6 +492,7 @@ void SpillFile::writer() {
             {
               std::lock_guard<std::mutex> l(mu_);
               stage_pool_.give_off(batch[k].at, batch[k].n);
+              notify = true;  // staging space was freed: wake write() even if k > head_done
               // Buffered fallback: do not publish the final job of the batch until fdatasync and
               // fadvise(DONTNEED) have run below, so wait(seq) implies zero page-cache residency.
               const size_t limit = (!direct_ && total_done == nj) ? nj - 1 : nj;

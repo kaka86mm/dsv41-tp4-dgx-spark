@@ -607,6 +607,9 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, MIN_CTA) k_gemm_fp8_
     }
   };
 
+  const int ldx = a.ldx ? a.ldx : K;
+  const int grp = (a.group_rows > 0) ? (n_base / a.group_rows) : 0;
+  const int lds = ldx / 32;
   // Collapsed cp.async SMEM base offset: ((r0 + j*(NTH/4)) >> 1) & 3 == (r0 >> 1) & 3 for NTH % 32 == 0.
   const int r0 = tid >> 2, c0 = tid & 3;
   const uint32_t ab_off = (uint32_t)(r0 * 64 + 16 * (c0 ^ ((r0 >> 1) & 3)));
@@ -618,7 +621,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, MIN_CTA) k_gemm_fp8_
     const int row = m0 + r0 + j * (NTH >> 2);
     const bool ok = row < M;
     if (ok) aok_mask |= (1u << j);
-    asrc[j] = a.xq + (size_t)(ok ? row : 0) * K + 16 * c0;
+    asrc[j] = a.xq + (size_t)(ok ? row : 0) * ldx + (size_t)grp * K + 16 * c0;
   }
 
   // Collapsed B pointers: 1 base ptr + uniform stride for Bf16, 2 base ptrs (w1, w3) for SwiGLU.
@@ -632,7 +635,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, MIN_CTA) k_gemm_fp8_
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi) {
     const int row = min(m0 + wm * WM + mi * 16 + g + 8 * (lane & 1), M - 1);
-    sfa_p[mi] = reinterpret_cast<const uint16_t*>(a.xs + (size_t)row * KB);
+    sfa_p[mi] = reinterpret_cast<const uint16_t*>(a.xs + (size_t)row * lds + (size_t)grp * KB);
   }
   const uint16_t* sfb_p[NSFB];
 #pragma unroll
@@ -790,6 +793,44 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32, MIN_CTA) k_gemm_fp8_
         stg128<true>(sg.y + (size_t)row * ld + n_base + 8 * c8,
                      *reinterpret_cast<const uint4*>(&sC[r * LDC + 8 * c8]), pol_c);
     }
+  } else if constexpr (EPI == kEpiActQuant) {
+    constexpr int NB = BN / 32;
+    static_assert((BM * NB) % (NTH / 4) == 0, "act_quant epilogue passes");
+    for (int u0 = 0; u0 < BM * NB; u0 += NTH / 4) {
+      const int u = u0 + tid / 4, r = u / NB, jb = u % NB, row = m0 + r, c = 32 * jb + 8 * (lane & 3);
+      float v[8];
+      bf16x8(*reinterpret_cast<const uint4*>(&sC[r * LDC + c]), v);
+      uint32_t e;
+      const uint2 qv = quant8(v, e);
+      if (row < M) {
+        *reinterpret_cast<uint2*>(a.hq + (size_t)row * a.n_inter + n_base + c) = qv;
+        if ((lane & 3) == 0) a.hs[(size_t)row * (a.n_inter / 32) + n_base / 32 + jb] = (uint8_t)e;
+      }
+    }
+  } else if constexpr (EPI == kEpiActQuantFp4) {
+    constexpr int NB = BN / 32;
+    static_assert((BM * NB) % (NTH / 4) == 0, "act_quant_fp4 epilogue passes");
+    const int sub = lane & 3;
+    for (int u0 = 0; u0 < BM * NB; u0 += NTH / 4) {
+      const int u = u0 + tid / 4, r = u / NB, jb = u % NB, row = m0 + r, c = 32 * jb + 8 * sub;
+      float v[8];
+      bf16x8(*reinterpret_cast<const uint4*>(&sC[r * LDC + c]), v);
+      float amax = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                         fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+      const uint32_t ex = act_scale_byte_fp4(amax);
+      const float inv = __uint_as_float((254u - ex) << 23);
+      const uint32_t b0 = e2m1x2_pack(v[0] * inv, v[1] * inv);
+      const uint32_t b1 = e2m1x2_pack(v[2] * inv, v[3] * inv);
+      const uint32_t b2 = e2m1x2_pack(v[4] * inv, v[5] * inv);
+      const uint32_t b3 = e2m1x2_pack(v[6] * inv, v[7] * inv);
+      if (row < M) {
+        *reinterpret_cast<uint32_t*>(a.hq + (size_t)row * (a.n_inter / 2) + (n_base / 2) + 16 * jb + 4 * sub) =
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        if (sub == 0) a.hs[(size_t)row * (a.n_inter / 32) + n_base / 32 + jb] = (uint8_t)ex;
+      }
+    }
   } else {
     constexpr int NB = BN / 64;
     static_assert((BM * NB) % (NTH / 4) == 0, "epilogue passes");
@@ -820,7 +861,7 @@ void configure_fp8_swz(GemmArgs& a, int BM, int BN, int ntiles, int epi, int swz
   if (swz_cfg <= 0 || swz_cfg == 6) return;
 
   const size_t n_total = (epi == kEpiSwiglu) ? (size_t)2 * a.n_inter : (size_t)ntiles * BN;
-  const size_t x_bytes = (size_t)a.M * a.K;
+  const size_t x_bytes = (size_t)a.M * (a.ldx ? a.ldx : a.K);
   const size_t w_bytes = n_total * a.K;
   const size_t y_bytes = (epi == kEpiBf16) ? (size_t)a.M * n_total * 2 : 0;
   const bool use_y_hint = (swz_cfg == 1 || swz_cfg == 3 || swz_cfg == 4 || swz_cfg == 5 || swz_cfg == 7);
@@ -4585,16 +4626,36 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs(comm::DevChannel ch, Strip
         *reinterpret_cast<uint2*>(a.out + (size_t)r * a.ld_out + col) =
             make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
       } else {
-        float f[8];
-        comm::sum8_bf16(ch, s, qoff + (size_t)j * 16, f);
+        const int p = comm::slot(s);
+        const size_t o = qoff + (size_t)j * 16;
+        const uint4 v0 = comm::ld_cv16(ch.src[p][0] + o);
+        const uint4 v1 = comm::ld_cv16(ch.src[p][1] + o);
+        const uint4 v2 = comm::ld_cv16(ch.src[p][2] + o);
+        const uint4 v3 = comm::ld_cv16(ch.src[p][3] + o);
+        float f0 = __uint_as_float(v0.x << 16), f1 = __uint_as_float(v0.x & 0xffff0000u);
+        float f2 = __uint_as_float(v0.y << 16), f3 = __uint_as_float(v0.y & 0xffff0000u);
+        float f4 = __uint_as_float(v0.z << 16), f5 = __uint_as_float(v0.z & 0xffff0000u);
+        float f6 = __uint_as_float(v0.w << 16), f7 = __uint_as_float(v0.w & 0xffff0000u);
+        f0 += __uint_as_float(v1.x << 16); f1 += __uint_as_float(v1.x & 0xffff0000u);
+        f2 += __uint_as_float(v1.y << 16); f3 += __uint_as_float(v1.y & 0xffff0000u);
+        f4 += __uint_as_float(v1.z << 16); f5 += __uint_as_float(v1.z & 0xffff0000u);
+        f6 += __uint_as_float(v1.w << 16); f7 += __uint_as_float(v1.w & 0xffff0000u);
+        f0 += __uint_as_float(v2.x << 16); f1 += __uint_as_float(v2.x & 0xffff0000u);
+        f2 += __uint_as_float(v2.y << 16); f3 += __uint_as_float(v2.y & 0xffff0000u);
+        f4 += __uint_as_float(v2.z << 16); f5 += __uint_as_float(v2.z & 0xffff0000u);
+        f6 += __uint_as_float(v2.w << 16); f7 += __uint_as_float(v2.w & 0xffff0000u);
+        f0 += __uint_as_float(v3.x << 16); f1 += __uint_as_float(v3.x & 0xffff0000u);
+        f2 += __uint_as_float(v3.y << 16); f3 += __uint_as_float(v3.y & 0xffff0000u);
+        f4 += __uint_as_float(v3.z << 16); f5 += __uint_as_float(v3.z & 0xffff0000u);
+        f6 += __uint_as_float(v3.w << 16); f7 += __uint_as_float(v3.w & 0xffff0000u);
         if (a.sh_sub) {
           const uint4 sv = *reinterpret_cast<const uint4*>(a.sh_sub + (size_t)r * a.ld_out + col);
-          f[0] += bf16_lo(sv.x), f[1] += bf16_hi(sv.x), f[2] += bf16_lo(sv.y), f[3] += bf16_hi(sv.y);
-          f[4] += bf16_lo(sv.z), f[5] += bf16_hi(sv.z), f[6] += bf16_lo(sv.w), f[7] += bf16_hi(sv.w);
+          f0 += bf16_lo(sv.x), f1 += bf16_hi(sv.x), f2 += bf16_lo(sv.y), f3 += bf16_hi(sv.y);
+          f4 += bf16_lo(sv.z), f5 += bf16_hi(sv.z), f6 += bf16_lo(sv.w), f7 += bf16_hi(sv.w);
         }
         *reinterpret_cast<uint4*>(a.out + (size_t)r * a.ld_out + col) =
-            make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]),
-                       pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
+            make_uint4(pack_bf16x2(f0, f1), pack_bf16x2(f2, f3),
+                       pack_bf16x2(f4, f5), pack_bf16x2(f6, f7));
       }
     }
     if (i + 2 < npieces) {
@@ -4649,7 +4710,7 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs_v2(comm::DevChannel ch, St
               if (idx < max_u4) {
                 outv = kZero ? ys[idx] : __ldcs(ys + idx);
                 if constexpr (kZero) {
-                  stg128<true>(ys + idx, make_uint4(0, 0, 0, 0), pol_ef);
+                  ys[idx] = make_uint4(0, 0, 0, 0);
                 } else {
                   __syncwarp(__activemask());
                   if (aligned128 && (lane & 7) == 0)
@@ -4996,8 +5057,9 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
         const int nt64 = n_inter / 32;
         const int ctas64x64 = nt64 * ((M + 63) / 64);
         const float eff64x64 = wave_eff(ctas64x64, 144);
-        if (M >= 64 && eff128 < 0.78f) {
-          if (tile_cfg >= 7 && eff64x64 > eff64x128 + 0.12f)
+        const bool starved = ctas128 < 48 && M < 1024;
+        if ((M >= 17 && starved) || (M >= 64 && eff128 < 0.78f)) {
+          if (tile_cfg >= 7 && eff64x64 > (starved ? eff128 + 0.04f : eff64x128 + 0.12f))
             return launch_gemm_fp8_opt<64, 64, 32, 32, 4, kEpiSwiglu, 3>(a, nt64, swz_cfg, st);
           if (eff64x128 > eff128 + 0.08f) {
             if (tile_cfg >= 8) return launch_gemm_fp8_opt<64, 128, 32, 32, 4, kEpiSwiglu, 2>(a, nt128, swz_cfg, st);
@@ -5078,8 +5140,9 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
       const float eff64x128 = wave_eff(ctas64x128, 96);
       const int ctas64x64 = nt64 * ((M + 63) / 64);
       const float eff64x64 = wave_eff(ctas64x64, 144);
-      if (M >= 64 && eff128 < 0.78f) {
-        if (tile_cfg >= 7 && eff64x64 > eff64x128 + 0.12f) {
+      const bool starved = ctas128 < 48 && M < 1024;
+      if ((M >= 17 && starved) || (M >= 64 && eff128 < 0.78f)) {
+        if (tile_cfg >= 7 && eff64x64 > (starved ? eff128 + 0.04f : eff64x128 + 0.12f)) {
           a.tile0[0] = 0;
           for (int i = 0; i < nseg; ++i) a.tile0[i + 1] = a.tile0[i] + segs[i].N / 64;
           return launch_gemm_fp8_opt<64, 64, 32, 32, 4, kEpiBf16, 3>(a, nt64, swz_cfg, st);
@@ -5221,14 +5284,23 @@ void gemm_woa_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* 
   a.hq = q; a.hs = qs; a.n_inter = N;
   a.ldx = K * (N / group_rows);
   a.group_rows = group_rows;
+  const int swz_cfg = pf_swz_cfg();
   if (M <= 256) {
     a.tile0[1] = N / 64;
-    if (fp4_out) launch_gemm_fp8<64, 64, 32, 32, 3, kEpiActQuantFp4>(a, N / 64, st);
-    else launch_gemm_fp8<64, 64, 32, 32, 3, kEpiActQuant>(a, N / 64, st);
+    if (swz_cfg > 0 && M >= 128) {
+      if (fp4_out) launch_gemm_fp8_opt<64, 64, 32, 32, 3, kEpiActQuantFp4>(a, N / 64, swz_cfg, st);
+      else launch_gemm_fp8_opt<64, 64, 32, 32, 3, kEpiActQuant>(a, N / 64, swz_cfg, st);
+    } else if (fp4_out) {
+      launch_gemm_fp8<64, 64, 32, 32, 3, kEpiActQuantFp4>(a, N / 64, st);
+    } else {
+      launch_gemm_fp8<64, 64, 32, 32, 3, kEpiActQuant>(a, N / 64, st);
+    }
   } else if (fp4_out) {
-    launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuantFp4>(a, N / 128, st);
+    if (swz_cfg > 0) launch_gemm_fp8_opt<128, 128, 64, 64, 3, kEpiActQuantFp4>(a, N / 128, swz_cfg, st);
+    else launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuantFp4>(a, N / 128, st);
   } else {
-    launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuant>(a, N / 128, st);
+    if (swz_cfg > 0) launch_gemm_fp8_opt<128, 128, 64, 64, 3, kEpiActQuant>(a, N / 128, swz_cfg, st);
+    else launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuant>(a, N / 128, st);
   }
 }
 

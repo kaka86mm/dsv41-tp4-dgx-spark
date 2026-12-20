@@ -727,22 +727,24 @@ void dispatch16rg(const NormIn& nin, int M, const uint8_t* W, int N, int K, floa
   if (cfg.mt != 2 && cfg.mt != 1) die("gemv16 (groups): mt=%d", cfg.mt);
   if constexpr (PRE) {
     if (G >= 5) {
+      // Cap G at 4 per launch (zero register spill): process chunks of up to 4 row groups
+      // (64 rows), each a k_gemv16_rg<MT=1, G<=4> with the same per-row arithmetic and bits.
       cfg.mt = 1;
-      switch (G) {
-        case 5: launch16rg<FMT, 1, 5, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 6: launch16rg<FMT, 1, 6, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 7: launch16rg<FMT, 1, 7, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 8: launch16rg<FMT, 1, 8, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 9: launch16rg<FMT, 1, 9, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 10: launch16rg<FMT, 1, 10, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 11: launch16rg<FMT, 1, 11, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 12: launch16rg<FMT, 1, 12, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 13: launch16rg<FMT, 1, 13, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 14: launch16rg<FMT, 1, 14, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 15: launch16rg<FMT, 1, 15, true>(nin, M, W, N, K, yf, cfg, st); return;
-        case 16: launch16rg<FMT, 1, 16, true>(nin, M, W, N, K, yf, cfg, st); return;
-        default: die("gemv16 (groups pre): %d rows", M);
+      for (int r0 = 0; r0 < M; r0 += 4 * kMaxRows) {
+        const int m = std::min(4 * kMaxRows, M - r0);
+        const int g = (m + kMaxRows - 1) / kMaxRows;
+        NormIn nin2 = nin;
+        nin2.x += (size_t)r0 * K;
+        float* yf2 = yf + (size_t)r0 * N;
+        switch (g) {
+          case 1: launch16rg<FMT, 1, 1, true>(nin2, m, W, N, K, yf2, cfg, st); break;
+          case 2: launch16rg<FMT, 1, 2, true>(nin2, m, W, N, K, yf2, cfg, st); break;
+          case 3: launch16rg<FMT, 1, 3, true>(nin2, m, W, N, K, yf2, cfg, st); break;
+          case 4: launch16rg<FMT, 1, 4, true>(nin2, m, W, N, K, yf2, cfg, st); break;
+          default: die("gemv16 (groups pre): %d rows", m);
+        }
       }
+      return;
     }
   }
   switch (G * 4 + cfg.mt) {

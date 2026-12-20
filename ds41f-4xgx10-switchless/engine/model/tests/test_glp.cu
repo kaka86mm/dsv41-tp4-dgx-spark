@@ -384,6 +384,113 @@ void test_gpu_1copy(const std::vector<float>& dir) {
   CUDA_CHECK(cudaFree(d_in));
 }
 
+void test_gpu_correct_mid(const std::vector<float>& dir) {
+  std::printf("-- GPU piped mid/yraw correction --\n");
+  const int D = model::kDim, R = 6;
+  std::vector<uint16_t> orig_mid((size_t)R * 4 * D);
+  std::vector<uint16_t> orig_sub((size_t)R * D);
+  for (int r = 0; r < R; ++r) {
+    for (int c = 0; c < 4; ++c)
+      for (int d = 0; d < D; ++d)
+        orig_mid[((size_t)r * 4 + c) * D + d] = f2bf_bits(det((r * 4 + c) * D + d, 21 + c) * 1.5f + 0.1f);
+    for (int d = 0; d < D; ++d)
+      orig_sub[(size_t)r * D + d] = f2bf_bits(det(r * D + d, 33) * 2.0f + 0.2f);
+  }
+  std::vector<float> a_post((size_t)R * 4), a_pre((size_t)R * 4);
+  for (int r = 0; r < R; ++r)
+    for (int c = 0; c < 4; ++c) {
+      a_post[(size_t)r * 4 + c] = 0.25f * det(r * 4 + c, 55 + c);
+      a_pre[(size_t)r * 4 + c] = 0.25f * det(r * 4 + c, 77 + c);
+    }
+  const float alpha = 1.0f;
+  // mixed batch: rows 0,2,5 inactive; rows 1,3,4 active
+  model::ops::StepIn in{};
+  in.rows = R;
+  const int sess[R] = {0, 1, 0, 1, 2, 3};
+  for (int r = 0; r < R; ++r) in.sess[r] = sess[r];
+  in.samp[0].top_k = 40;                         // no GLP bit
+  in.samp[1].top_k = model::ops::kSampGlp | 40;  // bit + real top-k
+  in.samp[2].top_k = model::ops::kSampGlp;       // pure bit (top_k 0)
+  in.samp[3].top_k = model::ops::kSampExact;     // exact, not GLP
+  bf16 *d_mid = nullptr, *d_yraw = nullptr, *d_sub = nullptr;
+  float *d_ap = nullptr, *d_pp = nullptr;
+  model::ops::StepIn* d_in = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_mid, orig_mid.size() * 2));
+  CUDA_CHECK(cudaMalloc(&d_yraw, (size_t)R * D * 2));
+  CUDA_CHECK(cudaMalloc(&d_sub, orig_sub.size() * 2));
+  CUDA_CHECK(cudaMalloc(&d_ap, a_post.size() * 4));
+  CUDA_CHECK(cudaMalloc(&d_pp, a_pre.size() * 4));
+  CUDA_CHECK(cudaMalloc(&d_in, sizeof(in)));
+  std::vector<uint16_t> ysent((size_t)R * D, 0x5a5a);
+  copy_to_dev(d_mid, orig_mid.data(), orig_mid.size() * 2);
+  copy_to_dev(d_yraw, ysent.data(), ysent.size() * 2);
+  copy_to_dev(d_sub, orig_sub.data(), orig_sub.size() * 2);
+  copy_to_dev(d_ap, a_post.data(), a_post.size() * 4);
+  copy_to_dev(d_pp, a_pre.data(), a_pre.size() * 4);
+  copy_to_dev(d_in, &in, sizeof(in));
+  model::glp_correct_mid_after_pipe(d_mid, d_yraw, d_sub, d_ap, d_pp, R, dir.data(), alpha, d_in, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  std::vector<uint16_t> got_mid(orig_mid.size()), got_yraw(ysent.size());
+  copy_to_host(got_mid.data(), d_mid, got_mid.size() * 2);
+  copy_to_host(got_yraw.data(), d_yraw, got_yraw.size() * 2);
+  int inact_mid = 0, inact_y = 0, act_mid_bad = 0, act_y_bad = 0, act_mid_ulp = 0, act_y_ulp = 0;
+  for (int r = 0; r < R; ++r) {
+    const bool active = (in.samp[in.sess[r]].top_k & model::ops::kSampGlp) != 0;
+    if (!active) {
+      for (int c = 0; c < 4; ++c)
+        for (int d = 0; d < D; ++d) {
+          const size_t i = ((size_t)r * 4 + c) * D + d;
+          if (got_mid[i] != orig_mid[i]) ++inact_mid;
+        }
+      for (int d = 0; d < D; ++d) {
+        const size_t i = (size_t)r * D + d;
+        if (got_yraw[i] != ysent[i]) ++inact_y;
+      }
+      continue;
+    }
+    double dot = 0;
+    for (int d = 0; d < D; ++d) dot += (double)bf_bits_f(orig_sub[(size_t)r * D + d]) * (double)dir[d];
+    std::vector<uint16_t> rmid((size_t)4 * D);
+    for (int d = 0; d < D; ++d) {
+      const double scale = (double)alpha * dot;
+      for (int c = 0; c < 4; ++c) {
+        const double v = (double)bf_bits_f(orig_mid[((size_t)r * 4 + c) * D + d]) -
+                         (double)a_post[(size_t)r * 4 + c] * scale * (double)dir[d];
+        rmid[(size_t)c * D + d] = f2bf_bits((float)v);
+      }
+    }
+    for (int c = 0; c < 4; ++c)
+      for (int d = 0; d < D; ++d) {
+        const int u = bf_ulp_dist(got_mid[((size_t)r * 4 + c) * D + d], rmid[(size_t)c * D + d]);
+        act_mid_ulp = std::max(act_mid_ulp, u);
+        if (u > 1) ++act_mid_bad;
+      }
+    for (int d = 0; d < D; ++d) {
+      double y = 0;
+      for (int c = 0; c < 4; ++c)
+        y += (double)a_pre[(size_t)r * 4 + c] *
+             (double)bf_bits_f(got_mid[((size_t)r * 4 + c) * D + d]);
+      const uint16_t yref = f2bf_bits((float)y);
+      const int u = bf_ulp_dist(got_yraw[(size_t)r * D + d], yref);
+      act_y_ulp = std::max(act_y_ulp, u);
+      if (u > 1) ++act_y_bad;
+    }
+  }
+  std::printf("  correct_mid mixed: inactive mid diffs %d, inactive yraw diffs %d; active mid max ULP %d (>1 %d), "
+              "active yraw max ULP %d (>1 %d)\n",
+              inact_mid, inact_y, act_mid_ulp, act_mid_bad, act_y_ulp, act_y_bad);
+  check(inact_mid == 0, "correct_mid mixed inactive rows mid 0 byte diffs");
+  check(inact_y == 0, "correct_mid mixed inactive rows yraw 0 byte diffs");
+  check(act_mid_bad == 0, "correct_mid mixed active rows mid match FP64 ref within 1 ULP");
+  check(act_y_bad == 0, "correct_mid mixed active rows yraw match FP64 ref within 1 ULP");
+  CUDA_CHECK(cudaFree(d_mid));
+  CUDA_CHECK(cudaFree(d_yraw));
+  CUDA_CHECK(cudaFree(d_sub));
+  CUDA_CHECK(cudaFree(d_ap));
+  CUDA_CHECK(cudaFree(d_pp));
+  CUDA_CHECK(cudaFree(d_in));
+}
+
 void test_gpu_4copy(const std::vector<float>& dir) {
   std::printf("-- GPU 4-copy projection --\n");
   const int D = model::kDim, R = 4;
@@ -509,6 +616,7 @@ int main(int argc, char** argv) {
 
   test_fail_closed(real_path);
   test_gpu_1copy(dir);
+  test_gpu_correct_mid(dir);
   test_gpu_4copy(dir);
   if (g_fail) {
     std::printf("== test_glp: %d FAILED ==\n", g_fail);
