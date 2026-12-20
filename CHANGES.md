@@ -1,3 +1,13 @@
+# Changes in `dsv41-tp4-dgx-spark` (v1.0.1, 2026-12-20)
+
+Fresh-clone out-of-the-box deployment & documentation polish:
+- **Bundled `cfmlp_1214_w1g.bin` & Auto-Sync**: Included the calibrated 5.5 KB `1214` speculative draft confidence MLP table in repo root; `serve-prod.sh` auto-detects `$HOME/dsgb10/cfmlp_1214_w1g.bin` -> `$REPO_ROOT/cfmlp_1214_w1g.bin` -> `$REPO_ROOT/cfmlp_wave12.bin` (or disables CF-MLP cleanly when `CF_MLP_FILE=none`), and `pico-ctl.sh` auto-syncs `cfmlp_1214_w1g.bin` to all 4 ranks before start/restart/switch.
+- **Zero-Copy Binary Auto-Detection & Hairpin Override**: `serve-prod.sh` now auto-detects `build-cu135-full/server/dsgb10_rank` and `frontend/target/release/dsfront` (while keeping `ops/pico-prod/bin/` priority), and makes `DSGB10_RING_DIRECT` overridable (e.g. `DSGB10_RING_DIRECT=0` without ConnectX-7 hardware hairpin).
+- **Optional-GLP Verification Scripts**: All four `ops/pico-prod/verify_*.py` scripts query `/v1/models` and cleanly `[SKIP]` GLP-only checks when running single-model (`GLP_FILE=none`).
+- **Quick Start, Security & Layout Docs (`README.md` / `README.zh-CN.md`)**: Fixed ConnectX-7 hairpin install instructions to install into `/opt/dsgb10-hairpin/` and enable both `cx7-hairpin.service` and `cx7-tx-tag.service`, added Repository Layout table (clarifying `ops/pico-prod/` vs legacy `1017` root scripts), added explicit non-loopback `DSGB10_KEY_FILE` security notice, GPU unit-test commands, and GitHub Release badge.
+
+---
+
 # Changes in `dsv41-tp4-dgx-spark` (v1.0.0, 2026-12-20)
 
 Unified hardened fork of `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` (MIT) with lossless ports from `tu95/tu95-dgx-ds4.1` (MIT):

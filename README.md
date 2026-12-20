@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <img alt="Release" src="https://img.shields.io/github/v/release/kaka86mm/dsv41-tp4-dgx-spark?style=flat-square&label=release&labelColor=0f172a&color=10b981"/>
   <img alt="Model" src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-0f172a?style=flat-square&labelColor=0f172a&color=a78bfa"/>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&labelColor=0f172a"/>
   <img alt="Prefill" src="https://img.shields.io/badge/cold%20prefill%2084K-16,390%20tok%2Fs%20(100%25%20Pure--FP8)-2563eb?style=flat-square&labelColor=0f172a"/>
@@ -91,13 +92,26 @@ Before releasing `v1.0.0`, every layer underwent a full adversarial review, fix,
 
 ---
 
+## Repository Layout
+
+| Path | Role |
+|---|---|
+| `ops/pico-prod/` | **Primary unified production stack** (`pico-ctl.sh`, `serve-prod.sh`, `verify_*.py`): targets `DeepSeek-V4.1-Flash-1214` (CUDA 13.5 Full-LTO, `224` slots, port `8000`, atomic `lossless`/`speed` switching, optional GLP-40). Set `DSGB10_ENCODING=1017` if serving an older `1017` checkpoint. |
+| `ds41f-4xgx10-switchless/engine/` | Hardened C++/CUDA `sm_121a` TP4 engine (`dsgb10_rank`) and GPU unit tests. |
+| `ds41f-4xgx10-switchless/frontend/` | Hardened 4-protocol Rust frontend (`dsfront`, `172/172` unit tests). |
+| `networking/` | ConnectX-7 hardware ASIC hairpin kit (`cx7_tx_tag.c`, `generate-hairpin-conf.sh`, `setup-nic-hairpin.sh`, `cx7-hairpin.service`, `cx7-tx-tag.service`). |
+| `cfmlp_1214_w1g.bin` | Calibrated `1214` speculative draft confidence MLP table (`5.5 KB`, auto-detected and synced to all 4 ranks by `pico-ctl.sh`). |
+| `build.sh`, `start.sh`, `prepare-weights.sh`, `.env.example` | Preserved upstream Bonelli scripts (`1017` / port `8888` / `126` slots); use `prepare-weights.sh` for checkpoint conversion, and `ops/pico-prod/` for serving the unified `1214` stack. |
+
+---
+
 ## Quick Start (4× NVIDIA DGX Spark)
 
 ### 1. Prerequisites
 - 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified RAM each), CUDA 13.5+ (`nvcc` + `cuda-compat-13-5`), Rust (`cargo`), passwordless SSH from rank 0 to ranks 1–3.
 - 4× 200GbE QSFP112 cables wired in a closed switchless dual-domain ConnectX-7 ring (`libibverbs-dev`, `libmlx5-dev`, `iproute2`).
-- Official `DeepSeek-V4.1-Flash-1214` weights converted to `rank{0..3}.dsw` + packed Engram shards (see [docs/UPSTREAM_BONELLI_README.md](docs/UPSTREAM_BONELLI_README.md) and `prepare-weights.sh`).
-- Optional: GLP v3 steering projector (`glp.dsv41-flash-1214-GLP-40-L1-30.gguf`, not bundled; set `GLP_FILE=none` to run single-model without GLP).
+- Official `DeepSeek-V4.1-Flash-1214` weights converted to `rank{0..3}.dsw` + packed Engram shards (see [docs/UPSTREAM_BONELLI_README.md](docs/UPSTREAM_BONELLI_README.md) and `prepare-weights.sh`). Copy `fleet.conf.example` to `$HOME/dsgb10/fleet.conf` and edit your 4 nodes' SSH targets and ring IPs.
+- Optional: GLP v3 steering projector (`glp.dsv41-flash-1214-GLP-40-L1-30.gguf`, not bundled; must be present at identical paths on all 4 ranks if enabled, or set `GLP_FILE=none` to run single-model without GLP).
 
 ### 2. Build Engine (CUDA 13.5 Full-LTO), `dsfront`, and CX-7 Hairpin Tagger
 
@@ -118,32 +132,60 @@ gcc -O2 -Wall -Wextra -o cx7_tx_tag cx7_tx_tag.c -libverbs -lmlx5
 
 ### 3. Enable ConnectX-7 Hardware ASIC Hairpin (All 4 Nodes)
 
+Install the hairpin kit into `/opt/dsgb10-hairpin/` on all 4 nodes so both the `tc flower` ASIC rules (`cx7-hairpin.service`) and the RDMA-TX `0x88b5` tagger daemon (`cx7-tx-tag.service`) persist across reboots and support automatic preflight healing in `service.sh`:
+
 ```bash
-# Auto-generate networking/hairpin.conf and install persistent systemd services
-sudo ./networking/generate-hairpin-conf.sh
-sudo ./networking/setup-nic-hairpin.sh up-net
-sudo ./networking/setup-nic-hairpin.sh verify
+# On rank 0: auto-discover ring MACs/IPs from fleet.conf
+bash networking/generate-hairpin-conf.sh "$HOME/dsgb10/fleet.conf" networking/hairpin.conf
+
+# On EACH of the 4 nodes (copy networking/{setup-nic-hairpin.sh,hairpin.conf,cx7_tx_tag,cx7-hairpin.service,cx7-tx-tag.service} first):
+sudo install -d -m 755 /opt/dsgb10-hairpin
+sudo install -m 755 networking/setup-nic-hairpin.sh networking/cx7_tx_tag /opt/dsgb10-hairpin/
+sudo install -m 644 networking/hairpin.conf /opt/dsgb10-hairpin/
+sudo install -m 644 networking/cx7-hairpin.service networking/cx7-tx-tag.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cx7-hairpin.service cx7-tx-tag.service
+sudo /opt/dsgb10-hairpin/setup-nic-hairpin.sh verify
 ```
+
+> **Without hardware hairpin**: If you want to test on a standard 2-hop relay ring (or a switched RoCEv2 fabric) before enabling CX-7 ASIC hairpin, launch with `DSGB10_RING_DIRECT=0` (or `DSGB10_RING_DIRECT=2` on a switch). For a non-persistent one-shot hairpin setup without systemd, run `sudo /opt/dsgb10-hairpin/setup-nic-hairpin.sh up`.
 
 ### 4. Launch & Switch Modes (`ops/pico-prod/`)
 
-Place compiled binaries at `ops/pico-prod/bin/{dsgb10_rank,dsfront}` (or export `DSGB10_BIN` / `DSGB10_FRONT_BIN`), configure `$HOME/dsgb10/fleet.conf`, and manage the cluster via `pico-ctl.sh`:
+`serve-prod.sh` automatically detects `ds41f-4xgx10-switchless/engine/build-cu135-full/server/dsgb10_rank`, `ds41f-4xgx10-switchless/frontend/target/release/dsfront`, and the bundled `cfmlp_1214_w1g.bin` (you can still place staged binaries under `ops/pico-prod/bin/` or override `DSGB10_BIN`, `DSGB10_FRONT_BIN`, `CF_MLP_FILE`, `CKPT`, `FLEET`, `GLP_FILE`, `DSGB10_ENCODING`). `pico-ctl.sh` automatically syncs `cfmlp_1214_w1g.bin` to `$HOME/dsgb10/cfmlp_1214_w1g.bin` on all 4 ranks before starting.
 
 ```bash
-# Start in default 100% Pure-FP8 lossless mode (+ GLP-40 if GLP_FILE exists)
+# Start in default 100% Pure-FP8 lossless mode (+ GLP-40 if GLP_FILE exists on all 4 ranks)
 ./ops/pico-prod/pico-ctl.sh start
 ./ops/pico-prod/pico-ctl.sh status
 
 # Atomically switch to Wave 4 MXFP4 speed mode (and back to lossless anytime)
 ./ops/pico-prod/pico-ctl.sh switch speed
 ./ops/pico-prod/pico-ctl.sh switch lossless
+
+# Example overrides: single-model (no GLP), no CX-7 hairpin, or older 1017 checkpoint
+GLP_FILE=none DSGB10_RING_DIRECT=0 ./ops/pico-prod/pico-ctl.sh start
 ```
 
-### 5. Run Live Verification Suite
+> **Security notice**: `serve-prod.sh` defaults to loopback-only (`DSGB10_ADDR=127.0.0.1`) with `DSGB10_KEY_FILE=none` (intended for local access or behind an authenticated reverse proxy / LiteLLM gateway). **If you bind a LAN or public address (`DSGB10_ADDR=0.0.0.0` or a node IP), always create a `chmod 600` bearer key file and export `DSGB10_KEY_FILE=/path/to/api.key`.**
+
+### 5. Run Verification & Unit Tests
+
+All live verification scripts auto-detect `/v1/models` and cleanly skip GLP-only checks when running with `GLP_FILE=none`:
 
 ```bash
-python3 ops/pico-prod/verify_api_hardening.py      # 11/11 API, Responses, Anthropic, Vision SSRF checks
-python3 ops/pico-prod/verify_layer3.py lossless    # GLP batch prefill, Engram isolation, 84K needle, C1/C16/C64
+# Live 4-node end-to-end verification
+python3 ops/pico-prod/verify_api_hardening.py      # OpenAI, Responses, Anthropic, Vision SSRF checks
+python3 ops/pico-prod/verify_layer3.py lossless    # GLP batch prefill (if armed), Engram isolation, 84K needle, C1/C16/C64
+
+# Rust frontend unit tests (172 tests, runs on any host without GPUs)
+(cd ds41f-4xgx10-switchless/frontend && cargo test --lib)
+
+# GPU kernel & runtime unit tests (on a GB10 sm_121a node)
+cd ds41f-4xgx10-switchless/engine
+cmake --build build-cu135-full --target test_pure_fp8_port test_decode_moe_port test_pattn test_glp spec_batch_test spill_test -j16
+./build-cu135-full/kernels/test_pure_fp8_port && ./build-cu135-full/kernels/test_decode_moe_port && ./build-cu135-full/kernels/test_pattn
+./build-cu135-full/model/test_glp && ./build-cu135-full/model/spec_batch_test && ./build-cu135-full/model/spill_test
 ```
 
 ---
