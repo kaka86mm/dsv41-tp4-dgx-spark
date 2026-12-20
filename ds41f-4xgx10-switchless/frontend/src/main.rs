@@ -117,7 +117,10 @@ impl axum::serve::Listener for TimeoutListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             match self.inner.accept().await {
-                Ok((stream, addr)) => return (TimeoutStream::new(stream), addr),
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (TimeoutStream::new(stream), addr);
+                }
                 Err(e) => {
                     eprintln!("accept error: {e}; retrying");
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -341,6 +344,17 @@ fn serve(args: &[String]) {
             };
             servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, routes.clone()).with_graceful_shutdown(shutdown)));
         }
+        // Serve until shutdown is signalled or a server task exits unexpectedly.
+        let mut stop_wait = stop_rx.clone();
+        tokio::select! {
+            _ = stop_wait.wait_for(|s| *s) => {}
+            r = servers.join_next() => {
+                if let Some(r) = r {
+                    r.expect("server task").expect("server");
+                }
+            }
+        }
+        // Only after shutdown begins, bound graceful connection drain to 10s so save_sessions() always runs.
         let drain = async {
             while let Some(r) = servers.join_next().await {
                 r.expect("server task").expect("server");
