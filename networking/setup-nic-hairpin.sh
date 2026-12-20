@@ -64,11 +64,37 @@ bump_hairpin_queues() {
     fi
   done
   if [ "$reloaded" -eq 1 ]; then
-    echo "[$HOST] Waiting for all 4 ring interfaces (IPv4 + carrier) and 4 IB ports ACTIVE..."
+    echo "[$HOST] Waiting for all 4 ring interfaces (IPv4) and 4 IB devices after reload..."
+    ok=0
     for _ in $(seq 1 60); do
       ok=1
       for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
         ip -4 addr show dev "$dev" 2>/dev/null | grep -q "inet " || ok=0
+      done
+      for ib in "$IB_D0_F0" "$IB_D0_F1" "$IB_D1_F0" "$IB_D1_F1"; do
+        if [ ! -d "/sys/class/infiniband/$ib" ] && ! ibv_devinfo -d "$ib" >/dev/null 2>&1; then
+          ok=0
+        fi
+      done
+      [ "$ok" -eq 1 ] && break
+      sleep 0.5
+    done
+    if [ "$ok" -ne 1 ]; then
+      echo "[$HOST] ERROR: timeout (30s) waiting for ring interfaces (IPv4) and IB devices after hairpin_queue_size reload:" >&2
+      for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
+        ip -4 addr show dev "$dev" 2>/dev/null | grep -q "inet " || echo "  $dev: no IPv4 address" >&2
+      done
+      for ib in "$IB_D0_F0" "$IB_D0_F1" "$IB_D1_F0" "$IB_D1_F1"; do
+        { [ -d "/sys/class/infiniband/$ib" ] || ibv_devinfo -d "$ib" >/dev/null 2>&1; } || echo "  $ib: IB device missing" >&2
+      done
+      exit 1
+    fi
+    carrier_wait="${HAIRPIN_CARRIER_WAIT_S:-60}"
+    echo "[$HOST] Waiting up to ${carrier_wait}s for all 4 carriers up and 4 IB ports ACTIVE..."
+    ok=0
+    for _ in $(seq 1 $((carrier_wait * 2))); do
+      ok=1
+      for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
         [ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null || echo 0)" = 1 ] || ok=0
       done
       for ib in "$IB_D0_F0" "$IB_D0_F1" "$IB_D1_F0" "$IB_D1_F1"; do
@@ -78,15 +104,13 @@ bump_hairpin_queues() {
       sleep 0.5
     done
     if [ "$ok" -ne 1 ]; then
-      echo "[$HOST] ERROR: timeout (30s) waiting for ring interfaces/IB ports after hairpin_queue_size reload:" >&2
+      echo "[$HOST] WARNING: timeout (${carrier_wait}s) waiting for carriers/IB ACTIVE after hairpin_queue_size reload; continuing:" >&2
       for dev in "$D0_F0" "$D0_F1" "$D1_F0" "$D1_F1"; do
-        ip -4 addr show dev "$dev" 2>/dev/null | grep -q "inet " || echo "  $dev: no IPv4 address" >&2
         [ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null || echo 0)" = 1 ] || echo "  $dev: carrier down" >&2
       done
       for ib in "$IB_D0_F0" "$IB_D0_F1" "$IB_D1_F0" "$IB_D1_F1"; do
         ib_port_active "$ib" || echo "  $ib: port 1 not ACTIVE" >&2
       done
-      exit 1
     fi
   fi
 }
@@ -188,6 +212,16 @@ stop_tx_tag() {
   pkill -x cx7_tx_tag 2>/dev/null || true
 }
 
+do_down_net() {
+  if [ "$(id -u)" -ne 0 ]; then echo "Run with sudo"; exit 1; fi
+  clear_tc
+  for ip in \
+    "$R0_D0_F0_IP" "$R0_D1_F1_IP" "$R1_D0_F0_IP" "$R1_D1_F1_IP" \
+    "$R2_D0_F1_IP" "$R2_D1_F0_IP" "$R3_D0_F1_IP" "$R3_D1_F0_IP"; do
+    ip route del "${ip}/32" 2>/dev/null || true
+  done
+}
+
 start_tx_tag() {
   stop_tx_tag
   if [ ! -x "$TX_TAG_BIN" ]; then
@@ -241,7 +275,7 @@ case "$ACTION" in
     done
     for dev in "${INGRESS_DEVS[@]}"; do
       out=$(tc -s filter show dev "$dev" ingress 2>/dev/null || true)
-      if [[ "$out" != *88b5* ]] || [[ "$out" != *in_hw* ]]; then
+      if [[ "$out" != *88b5* ]] || ! grep -qw 'in_hw' <<< "$out"; then
         echo "[$HOST] missing: ingress tc flower 0x88b5 in_hw on $dev" >&2
         bad=1
       fi
@@ -252,7 +286,7 @@ case "$ACTION" in
   up)
     do_up_net
     if systemctl cat cx7-tx-tag.service >/dev/null 2>&1 || [ -f /etc/systemd/system/cx7-tx-tag.service ]; then
-      systemctl start cx7-tx-tag.service
+      systemctl restart cx7-tx-tag.service
     else
       start_tx_tag "${TX_TAG_ARGS[@]}"
     fi
@@ -260,14 +294,16 @@ case "$ACTION" in
     ;;
   down)
     if [ "$(id -u)" -ne 0 ]; then echo "Run with sudo"; exit 1; fi
+    if systemctl is-active --quiet cx7-tx-tag.service 2>/dev/null; then
+      systemctl stop cx7-tx-tag.service || true
+    fi
     stop_tx_tag
-    clear_tc
-    for ip in \
-      "$R0_D0_F0_IP" "$R0_D1_F1_IP" "$R1_D0_F0_IP" "$R1_D1_F1_IP" \
-      "$R2_D0_F1_IP" "$R2_D1_F0_IP" "$R3_D0_F1_IP" "$R3_D1_F0_IP"; do
-      ip route del "${ip}/32" 2>/dev/null || true
-    done
+    do_down_net
     echo "[$HOST] Hardware ConnectX-7 hairpin rules, TX tagger, and host routes removed"
+    ;;
+  down-net)
+    do_down_net
+    echo "[$HOST] Hardware ConnectX-7 hairpin rules and host routes removed"
     ;;
   status)
     echo "=== [$HOST] cx7_tx_tag daemon ==="
@@ -298,7 +334,7 @@ case "$ACTION" in
     done
     ;;
   *)
-    echo "Usage: sudo bash $0 {up|up-net|exec-tx-tag|down|status|verify}"
+    echo "Usage: sudo bash $0 {up|up-net|exec-tx-tag|down|down-net|status|verify}"
     exit 2
     ;;
 esac

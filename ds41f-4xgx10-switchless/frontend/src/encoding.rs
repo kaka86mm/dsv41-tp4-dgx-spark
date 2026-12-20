@@ -1355,7 +1355,7 @@ pub enum StreamDelta {
     Content(String),
     ToolCallStart { index: usize, name: String },
     ToolCallArgs { index: usize, delta: String },
-    ToolCallDone { index: usize, name: String, args: String },
+    ToolCallDone { index: usize, name: String, args: String, incomplete: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1485,7 +1485,7 @@ impl IncParser {
         self.push_args("}".into(), out);
         let args = std::mem::take(&mut self.args_json);
         let name = std::mem::take(&mut self.name);
-        out.push(StreamDelta::ToolCallDone { index: self.calls, name, args });
+        out.push(StreamDelta::ToolCallDone { index: self.calls, name, args, incomplete: false });
         self.calls += 1;
         self.param_names.clear();
     }
@@ -1504,8 +1504,7 @@ impl IncParser {
         self.push_args(suffix.into(), out);
         let args = std::mem::take(&mut self.args_json);
         let name = std::mem::take(&mut self.name);
-        out.push(StreamDelta::ToolCallDone { index: self.calls, name, args });
-        self.calls += 1;
+        out.push(StreamDelta::ToolCallDone { index: self.calls, name, args, incomplete: true });
         self.param_names.clear();
         self.param_prefix.clear();
     }
@@ -1675,11 +1674,16 @@ impl IncParser {
                         self.phase = IncPhase::AfterParam;
                         continue;
                     }
-                    let keep = if at_end { 0 } else { StreamParser::holdback(&self.buf, &[PARAM_CLOSE]) };
-                    let n = self.buf.len() - keep;
+                    let hold = StreamParser::holdback(&self.buf, &[PARAM_CLOSE]);
+                    let n = self.buf.len() - hold;
                     if n > 0 {
                         let esc = json_escape_inner(&self.buf[..n]);
                         self.push_args(esc, out);
+                    }
+                    if at_end {
+                        // Never leak a partial PARAM_CLOSE suffix into the argument value.
+                        self.buf.clear();
+                    } else {
                         self.consume(n);
                     }
                     return;
@@ -2393,7 +2397,7 @@ mod tests {
                 StreamDelta::Content(s) => content.push_str(&s),
                 StreamDelta::ToolCallStart { index, name } => started.push((index, name)),
                 StreamDelta::ToolCallArgs { index, delta } => args_by_index.entry(index).or_default().push_str(&delta),
-                StreamDelta::ToolCallDone { index, name, args } => done.push((index, name, args)),
+                StreamDelta::ToolCallDone { index, name, args, .. } => done.push((index, name, args)),
             }
         }
         assert_eq!(content, "Looking.");
@@ -2446,6 +2450,37 @@ mod tests {
         // User-supplied image placeholder text in system/assistant content is rejected.
         let bad = json!([{"role":"system","content":format!("hi {IMAGE_PLACEHOLDER}")},{"role":"user","content":"q"}]);
         assert!(encode_messages_prompt(bad.as_array().unwrap(), &o).is_err());
+    }
+
+    #[test]
+    fn inc_parser_abort_and_partial_param_close_do_not_corrupt_state() {
+        // 1. Mid-parameter truncation with partial PARAM_CLOSE suffix at EOF:
+        //    emits incomplete=true, does NOT bump tool_calls_seen(), and strips partial DSML tag
+        let truncated = format!("<{DSML} calls>\n<{DSML} invoke name=\"read\">\n<{DSML} parameter name=\"p\" string=\"true\">abc</{DSML}");
+        let mut p = StreamParser::new(ThinkingMode::Chat);
+        let mut out = Vec::new();
+        p.push_stream(&truncated, &mut out);
+        p.finish_stream(&mut out);
+        assert_eq!(p.tool_calls_seen(), 0, "aborted/truncated call must not bump tool_calls_seen");
+        let done: Vec<_> = out.iter().filter_map(|d| match d {
+            StreamDelta::ToolCallDone { index, name, args, incomplete } => Some((*index, name.clone(), args.clone(), *incomplete)),
+            _ => None,
+        }).collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, 0);
+        assert_eq!(done[0].1, "read");
+        assert!(done[0].3, "force-closed call must set incomplete=true");
+        let parsed: Value = serde_json::from_str(&done[0].2).unwrap();
+        assert_eq!(parsed["p"], json!("abc"), "partial PARAM_CLOSE must not leak into argument string");
+
+        // 2. IncParser::fail() mid-call also sets incomplete=true and keeps tool_calls_seen == 0
+        let broken = format!("<{DSML} calls>\n<{DSML} invoke name=\"read\">\n<{DSML} parameter name=\"p\" string=\"true\">ok</{DSML} parameter>BROKEN");
+        let mut p2 = StreamParser::new(ThinkingMode::Chat);
+        let mut out2 = Vec::new();
+        p2.push_stream(&broken, &mut out2);
+        p2.finish_stream(&mut out2);
+        assert_eq!(p2.tool_calls_seen(), 0, "failed call must not bump tool_calls_seen");
+        assert!(out2.iter().any(|d| matches!(d, StreamDelta::ToolCallDone { incomplete: true, .. })));
     }
 
 }

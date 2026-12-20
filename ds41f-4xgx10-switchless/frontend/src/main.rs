@@ -128,8 +128,8 @@ fn serve(args: &[String]) {
     if api_key.is_none() {
         eprintln!("warning: no --api-key-file, requests are not authenticated");
     }
-    let max_tokens_cap = parse_opt(args, "--max-tokens", 32768u32);
-    let default_max_tokens = parse_opt(args, "--default-max-tokens", 16384u32).min(max_tokens_cap);
+    let max_tokens_cap = parse_opt(args, "--max-tokens", 32768u32).max(1);
+    let default_max_tokens = parse_opt(args, "--default-max-tokens", 16384u32).max(1).min(max_tokens_cap);
     let cfg = ServerConfig {
         model_name: opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash-uncensored".into()),
         glp_model_name: opt(args, "--glp-model-name"),

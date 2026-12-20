@@ -11,52 +11,9 @@ fn invalid(msg: &str) -> String {
     format!("cannot read the video: {msg}")
 }
 
-fn url_host(url: &str) -> Option<&str> {
-    let after = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
-    let auth = after.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
-    if let Some(rest) = hostport.strip_prefix('[') {
-        return rest.find(']').map(|end| &rest[..end]);
-    }
-    Some(hostport.split(':').next().unwrap_or(""))
-}
-
-fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::{IpAddr, Ipv4Addr};
-    match ip {
-        IpAddr::V4(v) => {
-            let o = v.octets();
-            v.is_loopback()
-                || v.is_private()
-                || v.is_link_local()
-                || v.is_unspecified()
-                || v.is_multicast()
-                || v.is_broadcast()
-                || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || o[0] >= 240
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-        }
-        IpAddr::V6(v) => {
-            v.is_loopback()
-                || v.is_unspecified()
-                || v.is_multicast()
-                || v.is_unicast_link_local()
-                || (v.segments()[0] & 0xfe00) == 0xfc00
-                || v.to_ipv4_mapped().map_or(false, |m| is_non_public_ip(IpAddr::V4(Ipv4Addr::from(m))))
-        }
-    }
-}
-
 /// Refuse literal private/loopback/link-local/CGNAT/etc. hosts before any fetch can happen.
 fn reject_non_public_host(url: &str) -> Result<(), String> {
-    let Some(host) = url_host(url) else { return Ok(()) };
-    let Ok(ip) = host.parse::<std::net::IpAddr>() else { return Ok(()) };
-    if is_non_public_ip(ip) {
-        return Err(invalid(&format!("video URL host {host} is not a public address")));
-    }
-    Ok(())
+    crate::vision::validate_media_url(url, "video")
 }
 
 /// The most videos one request may forward to the encoder.
@@ -89,14 +46,11 @@ fn record(p: &Value) -> Result<Value, String> {
 fn sanitized(obj: Option<&Map<String, Value>>, url: Option<String>, data: Option<String>, p: &Value) -> Result<Value, String> {
     let url = match url {
         Some(s) if s.is_empty() => return Err(invalid("video URL must not be empty")),
-        Some(s) if !(s.starts_with("data:") || s.starts_with("http://") || s.starts_with("https://")) => {
-            return Err(invalid("video URL must be a data: URL or http(s)"));
-        }
-        Some(s) if s.starts_with("http://") || s.starts_with("https://") => {
+        Some(s) => {
             reject_non_public_host(&s)?;
             Some(s)
         }
-        other => other,
+        None => None,
     };
     let data = match data {
         Some(s) if s.is_empty() => return Err(invalid("video data must not be empty")),

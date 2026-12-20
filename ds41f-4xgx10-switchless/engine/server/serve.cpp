@@ -888,6 +888,7 @@ class Server {
   void persist_ops(Session& x, std::vector<StateOp>& v) {
     const int E = (int)x.hist.size();
     const model::Model::StateInfo info = m_.state_info(x.h);
+    if (info.on_disk) return;  // disk copy remains intact; never save onto an on_disk handle
     if (info.saved < E) v.push_back({kStSave, x.h, info.saved, E});
     if (info.end_pos != E) {
       v.push_back({kStSnapEnd, x.h, E, 0});
@@ -1044,8 +1045,9 @@ class Server {
     while (bytes > eff_budget) {
       auto victim = sess_.end();
       for (auto it = sess_.begin(); it != sess_.end(); ++it) {
+        const model::Model::StateInfo si = m_.state_info(it->second.h);
         if (it->first == keep || flying_.count(it->first) || picked.count(it->first) ||
-            (disk && m_.state_info(it->second.h).on_disk))
+            (disk && (si.on_disk || si.bytes == 0)))
           continue;
         const bool better =
             victim == sess_.end() ||
@@ -1207,12 +1209,14 @@ class Server {
       return q < 0 || usable(q, std::max(0, q - 127) >= dec_lo) ? q
                                                                  : from_ring(end, std::min(p, n - kReplay), lo, clo, w);
     };
-    if (live) consider(ring((int)s.hist.size(), s.lo, s.clo, s.w, s.dec_lo), kLive, -1);
-    if (info.end_pos >= 0) consider(ring(info.end_pos, s.end_lo, s.end_clo, s.end_w, s.end_dec_lo), kEnd, -1);
-    for (const int sn : info.snaps) {
-      const int q = sn & 1 ? sn - 1 : sn;
-      if (q <= p && usable(q, std::find(s.enc_snaps.begin(), s.enc_snaps.end(), sn) == s.enc_snaps.end()))
-        consider(q, kSnap, sn);
+    if (live && !info.on_disk) consider(ring((int)s.hist.size(), s.lo, s.clo, s.w, s.dec_lo), kLive, -1);
+    if (!info.on_disk) {
+      if (info.end_pos >= 0) consider(ring(info.end_pos, s.end_lo, s.end_clo, s.end_w, s.end_dec_lo), kEnd, -1);
+      for (const int sn : info.snaps) {
+        const int q = sn & 1 ? sn - 1 : sn;
+        if (q <= p && usable(q, std::find(s.enc_snaps.begin(), s.enc_snaps.end(), sn) == s.enc_snaps.end()))
+          consider(q, kSnap, sn);
+      }
     }
     return best;
   }
@@ -1409,6 +1413,8 @@ class Server {
             src_id = h.session_id;
             s = src_live ? ex->slot : pick_free(need);
             if (s < 0) ok = false;
+          } else if (m_.state_info(ex->h).on_disk && ex->mode_flags == h_mode) {
+            ok = false;  // don't cold-wipe a throttled on-disk own session's SSD KV; let go() unspill/reuse it
           } else if (n <= max_tok && (n < o_.snap_every || (bp_packed && o_.ced && n >= kReplay && n <= bp_max_len))) {
             // Wave 2 fix: allow existing sessions needing a cold restart (e.g. short prompt re-runs
             // with 0 snapshots or spilled history) to batch through kCmdBatchPrefill instead of
@@ -1933,7 +1939,7 @@ class Server {
     if (s < 0) s = pick_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
-    if (reuse_src && !src_live && m_.state_info(src->h).on_disk) {
+    if (reuse_src && m_.state_info(src->h).on_disk) {
       std::printf("serve: req %llu: unspill failed (store full), falling back to cold prefill\n",
                   (unsigned long long)h.req_id);
       reuse_src = false;

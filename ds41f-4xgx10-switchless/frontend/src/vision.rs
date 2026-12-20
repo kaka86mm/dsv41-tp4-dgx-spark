@@ -152,6 +152,190 @@ pub fn is_request_error(e: &str) -> bool {
     e.starts_with("cannot read") || e.starts_with("at most ")
 }
 
+fn parse_obfuscated_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(parts.len());
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let (radix, digits) = if let Some(rest) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            (16u32, rest)
+        } else if part.len() > 1 && part.starts_with('0') {
+            (8u32, &part[1..])
+        } else {
+            (10u32, *part)
+        };
+        if digits.is_empty() {
+            return None;
+        }
+        if !digits.chars().all(|c| c.is_ascii_digit() || (radix == 16 && c.is_ascii_hexdigit())) {
+            return None;
+        }
+        let v = u64::from_str_radix(digits, radix).ok()?;
+        vals.push(v);
+    }
+    let n = vals.len();
+    let last_max: u64 = match n {
+        1 => 0xffff_ffff,
+        2 => 0xff_ffff,
+        3 => 0xffff,
+        _ => 0xff,
+    };
+    for &v in &vals[..n - 1] {
+        if v > 0xff {
+            return None;
+        }
+    }
+    let last = *vals.last().unwrap();
+    if last > last_max {
+        return None;
+    }
+    let ip = if n == 1 {
+        last as u32
+    } else {
+        let mut prefix = 0u32;
+        for &v in &vals[..n - 1] {
+            prefix = (prefix << 8) | (v as u32);
+        }
+        let shift = 8 * (5 - n);
+        (prefix << shift) | (last as u32)
+    };
+    Some(std::net::Ipv4Addr::from(ip))
+}
+
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || o[0] == 0
+                || o[0] == 10
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || o[0] == 127
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 224
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            if v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_unicast_link_local()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+            {
+                return true;
+            }
+            if let Some(m) = v.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(Ipv4Addr::from(m)));
+            }
+            // NAT64 64:ff9b::/96
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+                let m = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+                return is_non_public_ip(IpAddr::V4(m));
+            }
+            // 6to4 2002::/16
+            if s[0] == 0x2002 {
+                let m = Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
+                return is_non_public_ip(IpAddr::V4(m));
+            }
+            false
+        }
+    }
+}
+
+/// Validate a media URL before it can reach the encoder's fetch path. Allows `data:`, `http://`
+/// and `https://` only, and refuses private/loopback/link-local/CGNAT/obfuscated literal hosts.
+pub(crate) fn validate_media_url(url: &str, kind: &str) -> Result<(), String> {
+    let err = |msg: String| format!("cannot read the {kind}: {msg}");
+    if url.is_empty() {
+        return Err(err("URL must not be empty".into()));
+    }
+    let Some(colon) = url.find(':') else {
+        return Err(err("URL must be a data: URL or http(s)".into()));
+    };
+    let scheme = &url[..colon];
+    if scheme.eq_ignore_ascii_case("data") {
+        return Ok(());
+    }
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return Err(err("URL must be a data: URL or http(s)".into()));
+    }
+    let after = &url[colon + 1..];
+    let Some(rest) = after.strip_prefix("//") else {
+        return Err(err("invalid URL".into()));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if hostport.is_empty() {
+        return Err(err("URL has no host".into()));
+    }
+    let (host, bracketed) = if let Some(rest) = hostport.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(err("invalid URL host".into()));
+        };
+        (&rest[..end], true)
+    } else {
+        let h = hostport.split(':').next().unwrap_or("");
+        (h, false)
+    };
+    if host.is_empty() {
+        return Err(err("URL has no host".into()));
+    }
+    if bracketed && host.contains('%') {
+        return Err(err(format!("URL host {host} is not a public address")));
+    }
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return Err(err("URL has no host".into()));
+    }
+    if host.contains('%') {
+        return Err(err(format!("URL host {host} is not a public address")));
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err(err(format!("URL host {host} is not a public address")));
+    }
+    if bracketed {
+        let Ok(ip) = host.parse::<std::net::Ipv6Addr>() else {
+            return Err(err("invalid URL host".into()));
+        };
+        if is_non_public_ip(std::net::IpAddr::V6(ip)) {
+            return Err(err(format!("URL host {host} is not a public address")));
+        }
+        return Ok(());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_non_public_ip(ip) {
+            return Err(err(format!("URL host {host} is not a public address")));
+        }
+        return Ok(());
+    }
+    if let Some(v4) = parse_obfuscated_ipv4(host) {
+        if is_non_public_ip(std::net::IpAddr::V4(v4)) {
+            return Err(err(format!("URL host {host} is not a public address")));
+        }
+    }
+    Ok(())
+}
+
 fn too_many_rows(max_rows: usize, total: usize) -> String {
     // video frames are images by now (video.rs): they count like any other
     format!("at most {max_rows} image tokens per request (--max-image-rows); the images and video frames of this request take {total}")
@@ -194,6 +378,18 @@ fn spans(h: &Value, n_records: usize, max_rows: usize) -> Result<(Vec<u32>, Vec<
 pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: usize) -> Result<Encoded, String> {
     if records.len() > MAX_IMAGES {
         return Err(format!("at most {MAX_IMAGES} images per request"));
+    }
+    for rec in records {
+        if let Some(url) = rec.get("url") {
+            if let Some(s) = url.as_str() {
+                validate_media_url(s, "image")?;
+            } else if !url.is_null() {
+                return Err("cannot read the image: image URL must be a string".into());
+            }
+        }
+        if let Some(s) = rec.get("source").and_then(|src| src.get("url")).and_then(Value::as_str) {
+            validate_media_url(s, "image")?;
+        }
     }
     let max_rows = max_rows.min(MAX_TOTAL_IMAGE_ROWS);
     let t0 = Instant::now();
@@ -509,5 +705,52 @@ pub(crate) mod tests {
         let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().to_string();
         let e = encode(&gone, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert!(e.starts_with("the image encoder is not reachable") && !is_request_error(&e), "{e}");
+    }
+
+    #[tokio::test]
+    async fn validate_media_url_and_vision_encode_reject_ssrf_targets() {
+        for bad in [
+            "http://localhost/a.png",
+            "https://sub.localhost./a.png",
+            "http://2130706433/a.png",
+            "http://0x7f000001/a.png",
+            "http://127.1/a.png",
+            "http://127.0.1/a.png",
+            "http://0177.0.0.1/a.png",
+            "http://[::1%25lo]/a.png",
+            "http://0.0.0.1/a.png",
+            "http://198.51.100.1/a.png",
+            "http://203.0.113.1/a.png",
+            "http://100.64.0.1/a.png",
+            "http://[::ffff:127.0.0.1]/a.png",
+            "http://[64:ff9b::10.0.0.1]/a.png",
+            "http://[2002:7f00:1::1]/a.png",
+            "file:///etc/passwd",
+            "ftp://example.com/a.png",
+        ] {
+            let err = validate_media_url(bad, "image").expect_err(&format!("must reject {bad}"));
+            assert!(is_request_error(&err), "{bad}: {err}");
+        }
+        // Public URLs, public shorthand, and data URLs are allowed
+        for good in [
+            "https://example.com/a.png",
+            "http://8.8.8.8/a.png",
+            "http://1.1/a.png",
+            "data:image/png;base64,iVBORw0KGgo=",
+        ] {
+            validate_media_url(good, "image").unwrap_or_else(|e| panic!("must allow {good}: {e}"));
+        }
+        // parse_obfuscated_ipv4 exactness check
+        assert_eq!(parse_obfuscated_ipv4("127.1"), Some(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parse_obfuscated_ipv4("127.0.1"), Some(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parse_obfuscated_ipv4("1.1"), Some(std::net::Ipv4Addr::new(1, 0, 0, 1)));
+        assert_eq!(parse_obfuscated_ipv4("0177.0.0.1"), Some(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parse_obfuscated_ipv4("0x7f000001"), Some(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parse_obfuscated_ipv4("2130706433"), Some(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+
+        // vision::encode rejects private/loopback URL before any TCP connect
+        let rec = vec![json!({"url": "http://127.0.0.1:1/secret.png"})];
+        let err = encode("127.0.0.1:1", &rec, T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
+        assert!(is_request_error(&err), "must fail as 400 request error before TCP connect: {err}");
     }
 }

@@ -24,6 +24,7 @@ fn anthropic_error_type(status: StatusCode) -> &'static str {
         StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
         StatusCode::BAD_REQUEST => "invalid_request_error",
         StatusCode::UNAUTHORIZED => "authentication_error",
+        StatusCode::NOT_FOUND => "not_found_error",
         StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
         _ => "api_error",
     }
@@ -940,6 +941,9 @@ pub(crate) async fn count_tokens(State(app): State<Arc<App>>, headers: HeaderMap
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid JSON: {e}")),
     };
     drop(body);
+    if let Err(e) = resolve_model_glp(&app.cfg, req.get("model").and_then(Value::as_str)) {
+        return anthropic_api_error(e);
+    }
     let oai = match anthropic_to_openai(&req) {
         Ok(v) => v,
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
@@ -1804,6 +1808,32 @@ mod tests {
             .collect();
         assert_eq!(serde_json::from_str::<Value>(&partial).unwrap(), json!({"path": "/tmp/x"}));
 
+        mock_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn stale_glp_alias_returns_not_found_error_on_messages_and_count_tokens() {
+        let tok = synthetic_tokenizer();
+        let (sock, mock_handle) = spawn_mock(tok.clone()).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(std::time::Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok, engine);
+        let srv = serve_app(app).await;
+        let json_hdr = [("Content-Type", "application/json")];
+        let body = json!({
+            "model": "m-glp",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        .to_string();
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let (st, _, resp) = http_req(srv.addr, "POST", path, &json_hdr, Some(&body)).await;
+            assert_eq!(st, 404, "{path}: {resp}");
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["type"], "error", "{path}: {resp}");
+            assert_eq!(v["error"]["type"], "not_found_error", "{path}: {resp}");
+        }
         mock_handle.abort();
         let _ = std::fs::remove_file(&sock);
     }

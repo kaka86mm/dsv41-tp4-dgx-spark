@@ -90,6 +90,7 @@ fn custom_input_from_args(args: &str) -> String {
     match serde_json::from_str::<Value>(args) {
         Ok(Value::Object(o)) => match o.get("input") {
             Some(Value::String(s)) => s.clone(),
+            _ if o.is_empty() => String::new(),
             _ => args.to_string(),
         },
         _ => args.to_string(),
@@ -1010,6 +1011,7 @@ pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
         }));
     }
     let mut history_calls: Vec<(String, String, String)> = Vec::new();
+    let had_calls = !calls.is_empty();
     for (raw_name, args) in calls {
         let custom = is_custom_tool(&raw_name, &ctx.custom_tools);
         let out_name = if custom {
@@ -1039,9 +1041,9 @@ pub(crate) async fn responses(State(app): State<Arc<App>>, headers: HeaderMap, b
             })
         };
         output.push(item);
-        history_calls.push((call_id, out_name, args));
+        history_calls.push((call_id, raw_name, args));
     }
-    if incomplete {
+    if incomplete && !had_calls {
         if let Some(last) = output.last_mut() {
             if let Some(o) = last.as_object_mut() {
                 o.insert("status".into(), json!("incomplete"));
@@ -1181,6 +1183,7 @@ struct ActiveCall {
     item_id: String,
     call_id: String,
     name: String,
+    raw_name: String,
     custom: bool,
     args: String,
 }
@@ -1194,7 +1197,7 @@ async fn finish_active_call(
     output: &mut Vec<Value>,
     completed_calls: &mut Vec<(String, String, String)>,
 ) -> bool {
-    let ActiveCall { output_index, item_id, call_id, name, custom, .. } = call;
+    let ActiveCall { output_index, item_id, call_id, name, raw_name, custom, .. } = call;
     if custom {
         let input = custom_input_from_args(&final_args);
         if !input.is_empty() {
@@ -1237,7 +1240,7 @@ async fn finish_active_call(
             return false;
         }
         output.push(item);
-        completed_calls.push((call_id, name, final_args));
+        completed_calls.push((call_id, raw_name, final_args));
     } else {
         let args_done = json!({
             "type": "response.function_call_arguments.done",
@@ -1267,7 +1270,7 @@ async fn finish_active_call(
             return false;
         }
         output.push(item);
-        completed_calls.push((call_id, name, final_args));
+        completed_calls.push((call_id, raw_name, final_args));
     }
     true
 }
@@ -1370,7 +1373,6 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                 _ = tx.closed() => return,
                 r = gen.next_stream(&mut out) => r,
             };
-            let batch_status = if matches!(&end, Ok(Some((Finish::Length, _)))) { "incomplete" } else { "completed" };
             for d in out.drain(..) {
                 match d {
                     StreamDelta::Reasoning(s) => {
@@ -1531,7 +1533,15 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                         }
                         active_calls.insert(
                             index,
-                            ActiveCall { output_index, item_id, call_id, name: out_name, custom, args: String::new() },
+                            ActiveCall {
+                                output_index,
+                                item_id,
+                                call_id,
+                                name: out_name,
+                                raw_name: name,
+                                custom,
+                                args: String::new(),
+                            },
                         );
                     }
                     StreamDelta::ToolCallArgs { index, delta } => {
@@ -1553,10 +1563,11 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                             }
                         }
                     }
-                    StreamDelta::ToolCallDone { index, name: _, args } => {
+                    StreamDelta::ToolCallDone { index, name: _, args, incomplete: call_incomplete } => {
                         let Some(mut call) = active_calls.remove(&index) else { continue };
                         let final_args = if args.is_empty() { std::mem::take(&mut call.args) } else { args };
-                        if !finish_active_call(&tx, &mut seq, call, final_args, batch_status, &mut output, &mut completed_calls).await {
+                        let item_status = if call_incomplete { "incomplete" } else { "completed" };
+                        if !finish_active_call(&tx, &mut seq, call, final_args, item_status, &mut output, &mut completed_calls).await {
                             return;
                         }
                     }
@@ -1569,13 +1580,6 @@ fn responses_stream(app: Arc<App>, p: crate::server::Prepared, req: Value, start
                     let final_status = if incomplete { "incomplete" } else { "completed" };
                     if !close_open_item(&tx, &mut seq, &mut open, &mut output, &mut active_calls, &mut completed_calls, final_status).await {
                         return;
-                    }
-                    if incomplete {
-                        if let Some(last) = output.last_mut() {
-                            if let Some(o) = last.as_object_mut() {
-                                o.insert("status".into(), json!("incomplete"));
-                            }
-                        }
                     }
                     if ctx.store_history {
                         let mut hist = ctx.input_messages.clone();
@@ -2538,5 +2542,82 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
     }
 
+    #[tokio::test]
+    async fn stream_multi_call_truncation_keeps_completed_call0_status() {
+        let tok = synthetic_tokenizer();
+        let two_calls = crate::encoding::render_tool_calls(&[
+            (json!("f"), json!({"a": "one"})),
+            (json!("g"), json!({"b": "hello_world"})),
+        ]);
+        // Case A: Call #0 completed, Call #1 truncated mid-argument
+        let cut_mid = two_calls.find("hello_world").expect("call1 arg") + 3;
+        // Case B: Call #0 completed, Call #1 truncated inside its invoke name before ToolCallStart
+        let second_invoke = two_calls.rfind("invoke name=\"g\"").expect("call1 invoke") + "invoke name=\"".len();
+        let cases = [
+            (&two_calls[..cut_mid], 2usize),
+            (&two_calls[..second_invoke], 1usize),
+        ];
+        for (idx, &(prefix, expected_fc_count)) in cases.iter().enumerate() {
+            let ids = tok.encode(prefix);
+            let (sock, handle) = spawn_script_engine(
+                tok.clone(),
+                8192,
+                ids,
+                crate::protocol::DoneReason::Length,
+                "",
+            )
+            .await;
+            let engine = crate::engine::EngineClient::start(sock.clone());
+            assert!(engine.wait_connected(std::time::Duration::from_secs(5)).await.is_some());
+            let app = App::new(cfg(), tok.clone(), engine);
+            let srv = serve_app(app).await;
+            let body = json!({
+                "input": "call f and g",
+                "tools": [
+                    {"type": "function", "name": "f", "parameters": {"type": "object"}},
+                    {"type": "function", "name": "g", "parameters": {"type": "object"}},
+                ],
+                "stream": true,
+                "max_output_tokens": 1000,
+            })
+            .to_string();
+            let (st, _, resp) = http_req(srv.addr, "POST", "/v1/responses", &[("Content-Type", "application/json")], Some(&body)).await;
+            assert_eq!(st, 200, "case {idx}: {resp}");
+            let events: Vec<Value> = resp
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                .collect();
+            let done_items: Vec<&Value> = events
+                .iter()
+                .filter(|v| v["type"] == "response.output_item.done" && v["item"]["type"] == "function_call")
+                .collect();
+            assert_eq!(done_items.len(), expected_fc_count, "case {idx}: {done_items:?}");
+            assert_eq!(done_items[0]["item"]["name"], "f");
+            assert_eq!(done_items[0]["item"]["status"], "completed", "case {idx}: call #0 must remain completed");
+            if expected_fc_count == 2 {
+                assert_eq!(done_items[1]["item"]["name"], "g");
+                assert_eq!(done_items[1]["item"]["status"], "incomplete", "case {idx}: truncated call #1 must be incomplete");
+            }
+            let inc = events.iter().find(|v| v["type"] == "response.incomplete").expect("response.incomplete");
+            let out = inc["response"]["output"].as_array().unwrap();
+            let fcs: Vec<&Value> = out.iter().filter(|o| o["type"] == "function_call").collect();
+            assert_eq!(fcs.len(), expected_fc_count, "case {idx}: {out:?}");
+            assert_eq!(fcs[0]["status"], "completed", "case {idx}: response.incomplete must not mutate completed call #0");
+            if expected_fc_count == 2 {
+                assert_eq!(fcs[1]["status"], "incomplete");
+            }
+            handle.abort();
+            let _ = std::fs::remove_file(&sock);
+        }
+    }
+
+    #[test]
+    fn custom_input_empty_object_and_history_namespace() {
+        assert_eq!(custom_input_from_args("{}"), "");
+        assert_eq!(custom_input_from_args(r#"{"input":"patch"}"#), "patch");
+        let msg = assistant_history_message("", "", &[("c1".into(), "web::search".into(), r#"{"q":"x"}"#.into())]);
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "web::search");
+    }
 
 }
