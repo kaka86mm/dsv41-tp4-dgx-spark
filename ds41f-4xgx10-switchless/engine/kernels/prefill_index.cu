@@ -288,11 +288,11 @@ struct DirectArgs {
 // Stage 1: 512-thread (4 quarters x 64 keys) vectorized superblock bounds + free clusterability counter!
 __global__ void __launch_bounds__(512, 3)
 k_build_sb_bounds(const uint8_t* __restrict__ ik_k, const uint32_t* __restrict__ ik_sc,
-                  const int* __restrict__ pos_last, int ratio, int max_n, int n_sb,
+                  const int* __restrict__ pos_last, int ratio, int max_n, int n_sb, int sb0,
                   uint16_t* __restrict__ sb_c, uint16_t* __restrict__ sb_hw,
                   float* __restrict__ sb_rad4, SbMeta* __restrict__ sb_meta,
                   uint32_t* __restrict__ sb_stats) {
-  const int B = blockIdx.x;
+  const int B = sb0 + blockIdx.x;
   if (B >= n_sb) return;
   const int n_lim = min(max_n, (__ldg(pos_last) + 1) / ratio);
   const int tid = threadIdx.x, qtr = tid >> 7, d = tid & 127, grp = d >> 5, lane = d & 31;
@@ -402,8 +402,47 @@ k_build_sb_bounds(const uint8_t* __restrict__ ik_k, const uint32_t* __restrict__
     const float eps_tot = __fmul_ru(4e-5f, __fadd_ru(c_l2, k_l2));
     const uint32_t unp = (uint32_t)(sm_bad || !isfinite(c_l2) || !isfinite(k_l2) || !isfinite(eps_tot));
     sb_meta[B] = SbMeta{k_l2, c_l2, eps_tot, unp};
-    atomicAdd(&sb_stats[0], 1u);
-    if (!unp && (k_l2 == 0.f || c_l2 >= 0.22f * k_l2)) atomicAdd(&sb_stats[1], 1u);
+    if (sb_stats) {
+      atomicAdd(&sb_stats[0], 1u);
+      if (!unp && (k_l2 == 0.f || c_l2 >= 0.22f * k_l2)) atomicAdd(&sb_stats[1], 1u);
+    }
+  }
+}
+
+// Wave 1 Track C: exact 1-CTA reduction of the SB clusterability stats from sb_meta (bit-identical to the
+// original atomicAdd counts from k_build_sb_bounds over all active superblocks [0, n_active)).
+__global__ void __launch_bounds__(256)
+k_reduce_sb_stats(const SbMeta* __restrict__ sb_meta, const int* __restrict__ pos_last, int ratio, int max_n,
+                  int n_sb, uint32_t* __restrict__ sb_stats) {
+  const int tid = threadIdx.x;
+  const int n_lim = min(max_n, (__ldg(pos_last) + 1) / ratio);
+  const int n_active = min(n_sb, (n_lim + kSb - 1) / kSb);
+  uint32_t nv = 0, nc = 0;
+  for (int B = tid; B < n_active; B += blockDim.x) {
+    const SbMeta m = sb_meta[B];
+    ++nv;
+    if (!m.unprunable && (m.kmax_l2 == 0.f || m.c_l2 >= 0.22f * m.kmax_l2)) ++nc;
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    nv += __shfl_xor_sync(0xffffffffu, nv, o);
+    nc += __shfl_xor_sync(0xffffffffu, nc, o);
+  }
+  __shared__ uint32_t snv[8], snc[8];
+  if ((tid & 31) == 0) {
+    snv[tid >> 5] = nv;
+    snc[tid >> 5] = nc;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    uint32_t a = 0, b = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      a += snv[w];
+      b += snc[w];
+    }
+    sb_stats[0] = a;
+    sb_stats[1] = b;
   }
 }
 
@@ -2371,10 +2410,61 @@ k_topk_from_hist_ov(const uint16_t* __restrict__ ov_keys, int keys_stride,
   }
 }
 
+// Wave 1 Track C: strided m % 4 DP4 indexer pack/unpack kernels.
+__global__ void __launch_bounds__(128)
+k_idx_strided_pack_q(const uint8_t* __restrict__ q, const uint32_t* __restrict__ sc,
+                     const float* __restrict__ w, const int* __restrict__ pos, int rows,
+                     uint8_t* __restrict__ dst) {
+  const int i = blockIdx.x;
+  if (i >= rows) return;
+  const int tid = threadIdx.x;
+  const int dest = (i & 3) * (rows >> 2) + (i >> 2);
+  uint8_t* d = dst + (size_t)dest * kIdxStridedRowBytes;
+  const uint4* qs = reinterpret_cast<const uint4*>(q + (size_t)i * kIdxHeads * 64);
+  if (tid < 128) reinterpret_cast<uint4*>(d)[tid] = qs[tid];
+  if (tid < 8) {
+    reinterpret_cast<uint4*>(d + 2048)[tid] =
+        reinterpret_cast<const uint4*>(sc + (size_t)i * kIdxHeads)[tid];
+    reinterpret_cast<uint4*>(d + 2176)[tid] =
+        reinterpret_cast<const uint4*>(w + (size_t)i * kIdxHeads)[tid];
+  }
+  if (tid == 0) *reinterpret_cast<int*>(d + 2304) = pos ? pos[i] : 0;
+}
+
+__global__ void __launch_bounds__(128)
+k_idx_strided_unpack_q(const uint8_t* __restrict__ src, uint8_t* __restrict__ q, uint32_t* __restrict__ sc,
+                       float* __restrict__ w, int* __restrict__ pos, int rows) {
+  const int i = blockIdx.x;
+  if (i >= rows) return;
+  const int tid = threadIdx.x;
+  const uint8_t* s = src + (size_t)i * kIdxStridedRowBytes;
+  if (tid < 128) reinterpret_cast<uint4*>(q + (size_t)i * kIdxHeads * 64)[tid] = reinterpret_cast<const uint4*>(s)[tid];
+  if (tid < 8) {
+    reinterpret_cast<uint4*>(sc + (size_t)i * kIdxHeads)[tid] =
+        reinterpret_cast<const uint4*>(s + 2048)[tid];
+    reinterpret_cast<uint4*>(w + (size_t)i * kIdxHeads)[tid] =
+        reinterpret_cast<const uint4*>(s + 2176)[tid];
+  }
+  if (tid == 0 && pos) pos[i] = *reinterpret_cast<const int*>(s + 2304);
+}
+
+__global__ void __launch_bounds__(256)
+k_idx_strided_unpack_topk(const int* __restrict__ src, int Q, int kmax, int* __restrict__ out, int out_stride) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)Q * kmax;
+  if (idx >= tot) return;
+  const int i = (int)(idx / kmax);
+  const int d = (int)(idx - (size_t)i * kmax);
+  const int Q4 = Q >> 2;
+  const int src_row = (i & 3) * Q4 + (i >> 2);
+  out[(size_t)i * out_stride + d] = src[(size_t)src_row * kmax + d];
+}
+
 bool try_index_topk_sublinear(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik,
                               int max_n, int batch, uint16_t* keys, int keys_stride, int kmax, int* out_pos,
                               uint16_t* out_key, cudaStream_t s, int prune_mode,
-                              uint32_t* gh, uint16_t* bmax_scratch) {
+                              uint32_t* gh, uint16_t* bmax_scratch, IdxSbCache* sb_cache) {
+  if (sb_cache) sb_cache->built_this_call = false;
   const int nblk_req = (max_n + kSPos - 1) / kSPos;
   if (keys_stride < nblk_req * kSPos || (keys_stride & 7) != 0) return false;
   const char* ne = std::getenv("DSGB10_PF_IDX_NTHRESH");
@@ -2383,6 +2473,10 @@ bool try_index_topk_sublinear(const attn::IndexQ& q, const int* pos, int rows, i
     return false;
   const bool use_chord = (prune_mode >= 2);
   const int n_sb = (max_n + kSb - 1) / kSb;
+  const char* pse = std::getenv("DSGB10_PF_IDX_PERSIST_SB");
+  const bool persist_sb = !(pse && *pse && std::atoi(pse) == 0);
+  const bool cache_ok = persist_sb && sb_cache && sb_cache->sb_c && sb_cache->sb_rad4 && sb_cache->sb_meta &&
+                        (!use_chord || sb_cache->sb_hw) && sb_cache->cap_sb >= n_sb;
 
   const char* ce = std::getenv("DSGB10_PF_IDX_CAND_CAP");
   const int def_cap = (max_n <= 65536) ? 4096 : (max_n <= 131072) ? 5120 : 9216;
@@ -2393,9 +2487,9 @@ bool try_index_topk_sublinear(const attn::IndexQ& q, const int* pos, int rows, i
   const size_t avail = (size_t)batch * keys_stride * sizeof(uint16_t);
   auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
 
-  const size_t sb_bytes = align256((size_t)n_sb * 128 * 2) * (use_chord ? 2u : 1u) +
-                          align256((size_t)n_sb * 4 * 4) + align256((size_t)n_sb * sizeof(SbMeta)) +
-                          align256((size_t)n_sb * 4) * 2u + 4096;
+  const size_t sb_arrays_bytes = align256((size_t)n_sb * 128 * 2) * (use_chord ? 2u : 1u) +
+                                 align256((size_t)n_sb * 4 * 4) + align256((size_t)n_sb * sizeof(SbMeta));
+  const size_t sb_bytes = (cache_ok ? 0 : sb_arrays_bytes) + align256((size_t)n_sb * 4) * 2u + 4096;
   if (sb_bytes >= avail) return false;
 
   const int wave_max_sb = std::min(n_sb, std::max(kSeedSbs, (n_sb + 3) / 4 + 64));
@@ -2420,10 +2514,21 @@ bool try_index_topk_sublinear(const attn::IndexQ& q, const int* pos, int rows, i
     return p;
   };
 
-  auto* sb_c = reinterpret_cast<uint16_t*>(carve((size_t)n_sb * 128 * 2));
-  auto* sb_hw = use_chord ? reinterpret_cast<uint16_t*>(carve((size_t)n_sb * 128 * 2)) : nullptr;
-  auto* sb_rad4 = reinterpret_cast<float*>(carve((size_t)n_sb * 4 * 4));
-  auto* sb_meta = reinterpret_cast<SbMeta*>(carve((size_t)n_sb * sizeof(SbMeta)));
+  uint16_t* sb_c;
+  uint16_t* sb_hw;
+  float* sb_rad4;
+  SbMeta* sb_meta;
+  if (cache_ok) {
+    sb_c = sb_cache->sb_c;
+    sb_hw = sb_cache->sb_hw;
+    sb_rad4 = sb_cache->sb_rad4;
+    sb_meta = reinterpret_cast<SbMeta*>(sb_cache->sb_meta);
+  } else {
+    sb_c = reinterpret_cast<uint16_t*>(carve((size_t)n_sb * 128 * 2));
+    sb_hw = use_chord ? reinterpret_cast<uint16_t*>(carve((size_t)n_sb * 128 * 2)) : nullptr;
+    sb_rad4 = reinterpret_cast<float*>(carve((size_t)n_sb * 4 * 4));
+    sb_meta = reinterpret_cast<SbMeta*>(carve((size_t)n_sb * sizeof(SbMeta)));
+  }
   auto* sb_cnt = reinterpret_cast<uint32_t*>(carve((size_t)n_sb * 4));
   auto* sb_off = reinterpret_cast<uint32_t*>(carve((size_t)n_sb * 4));
 
@@ -2492,9 +2597,24 @@ bool try_index_topk_sublinear(const attn::IndexQ& q, const int* pos, int rows, i
   }
 
   // Stage 1: Build SB bounds (512-thr vectorized) + free clusterability classification!
-  CUDA_CHECK(cudaMemsetAsync(sb_stats, 0, 16, s));
-  k_build_sb_bounds<<<n_sb, 512, 0, s>>>(ik.k, reinterpret_cast<const uint32_t*>(ik.sc), pos + rows - 1, ratio, max_n,
-                                         n_sb, sb_c, sb_hw, sb_rad4, sb_meta, sb_stats);
+  if (cache_ok) {
+    sb_cache->built_this_call = true;
+    const int start_sb = (sb_cache->ik_k == ik.k && sb_cache->ik_sc == ik.sc && sb_cache->ratio == ratio)
+                             ? std::clamp(sb_cache->valid_full_sb, 0, n_sb)
+                             : 0;
+    sb_cache->ik_k = ik.k;
+    sb_cache->ik_sc = ik.sc;
+    sb_cache->ratio = ratio;
+    if (n_sb > start_sb)
+      k_build_sb_bounds<<<n_sb - start_sb, 512, 0, s>>>(
+          ik.k, reinterpret_cast<const uint32_t*>(ik.sc), pos + rows - 1, ratio, max_n, n_sb, start_sb, sb_c, sb_hw,
+          sb_rad4, sb_meta, nullptr);
+    k_reduce_sb_stats<<<1, 256, 0, s>>>(sb_meta, pos + rows - 1, ratio, max_n, n_sb, sb_stats);
+  } else {
+    CUDA_CHECK(cudaMemsetAsync(sb_stats, 0, 16, s));
+    k_build_sb_bounds<<<n_sb, 512, 0, s>>>(ik.k, reinterpret_cast<const uint32_t*>(ik.sc), pos + rows - 1, ratio, max_n,
+                                           n_sb, 0, sb_c, sb_hw, sb_rad4, sb_meta, sb_stats);
+  }
 
   // Compact exact CTA counts for the 3 disjoint waves of DIRECT mode (0 wasted CTAs!)
   const int w0_n = std::min(n_sb, 32) + (n_sb > 32 ? ((n_sb - 32 + 31) / 32) : 0);
@@ -2655,16 +2775,44 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
   CUDA_CHECK(cudaGetLastError());
 }
 
+size_t idx_sb_meta_bytes(int cap_sb) {
+  static_assert(sizeof(SbMeta) == 16, "IdxSbCache sb_meta entry must be 16 B");
+  return (size_t)cap_sb * 16;
+}
+
+void idx_strided_pack_q(const attn::IndexQ& q, const int* pos, int rows, uint8_t* dst, cudaStream_t s) {
+  if (rows <= 0) return;
+  if (rows & 3) die("idx_strided_pack_q: rows %d not a multiple of 4", rows);
+  k_idx_strided_pack_q<<<rows, 128, 0, s>>>(q.q, q.sc, q.w, pos, rows, dst);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void idx_strided_unpack_q(const uint8_t* src, const attn::IndexQ& q, int* pos, int rows, cudaStream_t s) {
+  if (rows <= 0) return;
+  k_idx_strided_unpack_q<<<rows, 128, 0, s>>>(src, q.q, q.sc, q.w, pos, rows);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void idx_strided_unpack_topk(const int* src, int rows, int kmax, int* out_topk, int out_stride, cudaStream_t s) {
+  if (rows <= 0 || kmax <= 0) return;
+  if (rows & 3) die("idx_strided_unpack_topk: rows %d not a multiple of 4", rows);
+  const size_t tot = (size_t)rows * kmax;
+  const int grid = (int)((tot + 255) / 256);
+  k_idx_strided_unpack_topk<<<grid, 256, 0, s>>>(src, rows, kmax, out_topk, out_stride);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
                   int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, uint32_t* gh,
-                  uint16_t* bmax_scratch) {
+                  uint16_t* bmax_scratch, IdxSbCache* sb_cache) {
   const char* pe = std::getenv("DSGB10_PF_IDX_PRUNE");
   const int prune_mode = pe ? std::atoi(pe) : 1;
   if (!bkeys && prune_mode > 0 &&
       try_index_topk_sublinear(q, pos, rows, ratio, ik, max_n, batch, keys, keys_stride, kmax, out_pos, out_key, s,
-                               prune_mode, gh, bmax_scratch))
+                               prune_mode, gh, bmax_scratch, sb_cache))
     return;
+  if (sb_cache) sb_cache->built_this_call = false;
 
   uint16_t* bm = bkeys ? bkeys : bmax_scratch;
   const bool pin = bkeys != nullptr;

@@ -704,6 +704,156 @@ void test_indexer_blocks_wide_over64k() {
   }
 }
 
+// Wave 1 Track C: persistent SB256 indexer cache across incremental chunks across partial superblock
+// boundaries (0 diffs vs fresh build) plus strided m % 4 pack/unpack round-trip bit-exactness.
+void test_idx_persist_sb() {
+  const char* old_prune = std::getenv("DSGB10_PF_IDX_PRUNE");
+  const char* old_nth = std::getenv("DSGB10_PF_IDX_NTHRESH");
+  const char* old_psb = std::getenv("DSGB10_PF_IDX_PERSIST_SB");
+  std::string sp = old_prune ? old_prune : "", sn = old_nth ? old_nth : "", sb_old = old_psb ? old_psb : "";
+  setenv("DSGB10_PF_IDX_PRUNE", "2", 1);
+  setenv("DSGB10_PF_IDX_NTHRESH", "1024", 1);
+  setenv("DSGB10_PF_IDX_PERSIST_SB", "1", 1);
+  {
+    const int R = 64, K = 512, ratio = 2, cap_sb = 64, max_cap_n = 16384;
+    const int stride = 16384, batch = 64, cap = max_cap_n / ratio + 128;
+    Dev<uint8_t> qq((size_t)R * 32 * 64), kk((size_t)cap * 64), ksc((size_t)cap * 4), qsc8((size_t)R * 32 * 4);
+    Dev<float> qw((size_t)R * 32);
+    rnd_u8(qq, 0xFF, 0);
+    rnd_u8(kk, 0xFF, 0);
+    rnd_u8(ksc, 7, 120);
+    rnd_u8(qsc8, 7, 122);
+    fill_w<<<512, 256>>>(qw.p, qw.n, g_seed++);
+    attn::IndexQ q{qq.p, reinterpret_cast<uint32_t*>(qsc8.p), qw.p};
+    attn::IndexKeys ik{kk.p, ksc.p, cap};
+    Dev<int> pos(R);
+    Dev<uint16_t> scratch((size_t)batch * stride);
+    Dev<int> top_p((size_t)R * K), top_r((size_t)R * K);
+    Dev<uint16_t> key_p((size_t)R * K), key_r((size_t)R * K);
+    Dev<uint16_t> sbc((size_t)cap_sb * 128), sbhw((size_t)cap_sb * 128);
+    Dev<float> sbrad((size_t)cap_sb * 4);
+    Dev<uint8_t> sbmeta(dsk::idx_sb_meta_bytes(cap_sb));
+    dsk::IdxSbCache cache;
+    cache.sb_c = sbc.p, cache.sb_hw = sbhw.p, cache.sb_rad4 = sbrad.p, cache.sb_meta = sbmeta.p;
+    cache.cap_sb = cap_sb;
+    cache.ik_k = ik.k, cache.ik_sc = ik.sc, cache.ratio = ratio;
+    cache.valid_full_sb = 0, cache.unit = 0, cache.gen = 1, cache.next_a = -1;
+    const int nlims[4] = {1100, 2300, 4100, 8200};
+    int prev_full = 0;
+    for (int ci = 0; ci < 4; ++ci) {
+      const int nlim = nlims[ci], pos_last = nlim * ratio - 1;
+      std::vector<int> ph(R);
+      for (int r = 0; r < R; ++r) ph[r] = pos_last - (R - 1 - r);
+      CUDA_CHECK(cudaMemcpy(pos.p, ph.data(), (size_t)R * 4, cudaMemcpyHostToDevice));
+      const int mn = (nlim + 255) / 256 * 256;
+      cache.valid_full_sb = prev_full;
+      cache.built_this_call = false;
+      dsk::index_topk_p(q, pos.p, R, ratio, ik, mn, batch, scratch.p, stride, K, top_p.p, key_p.p, nullptr, 0,
+                        nullptr, nullptr, 0, nullptr, nullptr, &cache);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      const bool built = cache.built_this_call;
+      const int new_full = built ? (std::min(mn, (pos_last + 1) / ratio) / 256) : 0;
+      dsk::index_topk_p(q, pos.p, R, ratio, ik, mn, batch, scratch.p, stride, K, top_r.p, key_r.p, nullptr, 0,
+                        nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      auto tp = top_p.host(), tr = top_r.host();
+      auto kp = key_p.host(), kr = key_r.host();
+      long badp = 0, badk = 0;
+      for (size_t i = 0; i < tp.size(); ++i) badp += tp[i] != tr[i];
+      for (size_t i = 0; i < kp.size(); ++i) badk += kp[i] != kr[i];
+      const bool pass = built && badp == 0 && badk == 0;
+      if (!pass) ++g_failures;
+      std::printf("idx persist sb chunk %d n_lim=%5d built=%d valid_full=%d->%d topk_bad=%ld key_bad=%ld %s\n",
+                  ci, nlim, (int)built, prev_full, new_full, badp, badk, pass ? "ok" : "FAIL");
+      prev_full = new_full;
+      cache.valid_full_sb = prev_full;
+    }
+  }
+  {
+    const int Q = 64, KK = 512, M4t = 4 * Q;
+    const int row_q = 32 * 64, row_scb = 32 * 4, row_wb = 32 * 4, row_b = dsk::kIdxStridedRowBytes;
+    Dev<uint8_t> qbig((size_t)M4t * row_q), scbig8((size_t)M4t * row_scb), wbig8((size_t)M4t * row_wb);
+    rnd_u8(qbig, 0xFF, 0);
+    rnd_u8(scbig8, 0xFF, 0);
+    rnd_u8(wbig8, 0xFF, 0);
+    std::vector<int> posh((size_t)M4t);
+    for (int m = 0; m < M4t; ++m) posh[m] = 4096 + 3 * m;
+    Dev<int> posbig(posh.data(), M4t);
+    Dev<uint8_t> send_all((size_t)M4t * row_b), recv_all((size_t)M4t * row_b);
+    Dev<uint8_t> qout_all((size_t)M4t * row_q), scout_all((size_t)M4t * row_scb), wout_all((size_t)M4t * row_wb);
+    Dev<int> posout_all(M4t);
+    for (int r = 0; r < 4; ++r) {
+      attn::IndexQ qr{qbig.p + (size_t)r * Q * row_q,
+                      reinterpret_cast<uint32_t*>(scbig8.p + (size_t)r * Q * row_scb),
+                      reinterpret_cast<float*>(wbig8.p + (size_t)r * Q * row_wb)};
+      dsk::idx_strided_pack_q(qr, posbig.p + (size_t)r * Q, Q, send_all.p + (size_t)r * Q * row_b, 0);
+    }
+    const size_t blk = (size_t)(Q / 4) * row_b;
+    for (int r = 0; r < 4; ++r)
+      for (int s = 0; s < 4; ++s)
+        CUDA_CHECK(cudaMemcpy(recv_all.p + (size_t)r * Q * row_b + (size_t)s * blk,
+                              send_all.p + (size_t)s * Q * row_b + (size_t)r * blk, blk, cudaMemcpyDeviceToDevice));
+    for (int r = 0; r < 4; ++r) {
+      attn::IndexQ qo{qout_all.p + (size_t)r * Q * row_q,
+                      reinterpret_cast<uint32_t*>(scout_all.p + (size_t)r * Q * row_scb),
+                      reinterpret_cast<float*>(wout_all.p + (size_t)r * Q * row_wb)};
+      dsk::idx_strided_unpack_q(recv_all.p + (size_t)r * Q * row_b, qo, posout_all.p + (size_t)r * Q, Q, 0);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<uint8_t> hqbig((size_t)M4t * row_q), hsc((size_t)M4t * row_scb), hw((size_t)M4t * row_wb);
+    std::vector<uint8_t> hqo((size_t)M4t * row_q), hsco((size_t)M4t * row_scb), hwo((size_t)M4t * row_wb);
+    std::vector<int> hpo(M4t);
+    CUDA_CHECK(cudaMemcpy(hqbig.data(), qbig.p, hqbig.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hsc.data(), scbig8.p, hsc.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hw.data(), wbig8.p, hw.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hqo.data(), qout_all.p, hqo.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hsco.data(), scout_all.p, hsco.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hwo.data(), wout_all.p, hwo.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hpo.data(), posout_all.p, hpo.size() * 4, cudaMemcpyDeviceToHost));
+    long badq = 0, badsc = 0, badw = 0, badpos = 0;
+    for (int r = 0; r < 4; ++r)
+      for (int k = 0; k < Q; ++k) {
+        const int m = r + 4 * k;
+        const size_t oo = ((size_t)r * Q + k) * row_q, oi = (size_t)m * row_q;
+        for (int d = 0; d < row_q; ++d) badq += hqo[oo + d] != hqbig[oi + d];
+        const size_t so = ((size_t)r * Q + k) * row_scb, si = (size_t)m * row_scb;
+        for (int d = 0; d < row_scb; ++d) badsc += hsco[so + d] != hsc[si + d];
+        const size_t wo = ((size_t)r * Q + k) * row_wb, wi = (size_t)m * row_wb;
+        for (int d = 0; d < row_wb; ++d) badw += hwo[wo + d] != hw[wi + d];
+        badpos += hpo[(size_t)r * Q + k] != posh[m];
+      }
+    const bool pass = badq == 0 && badsc == 0 && badw == 0 && badpos == 0;
+    if (!pass) ++g_failures;
+    std::printf("idx strided pack/unpack Q=%d: bad q=%ld sc=%ld w=%ld pos=%ld %s\n", Q, badq, badsc, badw, badpos,
+                pass ? "ok" : "FAIL");
+    Dev<int> tin((size_t)M4t * KK), trecv((size_t)M4t * KK), tout((size_t)M4t * KK);
+    std::vector<int> hlin((size_t)M4t * KK);
+    for (int r = 0; r < 4; ++r)
+      for (int k = 0; k < Q; ++k)
+        for (int d = 0; d < KK; ++d) hlin[((size_t)r * Q + k) * KK + d] = (r + 4 * k) * KK + d;
+    CUDA_CHECK(cudaMemcpy(tin.p, hlin.data(), hlin.size() * 4, cudaMemcpyHostToDevice));
+    for (int o = 0; o < 4; ++o) {
+      const size_t blk2 = (size_t)(Q / 4) * KK;
+      for (int s = 0; s < 4; ++s)
+        CUDA_CHECK(cudaMemcpy(trecv.p + (size_t)o * Q * KK + (size_t)s * blk2,
+                              tin.p + (size_t)s * Q * KK + (size_t)o * blk2, blk2 * 4, cudaMemcpyDeviceToDevice));
+      dsk::idx_strided_unpack_topk(trecv.p + (size_t)o * Q * KK, Q, KK, tout.p + (size_t)o * Q * KK, KK, 0);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto ht = tout.host();
+    long badt = 0;
+    for (int o = 0; o < 4; ++o)
+      for (int i = 0; i < Q; ++i)
+        for (int d = 0; d < KK; ++d) badt += ht[((size_t)o * Q + i) * KK + d] != (o * Q + i) * KK + d;
+    const bool tpass = badt == 0;
+    if (!tpass) ++g_failures;
+    std::printf("idx strided unpack_topk Q=%d K=%d: bad=%ld %s\n", Q, KK, badt, tpass ? "ok" : "FAIL");
+  }
+  if (old_prune) setenv("DSGB10_PF_IDX_PRUNE", sp.c_str(), 1); else unsetenv("DSGB10_PF_IDX_PRUNE");
+  if (old_nth) setenv("DSGB10_PF_IDX_NTHRESH", sn.c_str(), 1); else unsetenv("DSGB10_PF_IDX_NTHRESH");
+  if (old_psb) setenv("DSGB10_PF_IDX_PERSIST_SB", sb_old.c_str(), 1); else unsetenv("DSGB10_PF_IDX_PERSIST_SB");
+}
+
 // The prefill call of the case's index-source layers: keys against attn's, top-k against model.py's
 // (and layer 20's pool against its candidate mask)
 void test_index_case(const std::string& dir) {
@@ -1162,6 +1312,7 @@ int main(int argc, char** argv) {
     test_index_synth(1024, 131072, 2, false, 96);
     test_index_synth(128, 65536, 1, true, 128);
     test_indexer_blocks_wide_over64k();
+    test_idx_persist_sb();
     for (const char* c : {"l2", "l20"})
       if (npy_exists(g_root + "/" + c + "/manifest.json")) test_index_case(g_root + "/" + c);
   }

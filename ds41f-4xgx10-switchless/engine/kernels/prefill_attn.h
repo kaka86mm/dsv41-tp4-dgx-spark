@@ -39,6 +39,36 @@ void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const f
 void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n,
                    uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s,
                    uint32_t* gh = nullptr, bool pin_bkeys = true);
+// Wave 1 Track C: persistent per-kv_slot superblock-bound cache for the sub-linear indexer (prefill_index.cu).
+// sb_meta is cap_sb entries of 16 B (SbMeta, opaque here). The caller sets ik_k/ik_sc/ratio/unit/gen/next_a
+// for invalidation; after index_topk_p returns, built_this_call says whether the sub-linear path used the
+// cache and the caller updates valid_full_sb to the number of complete 256-key superblocks [0, valid_full_sb)
+// built for the current chunk (or resets it to 0 if not built).
+struct IdxSbCache {
+  uint16_t* sb_c = nullptr;    // [cap_sb][128]
+  uint16_t* sb_hw = nullptr;   // [cap_sb][128]
+  float* sb_rad4 = nullptr;    // [cap_sb][4]
+  void* sb_meta = nullptr;     // [cap_sb] SbMeta (16 B each)
+  int cap_sb = 0;
+  // Host invalidation key: valid_full_sb covers complete 256-key superblocks [0, valid_full_sb).
+  const uint8_t* ik_k = nullptr;
+  const uint8_t* ik_sc = nullptr;
+  int ratio = 0;
+  int valid_full_sb = 0;
+  int unit = -1;
+  uint64_t gen = 0;
+  int next_a = -1;
+  bool built_this_call = false;
+};
+size_t idx_sb_meta_bytes(int cap_sb);  // returns (size_t)cap_sb * 16
+
+// Wave 1 Track C: strided m % 4 DP4 indexer pack/unpack helpers (prefill_index.cu).
+// Packed query row: iqf[2048] + iqsc[128] + iqw[128] + pos[4] + 12 B pad = 2320 B (16 B aligned).
+constexpr int kIdxStridedRowBytes = 2320;
+void idx_strided_pack_q(const attn::IndexQ& q, const int* pos, int rows, uint8_t* dst, cudaStream_t s);
+void idx_strided_unpack_q(const uint8_t* src, const attn::IndexQ& q, int* pos, int rows, cudaStream_t s);
+void idx_strided_unpack_topk(const int* src, int rows, int kmax, int* out_topk, int out_stride, cudaStream_t s);
+
 // The indexer's selection for a prefill chunk's rows on this rank (ascending positions): batches of
 // `batch` rows, each scored (index_score_p) and then selected by attn::index_topk (torch.topk-exact: the
 // min(kmax, len) best positions ascending, -1 padded; out [rows][kmax]) while the batch's keys
@@ -49,7 +79,7 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
                   int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, uint32_t* gh = nullptr,
-                  uint16_t* bmax_scratch = nullptr);
+                  uint16_t* bmax_scratch = nullptr, IdxSbCache* sb_cache = nullptr);
 
 // ---- compressor (prefill_comp.cu) -------------------------------------------------------------------
 // attn::compressor_project as a tensor-core GEMM (x [rows][5120] bf16 -> kv, score fp32 [rows][512];

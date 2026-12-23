@@ -1,6 +1,7 @@
 // The many-row path (prefill.cu): buffers for chunks of up to `cap` rows, made on the first prefill.
 #pragma once
 #include "engram/dedup.h"
+#include "kernels/prefill_attn.h"
 #include "model/impl.h"
 
 namespace model::detail {
@@ -112,6 +113,7 @@ struct Prefill {
   uint8_t* iqf;  // the dense scans' queries (attn::IndexQ): codes, scales, head weights of this rank's rows
   uint32_t* iqsc;
   float* iqw;
+  dsk::IdxSbCache idx_sb[3];  // Wave 1 Track C: persistent SB256 bounds for encoder kv_slots 0..2 (L=2,8,14)
   void* moe_ws;
   uint8_t* ymoe_strip[2]{};   // ping-pong L2-resident strip buffers [M4][kDim/moe_at] (fp32 or bf16)
   uint8_t *shq_dp = nullptr, *shs_dp = nullptr;  // dp_sh intermediate [Q][2304], scales

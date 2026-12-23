@@ -1,4 +1,4 @@
-// Checks the row store end to end against plain pread: for many requests (1 .. 2048 positions,
+// Checks the row store end to end against plain pread: for many requests (1 .. 4096 positions,
 // both layers, repeated n-grams so the cache-hit and join paths run), every record the store
 // returns must equal the record read directly from the source.
 //   engram_storecheck <hashmap.bin> rank <r> <shard-l1> <shard-l14> [requests]   kit shards of rank r
@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -84,22 +85,50 @@ int main(int argc, char** argv) {
       for (int i = 0; i < 200; i++) toks.push_back(int32_t(rnd() % map.n_tokens));
     }
   }
-  const int sizes[] = {1, 6, 1, 64, 6, 512, 1, 2048};
+  const int sizes[] = {1, 6, 1, 64, 6, 512, 1, 2048, 4096};
+  const int n_sizes = int(sizeof(sizes) / sizeof(sizes[0]));
   long checked = 0, bad = 0;
   size_t pos = 0;
   std::atomic<uint64_t> done{0};
   std::vector<uint32_t> ids;
   std::vector<uint8_t> out;
+  std::vector<uint32_t> offs;
+  auto ref_read = [&](int layer, uint32_t row, uint8_t* want) -> bool {
+    if (!ref_two) {
+      return pread(ref_fd[layer], want, kRowBytes, off_t(ref_base[layer] + (row - ref_lo[layer]) * kRowBytes)) ==
+             kRowBytes;
+    }
+    return pread(ref_fd[layer], want, kWeightBytes, off_t(ref_base[layer] + uint64_t(row) * kWeightBytes)) ==
+               kWeightBytes &&
+           pread(ref_sfd[layer], want + kWeightBytes, 8, off_t(ref_sbase[layer] + uint64_t(row) * 8)) == 8;
+  };
+  auto check_cell = [&](int q, int layer, int p, int c, uint32_t row, const uint8_t* got) {
+    uint8_t want[kRowBytes];
+    if (!ref_read(layer, row, want)) die("reference read failed");
+    checked++;
+    if (std::memcmp(want, got, kRowBytes) != 0 && bad++ < 5)
+      std::printf("  request %d layer %d pos %d col %d row %u differs\n", q, layer, p, c, row);
+  };
   for (int q = 0; q < n_req; q++) {
-    const int n = sizes[q % 8];
+    const int n = sizes[q % n_sizes];
     if (pos + n > toks.size()) pos = rnd() % 1000;
     ids.resize(size_t(n) * kLayers * kCols);
     hash_positions(map, toks.data(), nullptr, int64_t(pos), n, ids.data());
+    const bool use_bucket = cfg.rank >= 0 && ((q & 1) == 1 || n == 4096);
+    const int bucket_q = use_bucket ? std::max(1, n / kWorld) : 0;
     for (int layer = 0; layer < kLayers; layer++) {
       CellMap cm;
-      cm.build(sp, layer, ids.data(), n);
-      const size_t recs = cfg.rank >= 0 ? cm.count[cfg.rank] : size_t(n) * kCols;
-      out.assign(recs * kRowBytes + 1, 0xA5);
+      size_t out_bytes = 0, stride = 0;
+      if (use_bucket) {
+        cm.build_a2a(sp, layer, ids.data(), n, bucket_q);
+        stride = cm.a2a_slot_bytes();
+        out_bytes = size_t(kWorld) * stride;
+      } else {
+        cm.build(sp, layer, ids.data(), n);
+        const size_t recs = cfg.rank >= 0 ? cm.count[cfg.rank] : size_t(n) * kCols;
+        out_bytes = recs * kRowBytes;
+      }
+      out.assign(out_bytes + 1, 0xA5);
       Request r;
       r.layer = layer;
       r.ids = ids.data();
@@ -107,29 +136,43 @@ int main(int argc, char** argv) {
       r.out = out.data();
       r.done = &done;
       r.seq = uint64_t(q) * 2 + layer + 1;
+      r.bucket_q = use_bucket ? bucket_q : 0;
+      r.bucket_stride = use_bucket ? stride : 0;
       store.submit(r);
       Store::wait(r);
-      if (out[recs * kRowBytes] != 0xA5) die("store wrote past its segment");
-      for (int p = 0; p < n; p++)
-        for (int c = 0; c < kCols; c++) {
-          if (cfg.rank >= 0 && cm.owner[size_t(p) * kCols + c] != cfg.rank) continue;
-          const uint32_t row = ids[(size_t(p) * kLayers + layer) * kCols + c];
-          const size_t at = cfg.rank >= 0 ? cm.index[size_t(p) * kCols + c] : size_t(p) * kCols + c;
-          uint8_t want[kRowBytes];
-          bool ok;
-          if (!ref_two) {
-            ok = pread(ref_fd[layer], want, kRowBytes, off_t(ref_base[layer] + (row - ref_lo[layer]) * kRowBytes)) ==
-                 kRowBytes;
-          } else {
-            ok = pread(ref_fd[layer], want, kWeightBytes, off_t(ref_base[layer] + uint64_t(row) * kWeightBytes)) ==
-                     kWeightBytes &&
-                 pread(ref_sfd[layer], want + kWeightBytes, 8, off_t(ref_sbase[layer] + uint64_t(row) * 8)) == 8;
+      if (out[out_bytes] != 0xA5) die("store wrote past its segment");
+      if (!use_bucket) {
+        for (int p = 0; p < n; p++)
+          for (int c = 0; c < kCols; c++) {
+            if (cfg.rank >= 0 && cm.owner[size_t(p) * kCols + c] != cfg.rank) continue;
+            const uint32_t row = ids[(size_t(p) * kLayers + layer) * kCols + c];
+            const size_t at = cfg.rank >= 0 ? cm.index[size_t(p) * kCols + c] : size_t(p) * kCols + c;
+            check_cell(q, layer, p, c, row, out.data() + at * kRowBytes);
           }
-          if (!ok) die("reference read failed");
-          checked++;
-          if (std::memcmp(want, out.data() + at * kRowBytes, kRowBytes) != 0 && bad++ < 5)
-            std::printf("  request %d layer %d pos %d col %d row %u differs\n", q, layer, p, c, row);
+      } else {
+        for (int d = 0; d < kWorld; d++) {
+          const int r0 = d * bucket_q;
+          const int hi = d == kWorld - 1 ? n : std::min(n, r0 + bucket_q);
+          if (r0 >= hi) continue;
+          const int nd = hi - r0;
+          offs.resize(size_t(nd) * kCols);
+          cm.offsets_a2a(d, r0, nd, offs.data());
+          for (int lp = 0; lp < nd; lp++) {
+            const int p = r0 + lp;
+            for (int c = 0; c < kCols; c++) {
+              const size_t gi = size_t(p) * kCols + c;
+              if (cm.owner[gi] != cfg.rank) continue;
+              const size_t off = offs[size_t(lp) * kCols + c];
+              if (off < size_t(cfg.rank) * stride || off >= size_t(cfg.rank + 1) * stride)
+                die("offsets_a2a gave owner %zu offset, expected owner %d", off / stride, cfg.rank);
+              const size_t at = size_t(d) * stride + (off - size_t(cfg.rank) * stride);
+              if (at + kRowBytes > out_bytes) die("bucket offset out of range");
+              const uint32_t row = ids[(size_t(p) * kLayers + layer) * kCols + c];
+              check_cell(q, layer, p, c, row, out.data() + at);
+            }
+          }
         }
+      }
     }
     pos += size_t(n);
   }

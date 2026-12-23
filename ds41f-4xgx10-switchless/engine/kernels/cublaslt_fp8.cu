@@ -109,6 +109,80 @@ __global__ void k_swizzle_scales(const uint8_t* __restrict__ src, uint8_t* __res
   }
 }
 
+// Local copy of the block-scaled MMA wrapper (see kernels/common.cuh); exact PTX and lane mapping.
+__device__ __forceinline__ void mma_e4m3_e4m3_rm(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
+        "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
+// Fast row-major MXFP8 small-M / fallback kernel: zero-spill m16n8k32 block-scaled MMA.
+// Grid (ceil(N/32), ceil(M/16)), block 128 (4 warps = 4 N8 tiles = 32 cols; 16 rows per CTA).
+// Handles any M >= 1, N >= 8 && (N & 7) == 0, K >= 32 && (K & 31) == 0.
+__global__ void __launch_bounds__(128, 4)
+    k_gemm_fp8_rm_smallm(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+                         const uint8_t* __restrict__ W_rm, const uint8_t* __restrict__ S_blk32, int M, int N, int K,
+                         __nv_bfloat16* __restrict__ y) {
+  __shared__ __align__(16) uint8_t sA[16][128];  // 2,048 B
+  __shared__ uint8_t sSa[16][4];                 // 64 B
+  const int tid = threadIdx.x;
+  const int m0 = (int)blockIdx.y * 16;
+  const int n0 = (int)blockIdx.x * 32;
+  const int k_blks = K >> 5;
+  const int r = tid >> 3, c16 = tid & 7;
+  const int sr = tid >> 2, skb = tid & 3;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const int col_base = n0 + 8 * warp;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int k = 0; k < K; k += 128) {
+    const bool aok = (m0 + r < M) && (k + 16 * c16 < K);
+    *reinterpret_cast<uint4*>(&sA[r][16 * c16]) =
+        aok ? __ldg(reinterpret_cast<const uint4*>(xq + (size_t)(m0 + r) * K + k + 16 * c16))
+            : make_uint4(0u, 0u, 0u, 0u);
+    if (tid < 64) {
+      const int kb_idx = (k >> 5) + skb;
+      sSa[sr][skb] = (m0 + sr < M && kb_idx < k_blks)
+                         ? __ldg(xs + (size_t)(m0 + sr) * k_blks + kb_idx)
+                         : 0x7Fu;
+    }
+    __syncthreads();
+    if (col_base < N) {
+      const int col = col_base + g;
+      const uint8_t* wr = W_rm + (size_t)col * (size_t)K + k;
+      const uint8_t* wsr = S_blk32 + (size_t)(col >> 5) * (size_t)k_blks + (k >> 5);
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int kk = k + 32 * u;
+        if (kk >= K) break;
+        const uint32_t b0 = __ldg(reinterpret_cast<const uint32_t*>(wr + 32 * u + 4 * t));
+        const uint32_t b1 = __ldg(reinterpret_cast<const uint32_t*>(wr + 32 * u + 16 + 4 * t));
+        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[g][32 * u + 4 * t]);
+        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[g + 8][32 * u + 4 * t]);
+        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[g][32 * u + 16 + 4 * t]);
+        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[g + 8][32 * u + 16 + 4 * t]);
+        const uint32_t sfa = (uint32_t)sSa[g + 8 * (lane & 1)][u];
+        const uint32_t sfb = (uint32_t)__ldg(wsr + u);
+        mma_e4m3_e4m3_rm(acc, a0, a1, a2, a3, b0, b1, sfa, sfb);
+      }
+    }
+    __syncthreads();
+  }
+  if (col_base < N) {
+    if (m0 + g < M) {
+      __nv_bfloat16* yrow = y + (size_t)(m0 + g) * (size_t)N + col_base + 2 * t;
+      *reinterpret_cast<__nv_bfloat162*>(yrow) = __floats2bfloat162_rn(acc[0], acc[1]);
+    }
+    if (m0 + g + 8 < M) {
+      __nv_bfloat16* yrow = y + (size_t)(m0 + g + 8) * (size_t)N + col_base + 2 * t;
+      *reinterpret_cast<__nv_bfloat162*>(yrow) = __floats2bfloat162_rn(acc[2], acc[3]);
+    }
+  }
+}
+
 // Exact row-major fallback: warp-per-(m, n) FP32 dot product over K/32 blocks of 32, exact power-of-2
 // scales, warp reduction, one RN bf16 store. Handles any M >= 1, N >= 1, K % 32 == 0.
 __global__ void k_gemm_fp8_rm_fallback(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
@@ -146,6 +220,15 @@ __global__ void k_gemm_fp8_rm_fallback(const uint8_t* __restrict__ xq, const uin
 
 void launch_fallback(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W_rm, const uint8_t* S_blk32, int N,
                      int K, __nv_bfloat16* y, cudaStream_t st) {
+  if ((N & 7) == 0 && (K & 31) == 0 && N >= 8 && K >= 32) {
+    const int gx = (N + 31) / 32;
+    const int gy = (M + 15) / 16;
+    if (gx <= 65535 && gy <= 65535) {
+      k_gemm_fp8_rm_smallm<<<dim3(gx, gy), dim3(128), 0, st>>>(xq, xs, W_rm, S_blk32, M, N, K, y);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
+  }
   const long long pairs = (long long)M * (long long)N;
   long long blocks = (pairs + 7) / 8;
   if (blocks > 65535) blocks = 65535;
@@ -204,6 +287,16 @@ std::mutex g_mu;
 bool cublaslt_enabled_env() {
   const char* e = std::getenv("DSGB10_PF_CUBLASLT");
   return e && *e && std::atoi(e) != 0;
+}
+
+int resolve_row_split() {
+  if (const char* e = std::getenv("DSGB10_PF_CUBLASLT_ROWSPLIT"); e && *e) {
+    const int v = std::atoi(e);
+    if (v <= 0) return 0;
+    return std::max(256, v);
+  }
+  if (g_api.ok && g_api.p_get_version && g_api.p_get_version() >= 131000) return 4096;
+  return 2048;
 }
 
 void init_api() {
@@ -548,6 +641,17 @@ void prewarm_shape(StreamCtx* ctx, int M, int N, int K, const void* as, const vo
       return;
     }
     best = bi;
+  } else if (tb && tb->xq && tb->w && tb->y) {
+    // Execute one warm p_matmul on cands[0].algo at boot to trigger cuBLASLt CUBIN lazy-load now
+    // rather than stalling the first real M=4096 prefill request by ~80 ms.
+    if (set_scale_ptrs(g_api, e, as, bs)) {
+      float alpha = 1.0f, beta = 0.0f;
+      if (g_api.p_matmul(g_api.handle, e.desc, &alpha, tb->w, e.layA, tb->xq, e.layB, &beta, tb->y, e.layC,
+                         tb->y, e.layC, &cands[0].algo, ctx->workspace, cands[0].workspace, ctx->stream) !=
+          kCublasSuccess) {
+        cudaGetLastError();
+      }
+    }
   }
   e.algo = cands[best].algo;
   e.workspace = cands[best].workspace;
@@ -615,10 +719,7 @@ void gemm_fp8_rm_cublaslt(const uint8_t* xq, const uint8_t* xs, int M, const uin
     launch_fallback(xq, xs, M, W_rm, S_blk32, N, K, y, st);
     return;
   }
-  int row_split = 2048;
-  if (const char* e = std::getenv("DSGB10_PF_CUBLASLT_ROWSPLIT"); e && *e) row_split = std::atoi(e);
-  if (row_split <= 0) row_split = 0;
-  else if (row_split < 256) row_split = 256;
+  int row_split = resolve_row_split();
 
   int max_slice = M;
   if (row_split > 0 && max_slice > row_split) max_slice = row_split;
@@ -683,24 +784,22 @@ void cublaslt_fp8_prewarm(int max_M, int max_K, cudaStream_t st) {
   bool tune = te && *te && std::atoi(te) != 0;
   static const int kShapes[6][2] = {{1280, 5120},  {512, 5120},  {32768, 1280},
                                     {5120, 8192},  {5120, 2304}, {6400, 6144}};
-  int row_split = 2048;
-  if (const char* e = std::getenv("DSGB10_PF_CUBLASLT_ROWSPLIT"); e && *e) row_split = std::atoi(e);
-  if (row_split <= 0) row_split = 0;
-  else if (row_split < 256) row_split = 256;
-  int m_list[2];
+  const int row_split = resolve_row_split();
+  int m_list[3];
   int n_m = 0;
   auto add_m = [&](int m) {
-    if (m < 16 || m > max_M || n_m >= 2) return;
+    if (m < 16 || m > max_M || n_m >= 3) return;
     for (int i = 0; i < n_m; ++i)
       if (m_list[i] == m) return;
     m_list[n_m++] = m;
   };
-  if (row_split > 0) {
+  if (row_split == 0 || row_split >= 4096) {
+    add_m(1024);
+    add_m(2048);
+    add_m(row_split ? std::min(max_M, row_split) : max_M);
+  } else {
     add_m(std::min(max_M, 1024));
     add_m(std::min(max_M, row_split));
-  } else {
-    add_m(std::min(max_M, 2048));
-    add_m(max_M);
   }
 
   size_t max_xq = 0, max_sfa = 0, max_w = 0, max_swz = 0, max_y = 0;
@@ -720,7 +819,7 @@ void cublaslt_fp8_prewarm(int max_M, int max_K, cudaStream_t st) {
   }
 
   TuneBufs tb;
-  bool tb_ok = tune && any;
+  bool tb_ok = any;
   if (tb_ok) {
     if (max_xq && cudaMalloc(&tb.xq, max_xq) != cudaSuccess) tb_ok = false;
     if (tb_ok && max_sfa && cudaMalloc(&tb.sfa, max_sfa) != cudaSuccess) tb_ok = false;
@@ -760,7 +859,7 @@ void cublaslt_fp8_prewarm(int max_M, int max_K, cudaStream_t st) {
     if (K > max_K) continue;
     for (int mi = 0; mi < n_m; ++mi) {
       const int M = m_list[mi];
-      prewarm_shape(ctx, M, N, K, as, bs, tb_ok, tb_ok ? &tb : nullptr, ev0, ev1);
+      prewarm_shape(ctx, M, N, K, as, bs, tune && tb_ok, tb_ok ? &tb : nullptr, ev0, ev1);
     }
   }
 
