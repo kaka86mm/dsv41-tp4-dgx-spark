@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <iterator>
@@ -42,6 +43,49 @@ size_t page_off(int k, int a) {
 // A window snapshot's block and an end snapshot's: the draft module's windows follow the layers' rows
 size_t snap_bytes(bool spec) { return kSnapBytes + (spec ? kSpecSnapBytes : 0); }
 size_t end_bytes(bool spec) { return kEndBytes + (spec ? kSpecEndBytes : 0); }
+
+bool snap_cow_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("DSGB10_SNAP_COW");
+    return !e || std::atoi(e) != 0;
+  }();
+  return on;
+}
+
+// Snapshot blocks in RAM may be shared between sessions (CoW): snap_ref counts the holders.
+void snap_retain(Store& s, uint8_t* p) {
+  if (p) ++s.snap_ref[p];
+}
+
+void pool_release(Store& s, uint8_t* p, size_t bytes) {
+  if (!p) return;
+  s.pool.give(p, bytes);
+  s.bytes -= Pool::round(bytes);
+}
+
+void snap_release(Store& s, uint8_t* p, size_t bytes) {
+  if (!p) return;
+  const auto it = s.snap_ref.find(p);
+  if (it == s.snap_ref.end()) die("state: snap_release on untracked snapshot pointer");
+  if (--it->second > 0) return;
+  s.snap_ref.erase(it);
+  pool_release(s, p, bytes);
+}
+
+uint32_t snap_refcount(const Store& s, uint8_t* p) {
+  const auto it = s.snap_ref.find(p);
+  return it != s.snap_ref.end() ? it->second : 0u;
+}
+
+// RAM bytes this session owns exclusively: its pages, its end snapshot, and snapshots whose CoW
+// reference count is 1 (shared snapshots reclaim nothing if this session alone goes).
+size_t sess_exclusive_bytes(const Store& s, const Store::Sess& ss, bool spec) {
+  if (ss.disk) return 0;
+  size_t b = ss.pages.size() * Pool::round(kPageBytes) + (ss.end ? Pool::round(end_bytes(spec)) : 0);
+  for (const auto& sn : ss.snaps)
+    if (snap_refcount(s, sn.second) == 1) b += Pool::round(snap_bytes(spec));
+  return b;
+}
 
 // A block's checksum for the disk tier's round trip: every 8-byte word mixed with its index, summed.
 // kSumCtas CTAs each sum a stride of it; the last one to finish adds their partial sums in order and
@@ -358,7 +402,9 @@ uint8_t* Model::Impl::store_alloc(int h, size_t bytes) {
     int victim = -1;
     uint64_t oldest = UINT64_MAX;
     for (const auto& [k, ss] : s.sess)
-      if (k != h && !ss.disk && ss.used < oldest && std::find(s.pinned.begin(), s.pinned.end(), k) == s.pinned.end())
+      if (k != h && !ss.disk && ss.used < oldest &&
+          std::find(s.pinned.begin(), s.pinned.end(), k) == s.pinned.end() &&
+          sess_exclusive_bytes(s, ss, spec != nullptr) > 0)
         victim = k, oldest = ss.used;
     if (victim < 0) {
       if (rank == 0)
@@ -456,7 +502,7 @@ void Model::Impl::state_spill(int h) {
   }
   for (const auto& sn : ss.snaps) {
     ss.dseq = s.disk->write(sn.second, snap_bytes(sp), ds.at(sn.first), st);
-    store_release(sn.second, snap_bytes(sp));
+    snap_release(s, sn.second, snap_bytes(sp));
   }
   if (ss.end) {
     ss.dseq = s.disk->write(ss.end, end_bytes(sp), de, st);
@@ -539,6 +585,7 @@ void Model::Impl::state_unspill(int h, int upto) {
         all_loaded = false;
         break;
       }
+      s.snap_ref[b] = 1;
       loaded_snaps.emplace(i->first, b);
       enqueue_read(b, snap_bytes(sp), i->second);
     }
@@ -548,7 +595,7 @@ void Model::Impl::state_unspill(int h, int upto) {
     CUDA_CHECK(cudaStreamSynchronize(st));
     for (uint8_t* p : loaded_pages) store_release(p, kPageBytes);
     if (loaded_end) store_release(loaded_end, end_bytes(sp));
-    for (auto& [pos, b] : loaded_snaps) store_release(b, snap_bytes(sp));
+    for (auto& [pos, b] : loaded_snaps) snap_release(s, b, snap_bytes(sp));
     std::printf("state: rank %d: session %d kept in the disk tier: not enough room in the store to unspill it "
                 "(%zu of %zu blocks loaded%s)\n", rank, h, loaded_pages.size(), ss.dpages.size(),
                 upto > 0 ? ", partial unspill" : "");
@@ -624,9 +671,7 @@ Store::Sess* try_use_blocks(Model::Impl& m, int h) {
 
 void Model::Impl::store_release(uint8_t* p, size_t bytes) {
   if (!p) return;
-  Store& s = store_of();
-  s.pool.give(p, bytes);
-  s.bytes -= Pool::round(bytes);
+  pool_release(store_of(), p, bytes);
 }
 
 // Compressed caches of positions [from, to): entries [from / ratio, to / ratio) of every kv source
@@ -710,15 +755,35 @@ void spec_windows(const Spec& sp, uint8_t* b, int p0, int p1, bool to_buf, cudaS
 
 }  // namespace
 
-// A snapshot's block (the caller fills it), or nullptr when the store has no room for it.
+// A snapshot's block (the caller fills it), or nullptr when the store has no room for it. A shared
+// block (CoW) is replaced by a private one before the caller writes it.
 uint8_t* Model::Impl::state_snap_buf(int h, int pos) {
+  Store& s = store_of();
   Store::Sess* ssp = try_use_blocks(*this, h);
   if (!ssp) return nullptr;
   Store::Sess& ss = *ssp;
+  const size_t bytes = snap_bytes(spec != nullptr);
   const auto it = ss.snaps.find(pos);
-  if (it != ss.snaps.end()) return it->second;
-  uint8_t* b = store_alloc(h, snap_bytes(spec != nullptr));
-  if (b) ss.snaps.emplace(pos, b);
+  if (it != ss.snaps.end()) {
+    if (snap_refcount(s, it->second) <= 1) return it->second;
+    uint8_t* nb = store_alloc(h, bytes);
+    if (!nb) {
+      if (snap_refcount(s, it->second) <= 1) return it->second;
+      uint8_t* old = it->second;
+      ss.snaps.erase(it);
+      snap_release(s, old, bytes);
+      return nullptr;
+    }
+    snap_release(s, it->second, bytes);
+    s.snap_ref[nb] = 1;
+    it->second = nb;
+    return nb;
+  }
+  uint8_t* b = store_alloc(h, bytes);
+  if (b) {
+    s.snap_ref[b] = 1;
+    ss.snaps.emplace(pos, b);
+  }
   return b;
 }
 
@@ -735,11 +800,30 @@ void Model::Impl::state_snap(int h, int pos) {
 
 // The draft module's windows into the snapshot at pos, which the prefill took (none: not taken).
 void Model::Impl::state_snap_spec(int h, int pos) {
-  const Store& s = store_of();
+  Store& s = store_of();
   const auto it = s.sess.find(h);
   if (it == s.sess.end() || it->second.disk) return;
-  const auto b = it->second.snaps.find(pos);
-  if (b != it->second.snaps.end()) spec_windows(*spec, b->second + kSnapBytes, pos - kSnapRows, pos, true, st);
+  Store::Sess& ss = it->second;
+  const auto b = ss.snaps.find(pos);
+  if (b == ss.snaps.end()) return;
+  if (snap_refcount(s, b->second) > 1) {
+    const size_t bytes = snap_bytes(spec != nullptr);
+    uint8_t* nb = store_alloc(h, bytes);
+    if (!nb) {
+      if (snap_refcount(s, b->second) > 1) {
+        uint8_t* old = b->second;
+        ss.snaps.erase(b);
+        snap_release(s, old, bytes);
+        return;
+      }
+    } else {
+      CUDA_CHECK(cudaMemcpyAsync(nb, b->second, kSnapBytes, cudaMemcpyDeviceToDevice, st));
+      snap_release(s, b->second, bytes);
+      s.snap_ref[nb] = 1;
+      b->second = nb;
+    }
+  }
+  spec_windows(*spec, b->second + kSnapBytes, pos - kSnapRows, pos, true, st);
 }
 
 void Model::Impl::state_restore(int h, int pos) {
@@ -829,7 +913,7 @@ void Model::Impl::state_drop(int h, int from) {
     return;
   }
   for (auto i = ss.snaps.upper_bound(from); i != ss.snaps.end();) {
-    store_release(i->second, snap_bytes(sp));
+    snap_release(s, i->second, snap_bytes(sp));
     i = ss.snaps.erase(i);
   }
   if (ss.end_pos > from || (from == 0 && ss.end_pos >= 0)) {
@@ -851,7 +935,7 @@ void Model::Impl::state_free(int h) {
   ++hist_gen;
   Store::Sess& ss = it->second;
   for (uint8_t* p : ss.pages) store_release(p, kPageBytes);
-  for (auto& sn : ss.snaps) store_release(sn.second, snap_bytes(spec != nullptr));
+  for (auto& sn : ss.snaps) snap_release(s, sn.second, snap_bytes(spec != nullptr));
   store_release(ss.end, end_bytes(spec != nullptr));
   disk_release(s, ss, spec != nullptr);  // a spilled session's writes may still be queued: harmless
   s.sess.erase(it);
@@ -868,6 +952,33 @@ void Model::Impl::state_copy_snaps(int src, int dst, int upto) {
     s.pinned.push_back(dst);
     state_unspill(src);
     s.pinned.pop_back();
+  }
+  if (snap_cow_on()) {
+    if (it->second.disk) return;
+    if (it->second.snaps.upper_bound(upto) == it->second.snaps.begin()) return;
+    it->second.used = ++s.clock;
+    s.pinned.push_back(src);
+    Store::Sess* dssp = try_use_blocks(*this, dst);
+    s.pinned.pop_back();
+    if (!dssp) return;
+    const auto it2 = s.sess.find(src);
+    if (it2 == s.sess.end() || it2->second.disk) return;
+    Store::Sess& ssrc = it2->second;
+    Store::Sess& sdst = *dssp;
+    const size_t bytes = snap_bytes(spec != nullptr);
+    for (auto bi = ssrc.snaps.begin(); bi != ssrc.snaps.end() && bi->first <= upto; ++bi) {
+      uint8_t* ptr = bi->second;
+      const auto di = sdst.snaps.find(bi->first);
+      if (di != sdst.snaps.end()) {
+        if (di->second == ptr) continue;
+        snap_release(s, di->second, bytes);
+        di->second = ptr;
+      } else {
+        sdst.snaps.emplace(bi->first, ptr);
+      }
+      snap_retain(s, ptr);
+    }
+    return;
   }
   it->second.used = ++s.clock;
   const std::vector<std::pair<int, uint8_t*>> from(it->second.snaps.begin(), it->second.snaps.upper_bound(upto));
@@ -898,7 +1009,7 @@ void Model::Impl::state_drop_snap(int h, int pos) {
   }
   const auto i = it->second.snaps.find(pos);
   if (i == it->second.snaps.end()) return;
-  store_release(i->second, snap_bytes(spec != nullptr));
+  snap_release(s, i->second, snap_bytes(spec != nullptr));
   it->second.snaps.erase(i);
 }
 
@@ -964,6 +1075,7 @@ Model::StateInfo Model::state_info(int h) const {
   for (const auto& sn : ss.snaps) r.snaps.push_back(sn.first);
   r.bytes = ss.pages.size() * Pool::round(kPageBytes) + ss.snaps.size() * Pool::round(snap_bytes(spec)) +
             (ss.end ? Pool::round(end_bytes(spec)) : 0);
+  r.exclusive_bytes = sess_exclusive_bytes(*d_->store_s, ss, spec);
   return r;
 }
 size_t Model::state_bytes() const { return d_->store_s ? d_->store_s->bytes : 0; }

@@ -1049,10 +1049,16 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : step_ckv(kv_slot(kv_source(L)));
   int sp_max = 2 + kmax / 64;
   static const int attn_splits_auto = getenv("DSGB10_ATTN_SPLITS_AUTO") ? atoi(getenv("DSGB10_ATTN_SPLITS_AUTO")) : 0;
-  // DSGB10_ATTN_SPLITS_AUTO=1 (default off): fewer split-K partitions at 3..16 rows where the
-  // extra attn_combine work outweighs the split (same formula as tu95).
-  if (attn_splits_auto > 0 && kmax > 0 && R <= kDecodeRows)
-    sp_max = R <= 2 ? sp_max : (R <= 4 ? std::min(sp_max, 5) : (R <= 8 ? std::min(sp_max, 3) : std::min(sp_max, 2)));
+  // DSGB10_ATTN_SPLITS_AUTO (default off): =1 conservative split schedule (R<=2: 10, R<=4: 5,
+  // R<=8: 3, R<=16: 2), fewer split-K partitions where attn_combine outweighs the split (tu95);
+  // =2 high-SM deep-context schedule (R<=4: 10, R<=8: 6, R<=16: 3) keeping GB10's 48 SMs busy
+  // across all 38 sparse layers (ctx is scan_ctx() == kstride >= 16384 in every step).
+  if (attn_splits_auto > 0 && kmax > 0 && R <= kDecodeRows) {
+    if (attn_splits_auto >= 2)
+      sp_max = R <= 4 ? sp_max : (R <= 8 ? std::min(sp_max, 6) : std::min(sp_max, 3));
+    else
+      sp_max = R <= 2 ? sp_max : (R <= 4 ? std::min(sp_max, 5) : (R <= 8 ? std::min(sp_max, 3) : std::min(sp_max, 2)));
+  }
   static const int wide_sp = getenv("DSGB10_WIDE_ATTN_SPLITS") ? atoi(getenv("DSGB10_WIDE_ATTN_SPLITS")) : 1;
   // 8-warp attn_wide_kernel (splits=1) saturates all 48 SMs from R=17 (272+ CTAs) and eliminates attn_combine
   const int attn_sp = (R > kDecodeRows && wide_sp > 0) ? 1 : sp_max;
@@ -1324,12 +1330,14 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const LayerW& w = lw[L];
   GlpState& gs = glp_of(this);
   float* next_pm = pm[(L + 1) & 1];
-  // DSGB10_FUSE_MIX_AR=1 (default off; tu95): ride the FFN's mixes on its all-reduce (ops::allreduce_hc_mix)
-  // instead of a separate collective. Only up to 5 rows and never on a GLP Site B layer, whose post-FFN fold
-  // rewrites x/next_pm/yraw after the all-reduce.
-  static const bool fuse_mix_ar = getenv("DSGB10_FUSE_MIX_AR") && atoi(getenv("DSGB10_FUSE_MIX_AR")) != 0;
+  // DSGB10_FUSE_MIX_AR (default 0=off): ride the FFN's mixes on its all-reduce (ops::allreduce_hc_mix)
+  // instead of a separate collective. =1 enables all layers including GLP Site B: allreduce_hc_mix completes
+  // x/yraw/next_pm identically before glp_project_4copy's glp_pdl_wait on the same stream. =2 keeps the legacy
+  // non-GLP-only behavior (skip GLP Site B layers) for A/B comparison. Only up to 5 rows.
+  static const int fuse_mix_ar = getenv("DSGB10_FUSE_MIX_AR") ? atoi(getenv("DSGB10_FUSE_MIX_AR")) : 0;
   const bool fuse_ar_bulk = wide_ar() && R >= ar_bulk_min(0);
-  const bool use_fuse_mix = fuse_mix_ar && R <= 5 && !gs.has_layer(L) && !fuse_ar_bulk &&
+  const bool glp_ok = (fuse_mix_ar == 1) || !gs.has_layer(L);
+  const bool use_fuse_mix = (fuse_mix_ar > 0) && R <= 5 && glp_ok && !fuse_ar_bulk &&
                             ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 <= ch.cap);
   project(mid, L, 1, R);
   tag_gpu(sa, 2, 100u + (uint32_t)L); tag_gpu(sa, 3, 20);
@@ -1468,16 +1476,25 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       int b = e ? atoi(e) : 12;
       return b < 1 ? 1 : b > 48 ? 48 : b;
     }();
+    static const int pipe_last_blocks = [] {
+      const char* e = getenv("DSGB10_WIDE_PIPE_LAST_BLOCKS");
+      int b = e ? atoi(e) : 0;
+      return b <= 0 ? 0 : (b > 48 ? 48 : b);
+    }();
     static const int wide_moe_bm_cfg = [] {
       const char* e = getenv("DSGB10_WIDE_MOE_BM");
       if (!e || !*e) return 64;
       if (std::strcmp(e, "auto") == 0) return -1;    // R <= 96 ? 16 : 64
       if (std::strcmp(e, "auto32") == 0) return -2;  // previous schedule: <=96 16, <=144 32, else 64
+      if (std::strcmp(e, "auto16") == 0) return -3;  // <=384 16 (with WIDE_OPT bit 3: wide16 up + down_p16)
+      if (std::strcmp(e, "auto32w") == 0) return -4;  // <=96 16, <=384 32
       int v = atoi(e);
       return (v == 16 || v == 32 || v == -1) ? v : 64;
     }();
     const int wide_moe_bm = wide_moe_bm_cfg == -1   ? (R <= 96 ? 16 : 64)
                             : wide_moe_bm_cfg == -2 ? (R <= 96 ? 16 : R <= 144 ? 32 : 64)
+                            : wide_moe_bm_cfg == -3 ? (R <= 384 ? 16 : 64)
+                            : wide_moe_bm_cfg == -4 ? (R <= 96 ? 16 : R <= 384 ? 32 : 64)
                                                     : wide_moe_bm_cfg;
     const bool do_pipe = wide_sh() && wide_pipe >= 2 && R >= wide_pipe_min && ffn_bulk && wide_ar2() && dsk::moe_prefill_fuses(R);
     if (do_pipe) {
@@ -1499,8 +1516,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
         CUDA_CHECK(cudaStreamWaitEvent(sa, ev_pipe[c], 0));
         tag_gpu(st, 1, 10u + (uint32_t)c);
         tag_gpu(sa, 2, 100u + (uint32_t)L); tag_gpu(sa, 3, 30u + (uint32_t)c);
+        const int strip_blocks = (c == wide_pipe - 1 && pipe_last_blocks > 0) ? pipe_last_blocks : pipe_blocks;
         ops::allreduce_bulk_hc_strip(ch, ymoe, true, bf16rs, R, c * scols, scols, kDim, mid, f_post, f_comb, next_pm,
-                                     x, yraw, dumps ? sub : nullptr, pipe_blocks, sa);
+                                     x, yraw, dumps ? sub : nullptr, strip_blocks, sa);
         tag_gpu(sa, 3, 35u + (uint32_t)c);
       }
       if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
@@ -2053,6 +2071,17 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
 constexpr int kCertWideTiles = kVocabPart / 8;  // 4040 tiles of 8 vocab rows
 constexpr int kCertWideTiles64 = kCertWideTiles / 8;  // 505 64-vocab super-tiles
 
+// DSGB10_CERT_DENSE_MINR (default 160): rows at which cert_head_wide takes the direct dense BF16X
+// GEMM instead of coarse FP8 + 4-rank argmax_rows + mask + compact. 256 restores the legacy threshold.
+int cert_dense_minr() {
+  static const int v = [] {
+    const char* e = getenv("DSGB10_CERT_DENSE_MINR");
+    if (!e || !*e) return 160;
+    return std::min(std::max(atoi(e), 17), kMaxRows + 1);
+  }();
+  return v;
+}
+
 struct CertWorkMeta {
   uint32_t n_active;
   uint32_t tot_tg;
@@ -2271,7 +2300,8 @@ __global__ void __launch_bounds__(320, 4)
 __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict__ xn, const float* __restrict__ xd,
                                                         int R, int R_even, const ops::StepIn* __restrict__ in_d,
                                                         bool sampled, bool relax_solo, bool relax_batch, int force,
-                                                        bool allow_skip, dsk::CertWideRow* __restrict__ wrow,
+                                                        bool allow_skip, int dense_minr,
+                                                        dsk::CertWideRow* __restrict__ wrow,
                                                         uint64_t* __restrict__ cand64,
                                                         uint64_t* __restrict__ mask2d,
                                                         uint64_t* __restrict__ g64_mask,
@@ -2349,7 +2379,7 @@ __global__ void __launch_bounds__(512) k_cert_wide_init(const float* __restrict_
   // At R > 128 under T=1.0 Gumbel-Max or fallback, direct 4-slot dense64 (2.07..4.54 ms) beats coarse+masked2d
   // across every entropy regime. Also skip coarse at any R when 100% of live rows require fallback (top_p<1/top_k/n_top).
   const bool all_fb = (s_live_cnt > 0u && s_fb_cnt == s_live_cnt) || forced;
-  const bool skip_coarse = allow_skip && (all_fb || R >= 256 || (R > 64 && s_fb_cnt > 0u) || (R >= 32 && s_gum_cnt >= 12u));
+  const bool skip_coarse = allow_skip && (all_fb || R >= dense_minr || (R > 64 && s_fb_cnt > 0u) || (R >= 32 && s_gum_cnt >= 12u));
   const uint64_t fill_val = skip_coarse ? ~0ull : 0ull;
   for (int i = t; i < kCertWideTiles; i += blockDim.x) mask2d[i] = fill_val;
   if (skip_coarse) {
@@ -2853,6 +2883,128 @@ __global__ void __launch_bounds__(256, 2)
   }
 }
 
+// Single-read wide BF16X head for R <= 256 (BM=256, BN=32, 2-slot sA/sB = 36 KiB, 2 CTAs/SM):
+// grid=(1, kVocabPart/32) reads every 8-row weight tile exactly once (evict_first), no redundant
+// M-tile pass over the 261 MB head and no dead half-tile MMAs. 0-bit diff vs k_cert_bf16x_dense64.
+__global__ void __launch_bounds__(256, 2)
+    k_cert_bf16x_dense32(const bf16* __restrict__ x, int M, const uint8_t* __restrict__ W, int N, int K,
+                         const uint64_t* __restrict__ mask2d, const uint64_t* __restrict__ g64_mask,
+                         const CertWorkMeta* __restrict__ meta, float* __restrict__ yf) {
+  if (meta && meta->dense_mode == 0u) return;
+  const int nb = (int)blockIdx.y;  // BM=256 covers all rows (R <= 256)
+  const int n_base = nb * 32;
+  if (g64_mask && g64_mask[nb >> 1] == 0ull) return;
+  if (mask2d) {
+    // Exact 32-vocab half-super-tile skip: mask2d[ti] is a 64-bit mask of 16-row groups for 8-vocab tile ti.
+    // Check all 4 sub-tiles (nb*4..nb*4+3) over every 64-row group (4 mask bits each; R <= 256 -> up to 4).
+    const int ng64 = (M + 63) / 64;
+    uint64_t om = 0ull;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) om |= mask2d[nb * 4 + j];
+    if (ng64 < 16) om &= (1ull << (4 * ng64)) - 1ull;
+    if (om == 0ull) return;
+  }
+
+  __shared__ __align__(16) bf16 sA[2][256][32];
+  __shared__ __align__(16) uint4 sB[2][32][4];
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int wm = warp & 3, wn = warp >> 2;  // 4x2 warps -> WM=64 (MI=4), WN=16 (NI=2)
+  const int P = K / 32;
+  const size_t T = (size_t)(N / 8) * P;
+  const int ti_load = nb * 4 + (warp & 3);  // only warps 0..3 load (clamped for warps 4..7)
+  const uint8_t* wrow = W + (size_t)ti_load * P * 256 + 8 * lane;
+  const uint8_t* srow = W + T * 256 + (size_t)ti_load * P * 128 + 4 * lane;
+  const uint32_t* hrow = reinterpret_cast<const uint32_t*>(W + T * 384) + (size_t)ti_load * P;
+  const uint64_t rawq = reinterpret_cast<uint64_t>(W + cert_bf16x_raw_off(T) + 16 * lane) - (1ull << 40);
+  const uint64_t pol_ef = dsk::l2_policy_ef();
+
+  auto load_w = [&](int p, uint32_t& h_out) -> uint4 {
+    const uint32_t h = __ldg(hrow + p);
+    h_out = h;
+    const uint8_t* rp = reinterpret_cast<const uint8_t*>(rawq + (uint64_t)h * 512);
+    const uint8_t* sp = wrow + (size_t)p * 256;
+    const uint8_t* ep = srow + (size_t)p * 128;
+    return cert_ldg_bf16x(h, rp, sp, ep, pol_ef);
+  };
+
+  auto stage_a = [&](int sl, int p) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int i = tid + j * 256, sr = i >> 2, sc = (i & 3) * 8;
+      const uint32_t dst = (uint32_t)__cvta_generic_to_shared(&sA[sl][sr][sc]);
+      cert_cp_async16_pred(dst, x + (size_t)(sr < M ? sr : 0) * K + p * 32 + sc, sr < M);
+    }
+    dsk::cp_async_commit();
+  };
+
+  float acc[4][2][4];
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
+
+  stage_a(0, 0);
+  if (P > 1) stage_a(1, 1);
+  uint32_t h_cur = 0, h_nxt = 0;
+  uint4 b_cur = make_uint4(0, 0, 0, 0), b_nxt = make_uint4(0, 0, 0, 0);
+  if (warp < 4) {
+    b_cur = load_w(0, h_cur);
+    if (P > 1) b_nxt = load_w(1, h_nxt);
+  }
+
+  for (int p = 0; p < P; ++p) {
+    const int aslot = p & 1, bslot = p & 1;
+    if (warp < 4) {
+      const uint4 wv = ((int)h_cur >= 0) ? cert_bf16x_dec(b_cur.x, b_cur.y, b_cur.z, h_cur) : b_cur;
+      b_cur = b_nxt;
+      h_cur = h_nxt;
+      if (p + 2 < P) b_nxt = load_w(p + 2, h_nxt);
+      sB[bslot][warp * 8 + g][t] = wv;
+    }
+    if (p + 1 < P) dsk::cp_async_wait<1>();
+    else dsk::cp_async_wait<0>();
+    __syncthreads();
+
+    uint4 bv[2];
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) bv[ni] = sB[bslot][wn * 16 + ni * 8 + g][t];
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      if (wm * 64 + mi * 16 >= M) break;
+      const int gr0 = wm * 64 + mi * 16 + g;
+      const uint4 a0 = *reinterpret_cast<const uint4*>(&sA[aslot][gr0][8 * t]);
+      const uint4 a1 = *reinterpret_cast<const uint4*>(&sA[aslot][gr0 + 8][8 * t]);
+#pragma unroll
+      for (int ni = 0; ni < 2; ++ni) {
+        dsk::mma_bf16(acc[mi][ni], a0.x, a1.x, a0.y, a1.y, bv[ni].x, bv[ni].y);
+        dsk::mma_bf16(acc[mi][ni], a0.z, a1.z, a0.w, a1.w, bv[ni].z, bv[ni].w);
+      }
+    }
+    if (p + 2 < P) {
+      __syncthreads();
+      stage_a(aslot, p + 2);
+    }
+  }
+
+#pragma unroll
+  for (int ni = 0; ni < 2; ++ni) {
+    const int ti = nb * 4 + wn * 2 + ni;
+    const uint64_t tm = mask2d ? mask2d[ti] : ~0ull;
+    const int col = n_base + wn * 16 + ni * 8 + 2 * t;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      const int q = wm * 4 + mi;
+      if ((tm >> q) & 1ull) {
+        const int r0 = wm * 64 + mi * 16 + g;
+        if (r0 < M) *reinterpret_cast<float2*>(yf + (size_t)r0 * N + col) = make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+        const int r1 = r0 + 8;
+        if (r1 < M) *reinterpret_cast<float2*>(yf + (size_t)r1 * N + col) = make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+      }
+    }
+  }
+}
+
 // Wave 4B: 2D-Tiled High-Occupancy (BM=128, BN=64, 4-slot sA + 2-slot sB = 40 KB, REG=112 -> 2 CTAs/SM)
 // Masked/Full BF16X Head GEMM: 0-bit diff vs gemm_bf16x_head, 2.3x faster at R=896 (4.54 ms vs 10.40 ms)!
 __global__ void __launch_bounds__(256, 2)
@@ -3054,11 +3206,19 @@ void Model::Impl::cert_head_wide(int R) {
   // (2.06 ms at R=256, 3.54 ms at R=640, 4.53 ms at R=896; 0-bit diff vs gemm_bf16x_head) dominates coarse+masked2d
   // on BOTH T=0.0 (-7% to -23%) AND T=1.0 Gumbel-Max (-68% to -81%), while also eliminating rmsnorm_5120_cert_fp8
   // and the 4-rank comm::argmax_rows RoCE collective! When cert.check=1, fall through to verify full pruning.
-  if (R >= 256 && !cert.check) {
+  static const bool use_dense32 = [] {
+    const char* e = getenv("DSGB10_CERT_DENSE32");
+    return !e || !*e || atoi(e) != 0;
+  }();
+  if (R >= cert_dense_minr() && !cert.check) {
     tag_gpu(st, 0, 200); tag_gpu(st, 1, 4);
     dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 0);
-    k_cert_bf16x_dense64<<<dim3((R + 127) / 128, kVocabPart / 64), 256, 0, st>>>(
-        hfin, R, head, kVocabPart, kDim, nullptr, nullptr, nullptr, logits);
+    if (use_dense32 && R <= 256)
+      k_cert_bf16x_dense32<<<dim3(1, kVocabPart / 32), 256, 0, st>>>(
+          hfin, R, head, kVocabPart, kDim, nullptr, nullptr, nullptr, logits);
+    else
+      k_cert_bf16x_dense64<<<dim3((R + 127) / 128, kVocabPart / 64), 256, 0, st>>>(
+          hfin, R, head, kVocabPart, kDim, nullptr, nullptr, nullptr, logits);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
@@ -3066,17 +3226,28 @@ void Model::Impl::cert_head_wide(int R) {
   const int G = (R + 15) / 16;
   // Reuse dead post-layer-39 scratch buffer q (16384 * R_max bytes >= 278 KB even at R=17):
   // [0..256B): CertWorkMeta, [256B..4352B): g64_mask[505], [4352B..20736B): active_tiles[4040],
-  // [20736B..): yq1[R*5120] + ys1[R*160] (used when R <= 128 for 2-term exact FP8 activation).
+  // [20736B..): yq1[R*5120] + ys1[R*160] (used when R <= cert_2t_maxr for 2-term exact FP8 activation).
   uint8_t* sc_base = reinterpret_cast<uint8_t*>(q);
   CertWorkMeta* meta = reinterpret_cast<CertWorkMeta*>(sc_base);
   uint64_t* g64_mask = reinterpret_cast<uint64_t*>(sc_base + 256);
   int* active_tiles = reinterpret_cast<int*>(sc_base + 4352);
   uint8_t* yq1 = sc_base + 20736;
   uint8_t* ys1 = yq1 + (((size_t)R * kDim + 255) & ~(size_t)255);
-  // DSGB10_CERT_2T_128=1 (default off): use the 2-term exact FP8 residual path up to 128 rows (q's
-  // 14.7 MB scratch holds yq1/ys1: <= 696 KB at R=128); the BM=128 BN=64 2-term coarse branch.
-  static const bool cert_2t_128 = getenv("DSGB10_CERT_2T_128") && atoi(getenv("DSGB10_CERT_2T_128")) != 0;
-  const bool use_2t = (R <= 64) || (cert_2t_128 && R <= 128);
+  const size_t cert_scratch_bytes = 20736 + (((size_t)R * kDim + 255) & ~(size_t)255) + (size_t)R * (kDim / 32);
+  if (cert_scratch_bytes > (size_t)kMaxRows * kQ * sizeof(bf16))
+    die("model: wide certified head scratch of %zu bytes exceeds q", cert_scratch_bytes);
+  // DSGB10_CERT_2T_128 (default 0 -> R<=64): 1 -> R<=128, 2 -> R<=255, or explicit max rows [65..255].
+  // q's 14.7 MB scratch holds yq1/ys1 (<= 1.37 MB at R=255); BM=128 BN=64 2-term coarse branch (40 KiB SMEM).
+  static const int cert_2t_maxr = [] {
+    const char* e = getenv("DSGB10_CERT_2T_128");
+    if (!e || !*e) return 64;
+    const int v = atoi(e);
+    if (v <= 0) return 64;
+    if (v == 1) return 128;
+    if (v == 2) return 255;
+    return std::min(std::max(v, 64), 255);
+  }();
+  const bool use_2t = (R <= cert_2t_maxr);
   const bool allow_skip = !cert.check;
 
   tag_gpu(st, 0, 200); tag_gpu(st, 1, 1);
@@ -3089,7 +3260,7 @@ void Model::Impl::cert_head_wide(int R) {
   }
   attn::launch(k_cert_wide_init, dim3(1), dim3(512), 0, st, false, (const float*)cert.xn, (const float*)cert.xd, R,
                R_even, (const ops::StepIn*)in_d, cert.sampled, cert.relax_solo, cert.relax_batch, cert.force, allow_skip,
-               cert.wrow,
+               cert_dense_minr(), cert.wrow,
                cert.cand64, cert.mask2d, g64_mask, meta, cert.stats);
   float* clog_p = cert.check ? cert.clog : nullptr;
   if (use_2t) {
@@ -3124,8 +3295,12 @@ void Model::Impl::cert_head_wide(int R) {
   k_cert_compact_wide<<<1, 512, 0, st>>>(cert.mask2d, R, active_tiles, g64_mask, meta);
   tag_gpu(st, 0, 200); tag_gpu(st, 1, 4);
   k_cert_bf16x_sparse<<<192, 256, 0, st>>>(hfin, R, head, kVocabPart, kDim, cert.mask2d, active_tiles, meta, logits);
-  k_cert_bf16x_dense64<<<dim3((R + 127) / 128, kVocabPart / 64), 256, 0, st>>>(
-      hfin, R, head, kVocabPart, kDim, cert.mask2d, g64_mask, meta, logits);
+  if (use_dense32 && R <= 256)
+    k_cert_bf16x_dense32<<<dim3(1, kVocabPart / 32), 256, 0, st>>>(
+        hfin, R, head, kVocabPart, kDim, cert.mask2d, g64_mask, meta, logits);
+  else
+    k_cert_bf16x_dense64<<<dim3((R + 127) / 128, kVocabPart / 64), 256, 0, st>>>(
+        hfin, R, head, kVocabPart, kDim, cert.mask2d, g64_mask, meta, logits);
   CUDA_CHECK(cudaGetLastError());
   if (cert.check) {
     dsk::gemm_bf16x_head(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, hfin, st);

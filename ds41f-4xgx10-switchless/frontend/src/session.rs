@@ -165,8 +165,7 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 /// Common byte prefix of two prompts, clamped so it never splits a UTF-8 character or a marked
 /// control-token span, and stops at the first differing span start (so control tokens and literal
 /// text of the same spelling can never be spliced together).
-fn span_aware_common_prefix(a: &str, a_spans: &[(usize, usize)], b: &str, b_spans: &[(usize, usize)]) -> usize {
-    let mut n = common_prefix(a.as_bytes(), b.as_bytes());
+fn span_aware_common_prefix_from(mut n: usize, a: &str, a_spans: &[(usize, usize)], b: &str, b_spans: &[(usize, usize)]) -> usize {
     if n == 0 {
         return 0;
     }
@@ -198,6 +197,48 @@ fn span_aware_common_prefix(a: &str, a_spans: &[(usize, usize)], b: &str, b_span
         }
     }
     n
+}
+
+#[cfg(test)]
+fn span_aware_common_prefix(a: &str, a_spans: &[(usize, usize)], b: &str, b_spans: &[(usize, usize)]) -> usize {
+    span_aware_common_prefix_from(common_prefix(a.as_bytes(), b.as_bytes()), a, a_spans, b, b_spans)
+}
+
+/// Borrowed equivalent of `Tokenizer::encode_prompt` for a suffix starting at `offset` in the
+/// original prompt, so a multi-MB suffix is not cloned into an owned `EncodedPrompt` first.
+fn encode_prompt_borrowed(suffix: &str, spans: &[(usize, usize)], offset: usize, tok: &Tokenizer, threads: usize) -> Vec<u32> {
+    const CHUNK: usize = 1 << 16;
+    let mut out = Vec::with_capacity(suffix.len() / 3 + 16);
+    let mut cache = crate::tokenizer::Cache::default();
+    let mut cursor = 0usize;
+    let start_idx = spans.partition_point(|&(start, _)| start < offset);
+    for &(start, end) in &spans[start_idx..] {
+        let (start, end) = (start - offset, end - offset);
+        if start > cursor {
+            let slice = &suffix[cursor..start];
+            if slice.len() >= 2 * CHUNK && threads > 1 {
+                out.extend(tok.encode_plain_parallel(slice, threads));
+            } else {
+                tok.encode_plain_with(slice, &mut cache, &mut out);
+            }
+        }
+        let part = &suffix[start..end];
+        if let Some(id) = tok.token_id(part) {
+            out.push(id);
+        } else {
+            tok.encode_plain_with(part, &mut cache, &mut out);
+        }
+        cursor = end;
+    }
+    if cursor < suffix.len() {
+        let slice = &suffix[cursor..];
+        if slice.len() >= 2 * CHUNK && threads > 1 {
+            out.extend(tok.encode_plain_parallel(slice, threads));
+        } else {
+            tok.encode_plain_with(slice, &mut cache, &mut out);
+        }
+    }
+    out
 }
 
 fn unix_now() -> u64 {
@@ -422,14 +463,39 @@ impl SessionTable {
     /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize, glp: bool) -> (Plan, Vec<u64>) {
         self.clock += 1;
+        let tb = text.as_bytes();
         let mut top: Option<(u64, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
             if s.glp != glp {
                 continue;
             }
-            let n = common_prefix(text.as_bytes(), s.text.as_bytes());
+            let sb = s.text.as_bytes();
+            if sb.is_empty() || tb.is_empty() || sb[0] != tb[0] {
+                continue;
+            }
+            if let Some((bid, bn, bip, blu)) = top {
+                if sb.len() < bn || tb.len() < bn {
+                    continue;
+                }
+                if sb[bn - 1] != tb[bn - 1] {
+                    continue;
+                }
+                let can_exceed_bn = sb.len() > bn && tb.len() > bn && sb[bn] == tb[bn];
+                if !can_exceed_bn {
+                    let ip_at_bn = !s.busy && bn + PROMPT_SLACK >= s.prompt_len;
+                    if (bn, ip_at_bn, s.last_used, id) <= (bn, bip, blu, bid) {
+                        continue;
+                    }
+                }
+            }
+            let n = common_prefix(tb, sb);
             if n == 0 {
                 continue;
+            }
+            if let Some((_, bn, _, _)) = top {
+                if n < bn {
+                    continue;
+                }
             }
             let in_place = !s.busy && n + PROMPT_SLACK >= s.prompt_len;
             if top.map_or(true, |(bid, bn, bip, blu)| (n, in_place, s.last_used, id) > (bn, bip, blu, bid)) {
@@ -572,15 +638,40 @@ impl SessionTable {
         glp: bool,
     ) -> PendingPlan {
         self.clock += 1;
+        let tb = text.as_bytes();
         let mut top: Option<(u64, usize, bool, u64)> = None;
         let mut incoming_added: Option<Vec<(usize, usize)>> = None;
         for (&id, s) in &self.sessions {
             if s.glp != glp {
                 continue;
             }
-            let raw_cp = common_prefix(text.as_bytes(), s.text.as_bytes());
+            let sb = s.text.as_bytes();
+            if sb.is_empty() || tb.is_empty() || sb[0] != tb[0] {
+                continue;
+            }
+            if let Some((bid, bn, bip, blu)) = top {
+                if sb.len() < bn || tb.len() < bn {
+                    continue;
+                }
+                if sb[bn - 1] != tb[bn - 1] {
+                    continue;
+                }
+                let can_exceed_bn = sb.len() > bn && tb.len() > bn && sb[bn] == tb[bn];
+                if !can_exceed_bn {
+                    let ip_at_bn = !s.busy && bn + PROMPT_SLACK >= s.prompt_len;
+                    if (bn, ip_at_bn, s.last_used, id) <= (bn, bip, blu, bid) {
+                        continue;
+                    }
+                }
+            }
+            let raw_cp = common_prefix(tb, sb);
             if raw_cp == 0 {
                 continue;
+            }
+            if let Some((_, bn, _, _)) = top {
+                if raw_cp < bn {
+                    continue;
+                }
             }
             let n = if special_spans.is_none() && s.special_spans.is_none() {
                 raw_cp
@@ -597,7 +688,7 @@ impl SessionTable {
                         &owned_sess
                     }
                 };
-                span_aware_common_prefix(text, inc_sp, &s.text, sess_sp)
+                span_aware_common_prefix_from(raw_cp, text, inc_sp, &s.text, sess_sp)
             };
             if n == 0 {
                 continue;
@@ -816,17 +907,7 @@ impl SessionTable {
     ) -> (Plan, Vec<u64>) {
         let suffix = &text[pending.suffix_byte..];
         let suffix_ids = match special_spans {
-            Some(spans) => {
-                let shifted: Vec<(usize, usize)> = spans
-                    .iter()
-                    .filter(|&&(a, _)| a >= pending.suffix_byte)
-                    .map(|&(a, b)| (a - pending.suffix_byte, b - pending.suffix_byte))
-                    .collect();
-                tok.encode_prompt(
-                    &crate::encoding::EncodedPrompt { text: suffix.to_string(), special_spans: Some(shifted) },
-                    threads,
-                )
-            }
+            Some(spans) => encode_prompt_borrowed(suffix, spans, pending.suffix_byte, tok, threads),
             None => tok.encode_parallel(suffix, threads),
         };
         let mut ids = pending.prefix_ids;
@@ -1657,6 +1738,286 @@ mod tests {
         let (plan2, _) = SessionTable::encode_pending_suffix(pending2, &p2, Some(&spans2), &tok, 1);
         let canonical = tok.encode_prompt(&crate::encoding::EncodedPrompt { text: p2.clone(), special_spans: Some(spans2) }, 1);
         assert_eq!(plan2.ids, canonical, "the cut must not split a merged token");
+    }
+
+    #[test]
+    fn span_aware_common_prefix_from_equivalence() {
+        let cases: &[(&str, &[(usize, usize)], &str, &[(usize, usize)])] = &[
+            ("", &[], "", &[]),
+            ("abc", &[], "abd", &[]),
+            ("same", &[], "same", &[]),
+            ("héllo", &[], "hèllo", &[]),
+            ("αβγ", &[], "αβδ", &[]),
+            ("hello WORLD end", &[(6, 11)], "hello WORLd end", &[(6, 11)]),
+            ("hello WORLD end", &[(6, 11)], "hello WORLD end", &[(6, 11)]),
+            ("abcXYZdef", &[(3, 6)], "abcXYZdEf", &[(3, 6)]),
+            ("abcXYZdef", &[(3, 6)], "abcXYZdef", &[(3, 7)]),
+            ("abcXYZdef", &[(0, 2), (3, 6)], "abcXYZdef", &[(0, 2)]),
+            ("a｜b", &[(1, 4)], "a｜c", &[(1, 4)]),
+            ("prefix only", &[(0, 6)], "prefix only", &[]),
+            ("prefix only", &[], "prefix only", &[(0, 6)]),
+            ("different", &[(0, 4)], "diffErent", &[(0, 4)]),
+            ("", &[(0, 0)], "", &[(0, 0)]),
+        ];
+        for &(a, asp, b, bsp) in cases {
+            let raw = common_prefix(a.as_bytes(), b.as_bytes());
+            assert_eq!(
+                span_aware_common_prefix_from(raw, a, asp, b, bsp),
+                span_aware_common_prefix(a, asp, b, bsp),
+                "a={a:?} asp={asp:?} b={b:?} bsp={bsp:?}"
+            );
+        }
+    }
+
+    fn pruning_body(group: usize) -> String {
+        format!("group-{group}-tail-{group}-payload")
+    }
+
+    fn pruning_spans(text: &str, vary_end: bool) -> Vec<(usize, usize)> {
+        let marker_start = BOS.len() + "PrefixMarker: ".len();
+        let marker_end = marker_start + if vary_end { 34 } else { 36 };
+        let mut spans = vec![(0, BOS.len()), (marker_start, marker_end)];
+        if let Some(pos) = text.find("<｜User｜>") {
+            spans.push((pos, pos + "<｜User｜>".len()));
+        }
+        spans
+    }
+
+    fn pruning_table(prefix: &str) -> SessionTable {
+        let mut t = SessionTable::new(64, 1 << 30);
+        t.next_id = 10_000;
+        t.clock = 0;
+        for i in 0..64u64 {
+            let group = (i % 8) as usize;
+            let suffix = pruning_body(group);
+            let text = format!("{BOS}{prefix}<｜User｜>{suffix}");
+            let mut ends = Vec::new();
+            let mut at = 0usize;
+            while at < text.len() {
+                at = (at + 64).min(text.len());
+                ends.push(at);
+            }
+            let ids = vec![(i as u32) + 1; ends.len()];
+            let prompt_len = match i % 5 {
+                0 => text.len(),
+                1 => text.len() + 10,
+                2 => text.len().saturating_sub(10),
+                3 => text.len() + 30,
+                _ => text.len().saturating_sub(30),
+            };
+            t.sessions.insert(
+                1000 + i,
+                Session {
+                    text: text.clone(),
+                    ids,
+                    ends,
+                    prompt_len,
+                    busy: i % 4 == 1 || i % 7 == 3,
+                    last_used: 100 + ((i * 37) % 19),
+                    t_used: 0,
+                    glp: i % 3 == 2,
+                    special_spans: if i % 3 == 0 { None } else { Some(pruning_spans(&text, i % 6 == 1)) },
+                },
+            );
+        }
+        t
+    }
+
+    type BruteOutcome = (u64, usize, usize, u64, bool, u64, usize, usize);
+
+    /// Direct copy of the original, unpruned scan: the oracle for plan_begin pruning.
+    fn brute_plan_begin(
+        t: &mut SessionTable,
+        text: &str,
+        special_spans: Option<&[(usize, usize)]>,
+        tok: &Tokenizer,
+        glp: bool,
+    ) -> BruteOutcome {
+        t.clock += 1;
+        let mut top: Option<(u64, usize, bool, u64)> = None;
+        let mut incoming_added: Option<Vec<(usize, usize)>> = None;
+        for (&id, s) in &t.sessions {
+            if s.glp != glp {
+                continue;
+            }
+            let raw_cp = common_prefix(text.as_bytes(), s.text.as_bytes());
+            if raw_cp == 0 {
+                continue;
+            }
+            let n = if special_spans.is_none() && s.special_spans.is_none() {
+                raw_cp
+            } else {
+                let inc_sp: &[(usize, usize)] = match special_spans {
+                    Some(sp) => sp,
+                    None => incoming_added.get_or_insert_with(|| tok.added_spans(text)).as_slice(),
+                };
+                let owned_sess;
+                let sess_sp: &[(usize, usize)] = match s.special_spans.as_deref() {
+                    Some(sp) => sp,
+                    None => {
+                        owned_sess = tok.added_spans(&s.text);
+                        &owned_sess
+                    }
+                };
+                span_aware_common_prefix(text, inc_sp, &s.text, sess_sp)
+            };
+            if n == 0 {
+                continue;
+            }
+            let in_place = !s.busy && n + PROMPT_SLACK >= s.prompt_len;
+            if top.map_or(true, |(bid, bn, bip, blu)| (n, in_place, s.last_used, id) > (bn, bip, blu, bid)) {
+                top = Some((id, n, in_place, s.last_used));
+            }
+        }
+        let best = top.filter(|&(_, n, _, _)| n >= MIN_SHARED);
+        match best {
+            None => {
+                let (matched, shared) = top.map_or((0, 0), |(sid, n, _, _)| (sid, n));
+                let session_id = t.new_id();
+                (matched, shared, 0, 0, false, session_id, 0, 0)
+            }
+            Some((sid, n, _, _)) => {
+                let s = &t.sessions[&sid];
+                let (k, suffix_byte) = if let Some(spans) = special_spans {
+                    let owned_sess;
+                    let sess_spans: &[(usize, usize)] = match s.special_spans.as_deref() {
+                        Some(sp) => sp,
+                        None => {
+                            owned_sess = tok.added_spans(&s.text);
+                            &owned_sess
+                        }
+                    };
+                    let mut k = s.ends.partition_point(|&e| e <= n);
+                    while k > 0 {
+                        let e = s.ends[k - 1];
+                        let inside = spans.iter().chain(sess_spans.iter()).any(|&(a, b)| a < e && e < b);
+                        let span_edge = spans.iter().chain(sess_spans.iter()).any(|&(a, b)| a == e || b == e);
+                        let newline_boundary = e > 0
+                            && e < text.len()
+                            && text.as_bytes()[e - 1] == b'\n'
+                            && text.as_bytes()[e].is_ascii()
+                            && !text.as_bytes()[e].is_ascii_whitespace();
+                        let safe = !inside
+                            && s.text.is_char_boundary(e)
+                            && text.is_char_boundary(e)
+                            && (e == text.len() || span_edge || newline_boundary);
+                        if safe {
+                            break;
+                        }
+                        k -= 1;
+                    }
+                    let suffix_byte = if k == 0 { 0 } else { s.ends[k - 1] };
+                    (k, suffix_byte)
+                } else {
+                    let mut shared = n;
+                    while shared > 0 && !text.is_char_boundary(shared) {
+                        shared -= 1;
+                    }
+                    let mut cut = (0usize, 0usize);
+                    let sess_spans = s.special_spans.as_deref().unwrap_or(&[]);
+                    for (a, e) in tok.added_spans(text) {
+                        if a > shared {
+                            break;
+                        }
+                        for p in [a, e] {
+                            if p <= shared
+                                && p > cut.0
+                                && !sess_spans.iter().any(|&(x, y)| x < p && p < y)
+                            {
+                                if let Ok(k) = s.ends.binary_search(&p) {
+                                    cut = (p, k + 1);
+                                }
+                            }
+                        }
+                    }
+                    (cut.1, cut.0)
+                };
+                let in_place = !s.busy && n + PROMPT_SLACK >= s.prompt_len;
+                let (session_id, base_session_id) = if in_place { (sid, 0) } else { (t.new_id(), sid) };
+                let common = k;
+                let reused = k;
+                (sid, n, common, base_session_id, in_place, session_id, reused, suffix_byte)
+            }
+        }
+    }
+
+    #[test]
+    fn plan_begin_pruning_matches_bruteforce_oracle() {
+        let tok = toy_tokenizer();
+        let mut prefix = String::new();
+        let first = "PrefixMarker: 0123456789abcdefghijklmnopqrstuvwxyz\n";
+        prefix.push_str(first);
+        while prefix.len() < 24 * 1024 {
+            prefix.push_str("System guidance line: keep the conversation exact and careful.\n");
+        }
+        let shared = format!("{BOS}{prefix}<｜User｜>");
+        let user_len = "<｜User｜>".len();
+        let user_start = shared.len() - user_len;
+
+        let spans_for_text = |text: &str| -> Vec<(usize, usize)> {
+            let mut sp = pruning_spans(text, false);
+            let u = text.find("<｜User｜>").unwrap_or(user_start);
+            if !sp.contains(&(u, u + user_len)) {
+                sp.push((u, u + user_len));
+            }
+            sp.sort_unstable();
+            sp
+        };
+
+        let mut prompts: Vec<(String, Option<Vec<(usize, usize)>>, bool)> = Vec::new();
+        for g in 0..8usize {
+            let mut text = format!("{shared}{}", pruning_body(g));
+            if g % 3 == 0 {
+                text.push_str(" turn-continuation");
+            }
+            let spans = if g % 2 == 0 { Some(spans_for_text(&text)) } else { None };
+            prompts.push((text, spans, g % 3 == 1));
+        }
+        // shorter prompts, exact ties, longer matches, and suffix variants
+        prompts.push(("<｜begin▁of▁sentence｜>short".into(), None, false));
+        prompts.push((shared.clone(), None, false));
+        prompts.push((shared.clone(), Some(spans_for_text(&shared)), false));
+        prompts.push((format!("{shared}{}", pruning_body(0)), None, false));
+        prompts.push((format!("{shared}{}", pruning_body(7)), Some(spans_for_text(&format!("{shared}{}", pruning_body(7)))), true));
+        prompts.push((format!("{shared}{}X", pruning_body(2)), None, false));
+        prompts.push((format!("{shared}{}", pruning_body(4)), Some(spans_for_text(&format!("{shared}{}", pruning_body(4)))), true));
+        prompts.push((format!("{shared}different-suffix-here"), None, false));
+
+        // mismatch inside the marked span in the prefix
+        let marker_at = BOS.len() + "PrefixMarker: ".len() + 10;
+        let mut bytes = shared.as_bytes().to_vec();
+        bytes[marker_at] = if bytes[marker_at] == b'0' { b'1' } else { b'0' };
+        let mid_span = String::from_utf8(bytes).unwrap();
+        prompts.push((mid_span.clone(), Some(spans_for_text(&shared)), false));
+        prompts.push((mid_span, None, false));
+
+        // mismatch in the filler and a prompt shorter than the shared prefix
+        let filler_at = BOS.len() + prefix.len() - 20;
+        let mut bytes = shared.as_bytes().to_vec();
+        bytes[filler_at] ^= 1;
+        prompts.push((String::from_utf8(bytes).unwrap(), None, false));
+        prompts.push((format!("{BOS}{}", &prefix[..prefix.len() - 100]), None, false));
+        assert_eq!(prompts.len(), 20);
+
+        for (pi, (text, spans, glp)) in prompts.iter().enumerate() {
+            let sp = spans.as_deref();
+            let mut got_table = pruning_table(&prefix);
+            let pending = got_table.plan_begin(text, sp, &tok, *glp);
+            let in_place = pending.matched == pending.session_id;
+            let got = (
+                pending.matched,
+                pending.shared,
+                pending.common,
+                pending.base_session_id,
+                in_place,
+                pending.session_id,
+                pending.reused,
+                pending.suffix_byte,
+            );
+            let mut want_table = pruning_table(&prefix);
+            let want = brute_plan_begin(&mut want_table, text, sp, &tok, *glp);
+            assert_eq!(got, want, "prompt {pi} glp={glp} len={}", text.len());
+        }
     }
 
 }

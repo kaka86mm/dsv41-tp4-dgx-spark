@@ -734,11 +734,26 @@ bool persist_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, 
   return true;
 }
 
+// Target 2-A: P2 mode selection (bit 0: !NORM, bit 1: NORM) for M <= kLowRows; -1 = read env.
+int g_gemv_fp8_p2_mode = -1;  // test override: -1 read env, 0..3 force
+int gemv_fp8_p2_mode() {
+  if (g_gemv_fp8_p2_mode >= 0) return g_gemv_fp8_p2_mode;
+  static int v = -2;
+  if (v == -2) {
+    const char* e = getenv("DSGB10_GEMV_FP8_P2");
+    v = e ? atoi(e) : 3;
+  }
+  return v;
+}
+
 // Wave 4C Evolved Pareto Winner (WQA_NORM_FP8 G04, 0-bit diff, REG:80 STACK:0):
 // Persistent 1-CTA/SM normed FP8 GEMV (KU=2 double-buf, L2::evict_first, 8-step L2 prefetch, packed uint16 scales)
 // eliminates Wave-2 tail rmsnorm recomputation for 1..2 tiled segments (e.g. wqa+wkv 448x5120: -3.9us@R8, -9.3us@R16).
-template <int RB>
+// Target 2-A: generalized to NORM=false (prequantized xq/xs read directly from global) and cross-tile
+// double buffering: the first KU steps of tile tl+gridDim.x are loaded during tile tl's last KU MMAs.
+template <int RB, bool NORM = true>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
+    const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
     int M, const uint8_t* __restrict__ W0p, const uint8_t* __restrict__ S0p, __nv_bfloat16* __restrict__ y0p, int N0p,
     const uint8_t* __restrict__ W1p, const uint8_t* __restrict__ S1p, __nv_bfloat16* __restrict__ y1p, int N1p,
     int K, int wk, NormIn nin) {
@@ -750,17 +765,36 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
   const int p0 = (P * warp) / wk, p1 = (P * (warp + 1)) / wk;
   const int off = 16 * (t & 1) + 8 * (t >> 1);
   const bool arow_live = g < M, arow_live2 = kHi && g + 8 < M;
-  const int red_n = max(wk * RB * rows_cta, 256 + RB), ldq = K + 32;
-  uint8_t* sq = reinterpret_cast<uint8_t*>(red + red_n);
-  uint8_t* ss = sq + (size_t)M * ldq;
-  const uint8_t* arow = sq + (size_t)(arow_live ? g : 0) * ldq + off;
-  const uint8_t* srowa = ss + (size_t)(arow_live ? g : 0) * KB;
+  const int red_n = max(wk * RB * rows_cta, 256 + RB), ldq = NORM ? K + 32 : K;
   const bool odd = lane & 1, lo = t < 2;
-  const uint8_t* arow2 = sq + (size_t)(arow_live2 ? g + 8 : 0) * ldq + off;
-  const uint8_t* srowm = odd ? ss + (size_t)(arow_live2 ? g + 8 : 0) * KB : srowa;
+  uint8_t* sq = nullptr;
+  uint8_t* ss = nullptr;
+  const uint8_t* arow = nullptr;
+  const uint8_t* srowa = nullptr;
+  const uint8_t* arow2 = nullptr;
+  const uint8_t* srowm = nullptr;
+  if constexpr (NORM) {
+    sq = reinterpret_cast<uint8_t*>(red + red_n);
+    ss = sq + (size_t)M * ldq;
+    arow = sq + (size_t)(arow_live ? g : 0) * ldq + off;
+    srowa = ss + (size_t)(arow_live ? g : 0) * KB;
+    arow2 = sq + (size_t)(arow_live2 ? g + 8 : 0) * ldq + off;
+    srowm = odd ? ss + (size_t)(arow_live2 ? g + 8 : 0) * KB : srowa;
+  } else {
+    arow = xq + (size_t)(arow_live ? g : 0) * K + off;
+    srowa = xs + (size_t)(arow_live ? g : 0) * KB;
+    if constexpr (kHi) {
+      arow2 = xq + (size_t)(arow_live2 ? g + 8 : 0) * K + off;
+      srowm = odd ? xs + (size_t)(arow_live2 ? g + 8 : 0) * KB : srowa;
+    } else {
+      arow2 = arow;
+      srowm = srowa;
+    }
+  }
   const bool slive = odd ? arow_live2 : arow_live;
   const uint64_t pol = l2_policy_ef();
   const int ntiles = (N0p + N1p) / rows_cta;
+  const int stride = (int)gridDim.x;
 
   auto tile_ptrs = [&](int tl, const uint8_t*& wr, const uint8_t*& sr, __nv_bfloat16*& y, int& N, int& n_cta) {
     const int r_cta = tl * rows_cta;
@@ -795,23 +829,45 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
   }
   pdl_launch_dependents();
   pdl_wait();
-  rmsnorm_rows_fp8<RB>(nin.x, nin.w, M, K, nin.eps, red, nin.y, sq, ldq, ss, nin.q, nin.qs);
-  __syncthreads();
+  if constexpr (NORM) {
+    rmsnorm_rows_fp8<RB>(nin.x, nin.w, M, K, nin.eps, red, nin.y, sq, ldq, ss, nin.q, nin.qs);
+    __syncthreads();
+  }
 
   auto comp_step = [&](float (&c)[4], const uint8_t* sr, uint4 w, int p) {
     const int kb = 2 * p;
-    const uint2 a0 = arow_live ? *reinterpret_cast<const uint2*>(arow + kb * 32) : make_uint2(0, 0);
-    const uint2 a1 = arow_live ? *reinterpret_cast<const uint2*>(arow + (kb + 1) * 32) : make_uint2(0, 0);
+    uint2 a0 = make_uint2(0, 0), a1 = make_uint2(0, 0);
+    if constexpr (NORM) {
+      a0 = arow_live ? *reinterpret_cast<const uint2*>(arow + kb * 32) : make_uint2(0, 0);
+      a1 = arow_live ? *reinterpret_cast<const uint2*>(arow + (kb + 1) * 32) : make_uint2(0, 0);
+    } else {
+      if (arow_live) {
+        a0 = __ldg(reinterpret_cast<const uint2*>(arow + kb * 32));
+        a1 = __ldg(reinterpret_cast<const uint2*>(arow + (kb + 1) * 32));
+      }
+    }
     uint2 d0 = make_uint2(0, 0), d1 = make_uint2(0, 0);
     if constexpr (kHi) {
       if (arow_live2) {
-        d0 = *reinterpret_cast<const uint2*>(arow2 + kb * 32);
-        d1 = *reinterpret_cast<const uint2*>(arow2 + (kb + 1) * 32);
+        if constexpr (NORM) {
+          d0 = *reinterpret_cast<const uint2*>(arow2 + kb * 32);
+          d1 = *reinterpret_cast<const uint2*>(arow2 + (kb + 1) * 32);
+        } else {
+          d0 = __ldg(reinterpret_cast<const uint2*>(arow2 + kb * 32));
+          d1 = __ldg(reinterpret_cast<const uint2*>(arow2 + (kb + 1) * 32));
+        }
       }
     }
-    const uint32_t sfa16 = (kHi ? slive : (!odd && arow_live))
-                               ? (uint32_t)*reinterpret_cast<const uint16_t*>((kHi ? srowm : srowa) + kb)
-                               : 0x7F7Fu;
+    uint32_t sfa16 = 0x7F7Fu;
+    if constexpr (NORM) {
+      sfa16 = (kHi ? slive : (!odd && arow_live))
+                  ? (uint32_t)*reinterpret_cast<const uint16_t*>((kHi ? srowm : srowa) + kb)
+                  : 0x7F7Fu;
+    } else {
+      sfa16 = (kHi ? slive : (!odd && arow_live))
+                  ? (uint32_t)__ldg(reinterpret_cast<const uint16_t*>((kHi ? srowm : srowa) + kb))
+                  : 0x7F7Fu;
+    }
     const uint32_t sfb16 = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(sr + kb));
     const uint32_t s0_ = lo ? w.z : w.x, s1_ = lo ? w.w : w.y;
     const uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0_, 2), r1 = __shfl_xor_sync(0xffffffffu, s1_, 2);
@@ -819,20 +875,60 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
     mma_e4m3_e4m3_b<1>(c, a1.x, kHi ? d1.x : 0u, a1.y, kHi ? d1.y : 0u, lo ? r0 : w.z, lo ? r1 : w.w, sfa16, sfb16);
   };
 
-  for (int tl = (int)blockIdx.x; tl < ntiles; tl += (int)gridDim.x) {
+  const int nch = (p1 - p0 + KU - 1) / KU;
+  const bool nxt_in_bb = (nch & 1) != 0;
+  for (int tl = (int)blockIdx.x; tl < ntiles; tl += stride) {
     const uint8_t *wr, *sr;
     __nv_bfloat16* y;
     int N, n_cta;
     tile_ptrs(tl, wr, sr, y, N, n_cta);
-    if (tl != (int)blockIdx.x) load_b(wr, ba, p0);
+    const int tl_nxt = tl + stride;
+    const bool has_nxt = tl_nxt < ntiles;
+    const int tl_nxt2 = tl + 2 * stride;
+    const bool has_nxt2 = tl_nxt2 < ntiles;
+    const uint8_t* wr_nxt = wr;
+    if (has_nxt) {
+      const uint8_t *ws;
+      __nv_bfloat16* ys;
+      int Ns, ncs;
+      tile_ptrs(tl_nxt, wr_nxt, ws, ys, Ns, ncs);
+    }
+    const uint8_t* wr_nxt2 = wr_nxt;
+    if (has_nxt2 && p1 - p0 <= KU) {
+      const uint8_t *ws;
+      __nv_bfloat16* ys;
+      int Ns, ncs;
+      tile_ptrs(tl_nxt2, wr_nxt2, ws, ys, Ns, ncs);
+    }
+    auto prefetch_next = [&]() {
+      if ((lane & 7) != 0) return;
+      if (p1 - p0 > KU) {
+        const int pe = min(p1, p0 + KU + 8);
+        for (int p = p0 + KU; p < pe; ++p)
+          asm volatile("prefetch.global.L2 [%0];" :: "l"(wr_nxt + p * 512));
+      } else if (has_nxt2) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(wr_nxt2 + p0 * 512));
+        if (p0 + 1 < p1) asm volatile("prefetch.global.L2 [%0];" :: "l"(wr_nxt2 + (p0 + 1) * 512));
+      }
+    };
     float c[4] = {0.f, 0.f, 0.f, 0.f};
     for (int p = p0; p < p1; p += 2 * KU) {
-      if (p + KU < p1) load_b(wr, bb, p + KU);
+      if (p + KU < p1) {
+        load_b(wr, bb, p + KU);
+      } else if (has_nxt) {
+        load_b(wr_nxt, bb, p0);
+        prefetch_next();
+      }
 #pragma unroll
       for (int u = 0; u < KU; ++u)
         if (p + u < p1) comp_step(c, sr, ba[u], p + u);
       if (p + KU >= p1) break;
-      if (p + 2 * KU < p1) load_b(wr, ba, p + 2 * KU);
+      if (p + 2 * KU < p1) {
+        load_b(wr, ba, p + 2 * KU);
+      } else if (has_nxt) {
+        load_b(wr_nxt, ba, p0);
+        prefetch_next();
+      }
 #pragma unroll
       for (int u = 0; u < KU; ++u)
         if (p + KU + u < p1) comp_step(c, sr, bb[u], p + KU + u);
@@ -853,30 +949,47 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_norm_p(
       }
       *reinterpret_cast<__nv_bfloat162*>(y + (size_t)m * N + n_cta + r2) = __floats2bfloat162_rn(v0, v1);
     }
+    if (has_nxt && nxt_in_bb) {
+#pragma unroll
+      for (int u = 0; u < KU; ++u) ba[u] = bb[u];
+    }
   }
 }
 
-template <int RB>
-bool launch_fp8_norm_p(int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg, const NormIn& nin, cudaStream_t st) {
+template <int RB, bool NORM = true>
+bool launch_fp8_norm_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
+                       const NormIn& nin, cudaStream_t st) {
   const int n0 = seg[0].N, n1 = nseg > 1 ? seg[1].N : 0;
   if ((n0 % 8) || (n1 % 8)) return false;
+  if (cfg.wk < 1 || cfg.wk > 16 || cfg.wk > K / 64) return false;
+  if (reinterpret_cast<uintptr_t>(seg[0].S) % 2 || (nseg > 1 && reinterpret_cast<uintptr_t>(seg[1].S) % 2))
+    return false;
+  if (reinterpret_cast<uintptr_t>(seg[0].W) % 16 || (nseg > 1 && reinterpret_cast<uintptr_t>(seg[1].W) % 16))
+    return false;
+  if constexpr (!NORM) {
+    if (reinterpret_cast<uintptr_t>(xs) % 2 || reinterpret_cast<uintptr_t>(xq) % 8) return false;
+  }
   const int ntiles = (n0 + n1) / 8;
   const int sm = sm_count();
   if (ntiles <= sm) return false;
-  const size_t smem = (size_t)std::max(cfg.wk * RB * 8, 256 + RB) * sizeof(float) + (size_t)M * (K + 32 + K / 32);
+  const size_t red_bytes = (size_t)std::max(cfg.wk * RB * 8, 256 + RB) * sizeof(float);
+  const size_t smem = NORM ? red_bytes + (size_t)M * (K + 32 + K / 32) : red_bytes;
   if (smem > 96 * 1024) return false;
-  static bool attr = false;
-  if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8_norm_p<RB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
-    CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8_norm_p<RB>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared));
-    attr = true;
+  if (smem > 48 * 1024) {
+    static bool attr = false;
+    if (!attr) {
+      CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8_norm_p<RB, NORM>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      96 * 1024));
+      CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8_norm_p<RB, NORM>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                      cudaSharedmemCarveoutMaxShared));
+      attr = true;
+    }
   }
   const uint8_t* W1 = nseg > 1 ? seg[1].W : seg[0].W;
   const uint8_t* S1 = nseg > 1 ? seg[1].S : seg[0].S;
   __nv_bfloat16* y1 = nseg > 1 ? seg[1].y : seg[0].y;
-  launch_pdl(k_gemv_fp8_norm_p<RB>, dim3(sm), dim3(32 * cfg.wk), smem, st, cfg.pdl, M, seg[0].W, seg[0].S, seg[0].y, n0,
-             W1, S1, y1, n1, K, cfg.wk, nin);
+  launch_pdl(k_gemv_fp8_norm_p<RB, NORM>, dim3(sm), dim3(32 * cfg.wk), smem, st, cfg.pdl, xq, xs, M, seg[0].W,
+             seg[0].S, seg[0].y, n0, W1, S1, y1, n1, K, cfg.wk, nin);
   return true;
 }
 
@@ -895,10 +1008,17 @@ void dispatch_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
   }
   if (M > kLowRows) {  // 9..16 rows: one tile per warp (the same bits as any mt; mt 2 and 4 would spill)
     if constexpr (NORM)
-      if (cfg.tiled && cfg.wn == 1 && nseg <= 2 && launch_fp8_norm_p<kMaxRows>(M, seg, nseg, K, cfg, nin, st)) return;
+      if ((gemv_fp8_p2_mode() & 2) && cfg.tiled && cfg.wn == 1 && nseg <= 2 &&
+          launch_fp8_norm_p<kMaxRows, true>(xq, xs, M, seg, nseg, K, cfg, nin, st))
+        return;
     if (cfg.tiled) launch_fp8<1, true, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st);
     else launch_fp8<1, false, NORM, kMaxRows>(xq, xs, M, segs, K, cfg, nin, st);
     return;
+  }
+  if (cfg.ring < 0 && cfg.tiled && cfg.wn == 1 && nseg <= 2) {
+    const int p2m = gemv_fp8_p2_mode();
+    if (p2m & (NORM ? 2 : 1))
+      if (launch_fp8_norm_p<kLowRows, NORM>(xq, xs, M, seg, nseg, K, cfg, nin, st)) return;
   }
   if (NORM && cfg.ring < 0 && cfg.tiled && M <= persist_rows()) cfg.ring = 0, cfg.mt = cfg.wn = 1;
   if (cfg.ring >= 0 && cfg.tiled && cfg.mt == 1 && cfg.wn == 1 && aligned) {
@@ -1181,6 +1301,8 @@ void tile_fp8(const uint8_t* src, uint8_t* dst, int N, int K, cudaStream_t st) {
   k_tile_fp8<<<1024, 256, 0, st>>>(src, dst, N, K);
   CUDA_CHECK(cudaGetLastError());
 }
+
+void gemv_fp8_p2_override(int mode) { g_gemv_fp8_p2_mode = mode; }
 
 void gemv_fp8_multi(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg, int nseg, int K, GemvCfg cfg,
                     cudaStream_t st) {

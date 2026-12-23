@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -86,6 +87,7 @@ struct Store {
     uint64_t dend_sum = 0;
   };
   std::map<int, Sess> sess;
+  std::unordered_map<uint8_t*, uint32_t> snap_ref;  // refcount for RAM snapshot blocks (CoW sharing)
   Pool pool;
   size_t bytes = 0;          // the pool's bytes in sessions' blocks
   std::unique_ptr<SpillFile> disk;  // the disk tier (none: evicted sessions are freed)

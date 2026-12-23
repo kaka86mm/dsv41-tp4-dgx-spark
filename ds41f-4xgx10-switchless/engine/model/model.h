@@ -357,6 +357,7 @@ class Model {
     int end_pos = -1;        // the end snapshot's position (-1: none)
     std::vector<int> snaps;  // window snapshot positions, ascending
     size_t bytes = 0;        // in the store's device pool
+    size_t exclusive_bytes = 0;  // RAM the session owns exclusively (its pages, end, unshared CoW snaps)
     bool on_disk = false;    // spilled: its blocks are in the disk tier (disk_bytes), none in the pool
     size_t disk_bytes = 0;
   };

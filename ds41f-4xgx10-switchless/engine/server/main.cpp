@@ -287,6 +287,8 @@ struct Args {
   std::string seq_list, route_file, props;  // EXPERIMENT (spectf, generate --loop): prompt-lookup drafts
   int route_every = 0, chain_every = 0;
   int step_timeout_s = 120, engram_cache_mib = 4096;
+  bool engram_cache_mib_set = false;  // --engram-cache-mib given on the command line
+  int engram_qd = 512;  // DSGB10_ENGRAM_QD (16..512): Engram reads in flight per rank
   int engram_read_batch = 1;  // the fleet file's RANK<r>_ENGRAM_READ_BATCH
   float temp = 0.f, top_p = 1.f;
   int top_k = 0;
@@ -373,7 +375,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--layers") a.layers = std::atoi(val().c_str());
     else if (s == "--first") a.first = std::atoi(val().c_str());
     else if (s == "--step-timeout") a.step_timeout_s = std::atoi(val().c_str());
-    else if (s == "--engram-cache-mib") a.engram_cache_mib = std::atoi(val().c_str());
+    else if (s == "--engram-cache-mib") a.engram_cache_mib = std::atoi(val().c_str()), a.engram_cache_mib_set = true;
     else if (s == "--temp") a.temp = std::atof(val().c_str());
     else if (s == "--seed") a.seed = (uint32_t)std::atoll(val().c_str());
     else if (s == "--ctx") a.ctx = std::atoi(val().c_str());
@@ -491,12 +493,27 @@ Args parse(int argc, char** argv) {
   if (!a.store_max_hist_set)
     if (const char* e = std::getenv("DSGB10_STORE_MAX_HIST_MIB"); e && *e)
       a.store_max_hist_mib = (size_t)std::strtoull(e, nullptr, 10);
+  if (const char* e = std::getenv("DSGB10_ENGRAM_QD"); e && *e) {
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e || *end != '\0') die("DSGB10_ENGRAM_QD must be an integer (got '%s')", e);
+    a.engram_qd = int(v < 16 ? 16 : v > 512 ? 512 : v);
+  }
+  if (!a.engram_cache_mib_set)
+    if (const char* e = std::getenv("DSGB10_ENGRAM_CACHE_MIB"); e && *e) {
+      char* end = nullptr;
+      const long v = std::strtol(e, &end, 10);
+      if (end == e || *end != '\0' || v < 0 || v > 32768)
+        die("DSGB10_ENGRAM_CACHE_MIB must be an integer in [0, 32768] (got '%s')", e);
+      a.engram_cache_mib = int(v);
+    }
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
   if (a.store_ram_gib < 0 || a.session_gib < 0 || a.session_margin_gib < 0 || a.store_min_avail_gib < 0)
     die("--store-ram-gib, --session-gib, --session-margin-gib and --store-min-avail-gib must be >= 0");
   if (a.slice < 0) die("--slice must be >= 0");
   if (a.snap_every < 128) die("--snap-every must be >= 128");
   if (a.step_timeout_s < 0) die("--step-timeout must be >= 0");
+  if (a.engram_cache_mib < 0 || a.engram_cache_mib > 32768) die("--engram-cache-mib must be in [0, 32768]");
   // this box's rank and files: the fleet file's, unless given
   const comm::Fleet& fl = comm::fleet(a.fleet);
   if (a.rank < 0) a.rank = comm::rank_from_hostname(a.fleet);
@@ -592,7 +609,15 @@ uint64_t run_id(const Args& a) {
       "DSGB10_DEC_FP4",       "DSGB10_DEC_FP4_SKIP",  "DSGB10_DEC_GATE",      "DSGB10_WIDE_FP4",
       "DSGB10_DRAFT_FP4",     "DSGB10_WIDE_OEA",      "DSGB10_PF_DENSE_FP4",  "DSGB10_PF_MOE_FP4",
       "DSGB10_OEA",           "DSGB10_PF_ATTN32",     "DSGB10_PF_MOE_AT_BF16", "DSGB10_PF_MOE_BF16RS",
-      "DSGB10_WIDE_BF16RS",   "DSGB10_PF_WOA_FP8"};
+      "DSGB10_WIDE_BF16RS",   "DSGB10_PF_WOA_FP8",
+      "DSGB10_PF_FUSE_STRIPS", "DSGB10_PF_DP_MIN_M",  "DSGB10_PF_ATTN_V32",   "DSGB10_PF_UP_V2",
+      "DSGB10_PF_DOWN_V2",    "DSGB10_PF_PACK_V2",    "DSGB10_PF_HC_V2",      "DSGB10_PF_DP_SCHED",
+      "DSGB10_PF_AG_COMP",    "DSGB10_PF_AG_KVQ",     "DSGB10_PF_QNORM_FUSE", "DSGB10_PF_MISC_V2",
+      "DSGB10_PF_BATCH_CED_A2A", "DSGB10_PF_WOB_RS",  "DSGB10_FUSE_MIX_AR",   "DSGB10_GEMV_FP8_P2",
+      "DSGB10_HC_PROJ_WIDE",
+      "DSGB10_ATTN_SPLITS_AUTO", "DSGB10_FUSED_MOE_R8",
+      "DSGB10_THINK_RELAX_P", "DSGB10_THINK_RELAX_GAP",
+      "DSGB10_RELAX",         "DSGB10_RELAX_P",       "DSGB10_RELAX_BATCH"};
   for (const char* name : kRunEnv) {
     h = keepfile::fnv(name, std::strlen(name), h);
     const char* v = std::getenv(name);
@@ -635,6 +660,7 @@ uint64_t env_parity_hash() {
       "DSGB10_TRACE",         "DSGB10_DUMP",          "DSGB10_LOG",           "DSGB10_FLEET",
       "DSGB10_COMM_STATS",    "DSGB10_CF_DBG",        "DSGB10_HANG_TAG",       "DSGB10_YIELD_IDLE_S",
       "DSGB10_HOLD_S",        "DSGB10_NOTE",          "DSGB10_MOCK",           "DSGB10_STORE_MAX_HIST_MIB",
+      "DSGB10_STORE_ROOM_MIB", "DSGB10_IDLE_PRESAVE",  "DSGB10_IDLE_PRESAVE_MIN", "DSGB10_IDLE_PRESAVE_CHUNK",
       "DSGB10_SPILL_BUFFERED"};
   static const char* const kLocalPrefix[] = {"DSGB10_TRACE", "DSGB10_DUMP", "DSGB10_LOG"};
   static const char* const kLocalSuffix[] = {"_LOG", "_DUMP", "_RANK"};
@@ -775,11 +801,13 @@ int main(int argc, char** argv) {
   }
   std::signal(SIGPIPE, SIG_IGN);  // every rank: a broken peer socket must not kill a follower silently
   setvbuf(stdout, nullptr, _IOLBF, 0);
-  const Args a = parse(argc, argv);
+  Args a = parse(argc, argv);
   const double t0 = now_s();
   std::printf("rank %d (%s): the fleet file %s; weights %s", a.rank, comm::fleet(a.fleet).rank[a.rank].name.c_str(),
               comm::fleet(a.fleet).file.c_str(), a.weights.c_str());
-  if (!a.no_engram) std::printf("; Engram reads in batches of %d", a.engram_read_batch);
+  if (!a.no_engram)
+    std::printf("; Engram reads in batches of %d, qd=%d, cache=%d MiB", a.engram_read_batch, a.engram_qd,
+                a.engram_cache_mib);
   std::printf("\n");
   // 1. CUDA, and every allocation but the weights' arena, before any file is read (docs/findings.md)
   CUDA_CHECK(cudaSetDevice(0));
@@ -906,6 +934,39 @@ int main(int argc, char** argv) {
   // 4. Engram
   std::unique_ptr<engram::HashMap> emap;
   std::unique_ptr<engram::Store> store;
+  {
+    // Check RAM headroom before the Engram cache claims host memory: a cache that leaves nothing for
+    // the session store would collapse state_reserve's pool to 0 GiB. Every rank sees the same minimum.
+    const double gib = 1073741824.0;
+    const size_t margin = (size_t)(a.session_margin_gib * gib);
+    size_t dfree0 = 0, dtotal0 = 0;
+    CUDA_CHECK(cudaMemGetInfo(&dfree0, &dtotal0));
+    const uint64_t mine_mem[2] = {dfree0, mem_available()};
+    uint64_t all_mem[4][2];
+    ring.allgather_host(mine_mem, all_mem, sizeof mine_mem);
+    uint64_t min_free = ~0ull;
+    for (const auto& r : all_mem) min_free = std::min(min_free, std::min(r[0], r[1]));
+    if (a.mode == "serve" && !a.no_engram && a.store_ram_gib > 0 && a.engram_cache_mib > 0) {
+      const size_t cache = (size_t)a.engram_cache_mib << 20;
+      if (min_free <= margin || min_free - margin <= cache) {
+        const double ram_cap_gib = a.store_ram_gib_set
+                                       ? (a.session_gib_set ? std::min(a.session_gib, a.store_ram_gib) : a.store_ram_gib)
+                                       : (a.session_gib_set ? a.session_gib : std::min(a.session_gib, a.store_ram_gib));
+        const uint64_t ram_cap = ram_cap_gib > 0.0 ? (uint64_t)(ram_cap_gib * gib) : 0ull;
+        const uint64_t want = std::min<uint64_t>(ram_cap, 1ull << 30);
+        const uint64_t after_margin = min_free > margin ? min_free - margin : 0;
+        const uint64_t max_cache = after_margin > want ? after_margin - want : 0;
+        const int new_mib = (int)std::min<uint64_t>((uint64_t)a.engram_cache_mib, max_cache >> 20);
+        if (a.rank == 0 && new_mib != a.engram_cache_mib)
+          std::fprintf(stderr,
+                       "warning: Engram row cache %d MiB would leave no room for the session state pool "
+                       "(minimum free memory across ranks %.2f GiB, session margin %.2f GiB); capping to %d MiB%s\n",
+                       a.engram_cache_mib, min_free / gib, margin / gib, new_mib,
+                       new_mib ? "" : " (minimum free memory is at or below the margin)");
+        a.engram_cache_mib = new_mib;
+      }
+    }
+  }
   if (!a.no_engram) {
     emap = std::make_unique<engram::HashMap>(engram::HashMap::load(a.hashmap));
     engram::StoreConfig sc;
@@ -914,6 +975,7 @@ int main(int argc, char** argv) {
     sc.shard[1] = a.shard[1];
     sc.cpu = 9;
     sc.cache_bytes = (size_t)a.engram_cache_mib << 20;
+    sc.queue_depth = a.engram_qd;
     sc.read_batch = a.engram_read_batch;  // the fleet file's, for this rank's SSD
     store = std::make_unique<engram::Store>(sc, *emap);
     m.set_engram(emap.get(), store.get());
@@ -1015,6 +1077,15 @@ int main(int argc, char** argv) {
     uint64_t pool = all[0][2];
     for (int r = 1; r < 4; ++r) pool = std::min(pool, all[r][2]);
     m.state_reserve(pool);
+    if (a.rank == 0 && ram_cap_gib > 0.0 && pool == 0) {
+      uint64_t min_mem = ~0ull;
+      for (const auto& r : all) min_mem = std::min(min_mem, std::min(r[0], r[1]));
+      std::fprintf(stderr,
+                   "warning: session state store pool is 0 GiB on every rank (ram cap %.1f GiB; minimum free "
+                   "device/host memory across ranks %.2f GiB before margin %.1f GiB and Engram cache %.1f GiB): "
+                   "no sessions' state will be kept in device memory\n",
+                   ram_cap_gib, min_mem / gib, margin / gib, cache / gib);
+    }
     if (a.rank == 0) {
       std::printf("session store: %.2f GiB on every rank (cap %.1f; free device / available host memory before "
                   "it, ranks 0-3:", m.state_capacity() / gib, ram_cap_gib);

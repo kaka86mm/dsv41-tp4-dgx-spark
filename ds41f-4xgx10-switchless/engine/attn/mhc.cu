@@ -4,8 +4,12 @@
 #include "attn/launch.h"
 #include "attn/mhc_dev.cuh"
 #include "common/check.h"
+#include <cstdlib>
 
 namespace attn {
+
+int g_hc_proj_wide_override = -1;
+void hc_project_wide_override(int v) { g_hc_proj_wide_override = v; }
 
 
 namespace {
@@ -296,6 +300,58 @@ __global__ void __launch_bounds__(256) hc_project_kernel(const uint16_t* x, int 
   }
 }
 
+// hc_project_kernel persistently over this CTA's row groups: fn stays loaded once in registers across
+// every group. Grid (chunks, selected row groups); bit-identical to hc_project_kernel.
+__global__ void __launch_bounds__(256) hc_project_wide_kernel(const uint16_t* x, int rows, const float* fn, int ld,
+                                                              int koff, int k0, float* chunks) {
+  __shared__ __align__(16) float xs[kHcRows][kHcChunk];
+  pdl_trigger();
+  int chunk = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  int c0 = k0 + chunk * kHcChunk;
+  float w[3][16];  // this warp's three rows of fn over the chunk
+#pragma unroll
+  for (int oo = 0; oo < 3; ++oo)
+#pragma unroll
+    for (int j = 0; j < 16; ++j) w[oo][j] = fn[(size_t)(warp * 3 + oo) * ld + c0 - koff + lane + 32 * j];
+  pdl_wait();
+  float* out = chunks + (size_t)chunk * rows * 25;
+  for (int r0 = blockIdx.y * kHcRows; r0 < rows; r0 += gridDim.y * kHcRows) {
+    const int nr = min(kHcRows, rows - r0);
+    for (int i = threadIdx.x; i < nr * kHcChunk / 8; i += blockDim.x) {  // 8 columns per load
+      int rr = i / (kHcChunk / 8), c = i % (kHcChunk / 8) * 8;
+      uint4 u = *reinterpret_cast<const uint4*>(x + (size_t)(r0 + rr) * kHcDim + c0 + c);
+      const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        xs[rr][c + 2 * k] = __uint_as_float(wd[k] << 16);
+        xs[rr][c + 2 * k + 1] = __uint_as_float(wd[k] & 0xffff0000u);
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int oo = 0; oo < 3; ++oo) {
+      int o = warp * 3 + oo;
+      for (int r = 0; r < nr; ++r) {
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) acc = __fmaf_rn(xs[r][lane + 32 * j], w[oo][j], acc);
+        acc = warp_sum(acc);
+        if (lane == 0) out[(size_t)(r0 + r) * 25 + o] = acc;
+      }
+    }
+    if (warp == 0) {
+      for (int r = 0; r < nr; ++r) {
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) acc = __fmaf_rn(xs[r][lane + 32 * j], xs[r][lane + 32 * j], acc);
+        acc = warp_sum(acc);
+        if (lane == 0) out[(size_t)(r0 + r) * 25 + 24] = acc;
+      }
+    }
+    if (r0 + (int)gridDim.y * kHcRows < rows) __syncthreads();
+  }
+}
+
 // One CTA per row: the partials summed in hc_sum_chunks_kernel's order, hc_finish_kernel's Sinkhorn on 16
 // lanes (hc_sinkhorn_warp), hc_pre_kernel's pre-mix and RMSNorm, then act_quant of the result. The stream
 // loads are in flight while warp 0 runs the Sinkhorn.
@@ -428,8 +484,26 @@ void hc_project(const uint16_t* x, int rows, const float* fn, int k0, int k1, fl
                 cudaStream_t s, int fn_ld) {
   if (k0 % kHcChunk || k1 % kHcChunk || k0 < 0 || k1 > kHcDim || k0 >= k1 || (fn_ld && fn_ld < k1 - k0))
     die("hc_project: [%d, %d), fn_ld %d", k0, k1, fn_ld);
-  launch(hc_project_kernel, dim3((k1 - k0) / kHcChunk, (rows + kHcRows - 1) / kHcRows), dim3(256), 0, s, pdl, x,
-         rows, fn, fn_ld ? fn_ld : kHcDim, fn_ld ? k0 : 0, k0, chunks);
+  const int nch = (k1 - k0) / kHcChunk, nrg = (rows + kHcRows - 1) / kHcRows;
+  // Default 0: GB10 24 MiB L2 already holds fn (491 KiB), so legacy 240-CTA high-occupancy grid beats
+  // capped-CTA persistent kernel (0.0369 ms vs 0.0522 ms at R=192). Keep env gate for experiments/tests.
+  // Cache the env read once (hc_project runs 80x/step on the eager path); the test hook overrides it.
+  static const int env_wide = [] {
+    const char* e = std::getenv("DSGB10_HC_PROJ_WIDE");
+    return (e && *e) ? std::atoi(e) : 0;
+  }();
+  const int wide = g_hc_proj_wide_override >= 0 ? g_hc_proj_wide_override : env_wide;
+  if (wide > 0 && rows > 16) {
+    const int target = wide > 1 ? (wide > 256 ? 256 : wide) : 48;
+    int gy = (target + nch - 1) / nch;
+    if (gy < 1) gy = 1;
+    if (gy > nrg) gy = nrg;
+    launch(hc_project_wide_kernel, dim3(nch, gy), dim3(256), 0, s, pdl, x, rows, fn, fn_ld ? fn_ld : kHcDim,
+           fn_ld ? k0 : 0, k0, chunks);
+    return;
+  }
+  launch(hc_project_kernel, dim3(nch, nrg), dim3(256), 0, s, pdl, x, rows, fn, fn_ld ? fn_ld : kHcDim, fn_ld ? k0 : 0, k0,
+         chunks);
 }
 
 void hc_mix(const uint16_t* x, const float* chunks, int nchunks, int rows, const float* scale, const float* base,

@@ -1701,9 +1701,9 @@ pub(crate) struct Gen {
     #[allow(dead_code)]
     pub(crate) prefix_hint: usize,
     pub(crate) matched_stop: Option<String>,
-    prompt_text: String,
+    prompt_text: Arc<str>,
     pub(crate) prompt_ids: Vec<u32>,
-    special_spans: Option<Vec<(usize, usize)>>,
+    special_spans: Option<Arc<Vec<(usize, usize)>>>,
     img_spans: Option<Vec<crate::session::ImageSpanKey>>,
     rx: mpsc::Receiver<EngineEvent>,
     stop_ids: Vec<u32>,
@@ -1912,7 +1912,7 @@ impl Gen {
                             &self.prompt_text,
                             &self.prompt_ids,
                             &self.ids,
-                            self.special_spans.clone(),
+                            self.special_spans.take().map(Arc::unwrap_or_clone),
                             &self.app.tok,
                         );
                         self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
@@ -2153,7 +2153,13 @@ impl Drop for Gen {
         if let Some(spans) = self.img_spans.clone() {
             self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).finish_images(self.session_id, &self.prompt_ids, &spans, &self.ids);
         } else {
-            let pf = SessionTable::prepare_finish(&self.prompt_text, &self.prompt_ids, &self.ids, self.special_spans.clone(), &self.app.tok);
+            let pf = SessionTable::prepare_finish(
+                &self.prompt_text,
+                &self.prompt_ids,
+                &self.ids,
+                self.special_spans.take().map(Arc::unwrap_or_clone),
+                &self.app.tok,
+            );
             self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
         }
     }
@@ -2262,14 +2268,16 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
         return start_images(app, p, images, pass, info).await;
     }
     let glp = p.glp;
+    let prompt_text: Arc<str> = Arc::from(p.prompt.as_str());
+    let special_spans = p.special_spans.as_ref().map(|v| Arc::new(v.clone()));
     let (plan, released, prediction, mut guard) = if let Some(ids) = p.prompt_ids.clone() {
         let (plan, released) = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).plan_ids(ids, glp);
         let guard = PlanGuard::new(app.clone(), plan.session_id, false);
         (plan, released, Vec::new(), guard)
     } else {
         let app2 = app.clone();
-        let text = p.prompt.clone();
-        let special_spans = p.special_spans.clone();
+        let text = Arc::clone(&prompt_text);
+        let spans = special_spans.clone();
         let parts = p.prediction.clone();
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
@@ -2284,9 +2292,10 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
                 pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
             }
             pred.truncate(app2.cfg.prediction_max);
+            let spans_ref = spans.as_deref().map(|v| v.as_slice());
             let mut pending = {
                 let mut t = app2.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                t.plan_begin(&text, special_spans.as_deref(), &app2.tok, glp)
+                t.plan_begin(text.as_ref(), spans_ref, &app2.tok, glp)
             };
             let guard = PlanGuard::new(app2.clone(), pending.session_id, false);
             // Release evicted sessions immediately, even if the client drops while tokenizing.
@@ -2296,8 +2305,8 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
             pending.released.clear();
             let (plan, released) = SessionTable::encode_pending_suffix(
                 pending,
-                &text,
-                special_spans.as_deref(),
+                text.as_ref(),
+                spans_ref,
                 &app2.tok,
                 app2.cfg.tokenize_threads,
             );
@@ -2359,9 +2368,9 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
         session_id: plan.session_id,
         prefix_hint: plan.reused,
         matched_stop: None,
-        prompt_text: p.prompt.clone(),
+        prompt_text,
         prompt_ids: plan.ids,
-        special_spans: p.special_spans.clone(),
+        special_spans,
         img_spans: None,
         rx,
         stop_ids,
@@ -2489,9 +2498,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         session_id,
         prefix_hint: plan.reused,
         matched_stop: None,
-        prompt_text: p.prompt.clone(),
+        prompt_text: Arc::from(p.prompt.as_str()),
         prompt_ids: plan.ids,
-        special_spans: p.special_spans.clone(),
+        special_spans: p.special_spans.as_ref().map(|v| Arc::new(v.clone())),
         img_spans: Some(img_spans),
         rx,
         stop_ids,

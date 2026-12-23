@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -232,7 +233,22 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   cfg.max_drafts = c.spec_drafts;
   cfg.pos_end = pos_end;
   cfg.gate = c.spec_gate;
-  std::copy(c.spec_row_ms, c.spec_row_ms + model::ops::kDrafts + 1, cfg.step_ms);
+  // depth-aware speculative step-cost compensation: DSGB10_SPEC_DEPTH_MS ms added to every step at depth >= 4096
+  static const float spec_depth_ms = [] {
+    const char* v = getenv("DSGB10_SPEC_DEPTH_MS");
+    if (!v) return 0.f;
+    char* end = nullptr;
+    const float x = std::strtof(v, &end);
+    if (end == v || *end != '\0' || !std::isfinite(x) || x < 0.f)
+      die("DSGB10_SPEC_DEPTH_MS must be a finite non-negative number (got '%s')", v);
+    return std::min(x, 1000.f);
+  }();
+  Cmd c_eff = c;
+  if (spec_depth_ms > 0.f && c.pos0 >= 4096) {
+    c_eff.spec_cost[0] += spec_depth_ms;
+    for (int i = 0; i <= model::ops::kDrafts; ++i) c_eff.spec_row_ms[i] += spec_depth_ms;
+  }
+  std::copy(c_eff.spec_row_ms, c_eff.spec_row_ms + model::ops::kDrafts + 1, cfg.step_ms);
   // c1fast: DSGB10_RELAX_THRESH=T: a greedy one-session decode verifies drafts while survival >= T (fixed), the gate
   // that pairs with DSGB10_RELAX's relaxed accept (sample.cu); sampled requests and batch steps keep the default gate
   static const float relax_thresh = [] {
@@ -247,7 +263,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   // stack4: DSGB10_CF_ALPHA=A scales the one-session gate's threshold (the confidence MLP's calibration differs from the
   // shipped head's; a threshold only decides which drafts are verified, never a token)
   static const float cf_alpha = getenv("DSGB10_CF_ALPHA") ? (float)atof(getenv("DSGB10_CF_ALPHA")) : 1.f;
-  auto gate_of = [&] { return rgate ? relax_thresh : rate.thresh(c) * cf_alpha; };
+  auto gate_of = [&] { return rgate ? relax_thresh : rate.thresh(c_eff) * cf_alpha; };
   auto verify = [&](int bound) {
     cfg.thresh = gate_of();
     e.gate(cfg.thresh);
@@ -334,7 +350,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (i > 0) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
       ++e.rows_hist[std::min(o.step_rows - 1, kD)];
-      rate.add(c, o.rows, o.step_rows);
+      rate.add(c_eff, o.rows, o.step_rows);
     }
     if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
       e.gpu_ms[prev_rows] += m.gpu_ms(first + i - 1), ++e.gpu_n[prev_rows];
