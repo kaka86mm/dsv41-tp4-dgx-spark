@@ -97,7 +97,7 @@ COMMON_ENGINE_ARGS="--max-ctx 1048576 --slots ${SLOTS} --big-slots ${BIG_SLOTS} 
   --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 --setenv DSGB10_WIDE_BF16RS=1 \
   --setenv DSGB10_WIDE_PIPE=4 --setenv DSGB10_WIDE_ATTN_PIPE=0 --setenv DSGB10_WIDE_PIPE_BLOCKS=12 --setenv DSGB10_WIDE_WOA_FP8=1 --setenv DSGB10_WIDE_PIPE_MIN=32 --setenv DSGB10_WIDE_ATTN_PIPE_MIN=64 \
   --setenv DSGB10_BATCH_PREFILL=1024,2 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=14,8,45 --setenv DSGB10_BATCH_PREFILL_MINTOK=128 \
-  --setenv DSGB10_PF_TUNE=hc,small,down --setenv DSGB10_PF_DP=1 --setenv DSGB10_PF_SH=1 --setenv DSGB10_PF_WOA_FP8=1 \
+  --setenv DSGB10_PF_TUNE=hc,small,down --setenv DSGB10_PF_DP=1 --setenv DSGB10_PF_DP_MIN_M=0 --setenv DSGB10_PF_SH=1 --setenv DSGB10_PF_WOA_FP8=1 \
   --setenv DSGB10_PF_LEAN_MEM=1 --setenv DSGB10_PF_MISC_V2=1 --setenv DSGB10_PF_QNORM_FUSE=1 --setenv DSGB10_PF_AG_COMP=1 --setenv DSGB10_PF_AG_KVQ=1 --setenv DSGB10_PF_BATCH_CED_A2A=1 \
   --setenv DSGB10_PF_ENGRAM_EARLY_NEXT=1 --setenv DSGB10_PF_SWA_BOUNDARY_AG=1 --setenv DSGB10_PF_SKIP_H4B=1 --setenv DSGB10_PF_ENGRAM_A2A=1 --setenv DSGB10_PF_ENGRAM_DEDUP=1 --setenv DSGB10_PF_CUBLASLT=1 --setenv DSGB10_ENGRAM_RINGS=4 --setenv DSGB10_PF_IDX_PERSIST_SB=1 --setenv DSGB10_PF_IDX_NTHRESH=131072 \
   --setenv DSGB10_PF_ATTN_V32=5 \
@@ -123,7 +123,7 @@ case "$MODE" in
       --spec-gate ratio --spec-row-ms 18.40,21.25,24.15,26.80,29.70,32.90,36.80,40.50 \
       --setenv DSGB10_WIDE_COST=16.0,2.8,92.0,0.55,128,0.55,0.025 --setenv DSGB10_AR_BULK=6,12 \
       --setenv DSGB10_L2PF=pace=225/d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=64,w1=45+0.9,w2=20+0.4,w3=30,w3i=55,w4=35+0.75 \
-      --setenv DSGB10_PF_ATTN32=4 --setenv DSGB10_PF_DENSE_FP4=0 --setenv DSGB10_PF_MOE_FP4=0 \
+      --setenv DSGB10_PF_ATTN32=5 --setenv DSGB10_PF_DENSE_FP4=0 --setenv DSGB10_PF_MOE_FP4=0 \
       --setenv DSGB10_PF_MOE_AT=10 --setenv DSGB10_PF_DECOUPLED_RS=1 --setenv DSGB10_PF_DOWN_HQ_EF=1 --setenv DSGB10_PF_ZERO_ON_CONSUME=1 --setenv DSGB10_PF_PACK_V2=7 --setenv DSGB10_PF_HC_V2=6 --setenv DSGB10_PF_L2_PIN=1 \
       --setenv DSGB10_PF_FP8_SWZ=1 --setenv DSGB10_PF_FP8_TILE=9 --setenv DSGB10_PF_WOA_VAR=11 --setenv DSGB10_PF_UP_V2=8 --setenv DSGB10_PF_UP_P43A=1 --setenv DSGB10_PF_DOWN_V2=3"
     ;;

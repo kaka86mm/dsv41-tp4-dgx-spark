@@ -683,6 +683,20 @@ cmd_start() {
     return
   fi
   mkdir -p "$RUN" "$LOGS" && chmod 700 "$RUN" || die "cannot make $RUN"
+  # When the real engine binary or engine args change, state_kept_check rejects rank0.service.index and
+  # starts with 0 sessions; drop any saved front.table in lockstep so dsfront never forks dead ghost IDs.
+  if [ "$MOCK" = 0 ] && [ -f "$RUN/front.table" ]; then
+    local prev_eargs="" prev_bin_hash="" cur_bin_hash=""
+    if [ -f "$RUN/settings" ]; then
+      prev_eargs=$(source "$RUN/settings" 2>/dev/null; printf '%s' "${EARGS:-}")
+    fi
+    [ -f "$H/bin/$NAME" ] && prev_bin_hash=$(sha256sum "$H/bin/$NAME" 2>/dev/null | awk '{print $1}')
+    [ -f "$BIN" ] && cur_bin_hash=$(sha256sum "$BIN" 2>/dev/null | awk '{print $1}')
+    if [ -n "$prev_bin_hash" ] && [ -n "$cur_bin_hash" ] && { [ "$prev_bin_hash" != "$cur_bin_hash" ] || [ "$prev_eargs" != "$EARGS" ]; }; then
+      log "engine binary or args changed: removing stale front.table (engine will start clean)"
+      rm -f "$RUN/front.table" "$RUN/front.table.new"
+    fi
+  fi
   declare -p ADDR PORT KEY EARGS FARGS NOTE BIN FBIN MIN_AVAIL_GIB YIELD_IDLE_S HOLD_S KEEP_GIB STORE_RAM_GIB SESSION_MARGIN_GIB STORE_MIN_AVAIL_GIB STOP_WAIT_S MOCK > "$RUN/settings"
   rm -f "$RUN/state"
   setsid nohup bash "$SELF" _supervise > /dev/null 2>&1 < /dev/null &

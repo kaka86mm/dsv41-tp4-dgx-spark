@@ -642,6 +642,46 @@ void test_attn_dp64_halfregq() {
   test_attn_dp64_case("R=37 ctx=4096 kmax=128 win_lo=4070", 37, 4096, 128, 112, 4070, false, true, true);
   test_attn_dp64_slots();
   test_attn_dp64_case("R=1 ctx=1024 kmax=512", 1, 1024, 512, 112, 0, false, true, true);
+  // Verify mode=5 auto HalfRegQ dispatch: small R (< nsm/2) routes to attn_p32_v2 bit-exact, large R to HalfRegQ.
+  int dev_id = 0, nsm_dev = 48;
+  CUDA_CHECK(cudaGetDevice(&dev_id));
+  CUDA_CHECK(cudaDeviceGetAttribute(&nsm_dev, cudaDevAttrMultiProcessorCount, dev_id));
+  const int auto_thresh = std::max(1, nsm_dev / 2);
+  for (int R_auto : {std::max(1, std::min(5, auto_thresh - 1)), std::max(64, auto_thresh)}) {
+    const int kmax = 128, ctx = 1024, p0 = ctx - R_auto;
+    Dev<float2> table((size_t)(ctx + 16) * 32);
+    attn::rope_table_build(table.p, ctx + 16, true, 0);
+    std::vector<int> ph(R_auto);
+    for (int r = 0; r < R_auto; ++r) ph[r] = p0 + r;
+    Dev<int> pos(ph.data(), R_auto);
+    Dev<uint16_t> q((size_t)R_auto * 64 * 512);
+    rnd_bf16(q, 3.0f);
+    Dev<uint8_t> wkv((size_t)(R_auto + 127) * 512), wsc((size_t)(R_auto + 127) * 16);
+    Dev<uint8_t> ckv((size_t)(ctx / 2 + 1) * 256), csc((size_t)(ctx / 2 + 1) * 32);
+    rnd_u8(wkv, 0x77, 0); rnd_u8(wsc, 7, 112); rnd_u8(ckv, 0xFF, 0); rnd_u8(csc, 0x1F, 0x10);
+    Dev<float> sink(64); rnd_f32(sink, 2.0f);
+    std::vector<int> th((size_t)R_auto * kmax);
+    for (int r = 0; r < R_auto; ++r)
+      for (int i = 0; i < kmax; ++i) th[(size_t)r * kmax + i] = i;
+    Dev<int> topk(th.data(), th.size());
+    attn::Window win{wkv.p, wsc.p, -1, p0 - 127};
+    attn::Compressed cc{ckv.p, csc.p, ctx / 2 + 1};
+    Dev<uint16_t> out_auto((size_t)R_auto * 64 * 512), out_exp((size_t)R_auto * 64 * 512);
+    {
+      ScopedEnv e5("DSGB10_PF_ATTN32", "5");
+      dsk::sparse_attn_dp32_p(q.p, pos.p, R_auto, table.p, win, cc, topk.p, kmax, sink.p, out_auto.p, 0, 0, 0, nullptr);
+    }
+    {
+      ScopedEnv e_ref("DSGB10_PF_ATTN32", R_auto < auto_thresh ? "2" : "4");
+      dsk::sparse_attn_dp32_p(q.p, pos.p, R_auto, table.p, win, cc, topk.p, kmax, sink.p, out_exp.p, 0, 0, 0, nullptr);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto ha = out_auto.host(), he = out_exp.host();
+    size_t diffs = 0;
+    for (size_t i = 0; i < ha.size(); ++i) if (ha[i] != he[i]) ++diffs;
+    if (diffs) ++g_failures;
+    std::printf("%-44s R=%-3d diffs=%zu %s\n", "attn dp64 mode=5 auto dispatch", R_auto, diffs, diffs ? "FAIL" : "ok");
+  }
 }
 
 // ---- reference cases (gen_attn.py) -------------------------------------------------------------------
