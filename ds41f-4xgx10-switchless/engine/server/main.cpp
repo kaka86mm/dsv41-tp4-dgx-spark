@@ -129,6 +129,7 @@
 #include "common/keepfile.h"
 #include "dspark/dspark.h"
 #include "engram/engram.h"
+#include "kernels/cublaslt_fp8.h"
 #include "model/model.h"
 #include "server/cmd.h"
 #include "server/golden.h"
@@ -584,6 +585,17 @@ Args parse(int argc, char** argv) {
 // What a kept session's state depends on besides the store's layout (state.cu checks that): this
 // binary's bytes, the weights' and the Engram files' paths, sizes and times, and the options that change
 // what a request computes. A start whose id differs from the stop's starts clean (a new build does).
+static void cublaslt_runtime_info(int64_t& avail, int64_t& ver) {
+  const char* e = std::getenv("DSGB10_PF_CUBLASLT");
+  if (e && *e && std::atoi(e) != 0) {
+    avail = dsk::cublaslt_fp8_available() ? 1ll : 0ll;
+    ver = (int64_t)dsk::cublaslt_fp8_version();
+  } else {
+    avail = 0ll;
+    ver = 0ll;
+  }
+}
+
 uint64_t run_id(const Args& a) {
   uint64_t h = keepfile::fnv("dsgb10 kept sessions", 20);
   const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
@@ -610,6 +622,10 @@ uint64_t run_id(const Args& a) {
       "DSGB10_DRAFT_FP4",     "DSGB10_WIDE_OEA",      "DSGB10_PF_DENSE_FP4",  "DSGB10_PF_MOE_FP4",
       "DSGB10_OEA",           "DSGB10_PF_ATTN32",     "DSGB10_PF_MOE_AT_BF16", "DSGB10_PF_MOE_BF16RS",
       "DSGB10_WIDE_BF16RS",   "DSGB10_PF_WOA_FP8",
+      "DSGB10_PF_ENGRAM_EARLY_NEXT", "DSGB10_PF_CUBLASLT", "DSGB10_PF_CUBLASLT_ROWSPLIT",
+      "DSGB10_PF_L2_PIN",
+      "DSGB10_PF_CUBLASLT_TUNE", "DSGB10_CUBLASLT_PATH", "DSGB10_PF_SWA_BOUNDARY_AG",
+      "DSGB10_PF_SKIP_H4B", "DSGB10_PF_ENGRAM_A2A", "DSGB10_PF_ENGRAM_DEDUP",
       "DSGB10_PF_FUSE_STRIPS", "DSGB10_PF_DP_MIN_M",  "DSGB10_PF_ATTN_V32",   "DSGB10_PF_UP_V2",
       "DSGB10_PF_DOWN_V2",    "DSGB10_PF_PACK_V2",    "DSGB10_PF_HC_V2",      "DSGB10_PF_DP_SCHED",
       "DSGB10_PF_AG_COMP",    "DSGB10_PF_AG_KVQ",     "DSGB10_PF_QNORM_FUSE", "DSGB10_PF_MISC_V2",
@@ -624,6 +640,12 @@ uint64_t run_id(const Args& a) {
     const uint8_t has = v ? 1 : 0;
     h = keepfile::fnv(&has, 1, h);
     if (v) h = keepfile::fnv(v, std::strlen(v), h);
+  }
+  {
+    int64_t clt_avail = 0, clt_ver = 0;
+    cublaslt_runtime_info(clt_avail, clt_ver);
+    const int64_t clt[2] = {clt_avail, clt_ver};
+    h = keepfile::fnv(clt, sizeof clt, h);
   }
   {
     std::vector<std::string> loop_env;
@@ -847,6 +869,8 @@ int main(int argc, char** argv) {
   flags_bits = keepfile::fnv(a.mode.data(), a.mode.size(), flags_bits);
   {
     const char* la = std::getenv("DSGB10_LOOP_ADAPTER");
+    int64_t clt_avail = 0, clt_ver = 0;
+    cublaslt_runtime_info(clt_avail, clt_ver);
     const int64_t fv[] = {a.glp_set ? 1ll : 0ll,
                           a.spec ? 1ll : 0ll,
                           a.no_engram ? 1ll : 0ll,
@@ -858,7 +882,9 @@ int main(int argc, char** argv) {
                           a.disk_gib > 0.0 ? 1ll : 0ll,
                           a.keep_gib > 0.0 ? 1ll : 0ll,
                           a.loop ? 1ll : 0ll,
-                          la && *la ? 1ll : 0ll};
+                          la && *la ? 1ll : 0ll,
+                          clt_avail,
+                          clt_ver};
     for (int64_t v : fv) flags_bits = keepfile::fnv(&v, sizeof v, flags_bits);
   }
   const uint64_t mine[4] = {glp_ok ? 1ull : 0ull, m.glp_fingerprint(), env_hash, flags_bits};

@@ -11,8 +11,10 @@ add_library(dsk_kernels STATIC
   prefill_index.cu
   prefill_comp.cu
   prefill_mhc.cu
+  cublaslt_fp8.cu
 )
 target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
+target_link_libraries(dsk_kernels PUBLIC ${CMAKE_DL_LIBS})
 
 add_executable(test_kernels tests/test_kernels.cu)
 target_link_libraries(test_kernels dsk_kernels)

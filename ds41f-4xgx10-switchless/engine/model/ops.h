@@ -230,10 +230,15 @@ void f32_to_bf16(const float* in, bf16* out, int n, cudaStream_t s);
 // Engram. rows: the all-gathered row segments; off [R][24] byte offsets of each cell's 264-byte record.
 // -> xq [R][6144] e4m3, xs [R][192] ue8m0: the dequantised rows' exact act_quant equivalent.
 void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, uint8_t* xs, cudaStream_t s);
+// Deduplicated pack: packs only U unique rows indexed by unique_src[0..U) (each in [0, orig_R)).
+// Bit-identical to engram_pack applied to row unique_src[u].
+void engram_pack_dedup(const uint8_t* rows, const uint32_t* off, const int32_t* unique_src,
+                       int U, uint8_t* xq, uint8_t* xs, cudaStream_t s);
 // This rank's share of the gate: per row the 4 partial dots sum(h * w * key) and key sums of squares
 // over its 1280 columns of each copy, then its 1280 value columns (kEngramPartBytes per row).
 // kv [R][6400] from wkv; w [4][5120] = q_weight * k_weight (fp32).
-void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out, cudaStream_t s);
+void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out,
+                    cudaStream_t s, const int32_t* row_to_unique = nullptr);
 // y = bf16(h + gate * value) from the gathered parts [4][R][kEngramPartBytes]; y may alias x.
 void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s);
 

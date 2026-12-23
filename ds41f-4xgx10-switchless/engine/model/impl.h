@@ -359,14 +359,18 @@ struct Model::Impl {
   void drain() {  // every launched step has finished
     if (n_steps) wait_done(n_steps - 1);
     sync();
+    prefill_on_drain();
   }
 
   // ---- chunks of many rows (prefill.cu) -----------------------------------------------------
+  void prefill_on_drain();
   void prefill_alloc(comm::Ring* ring = nullptr);
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
-  void engram_apply_p(int L, int M, int set);
+  void engram_apply_p(int L, int M, int set, bool allow_dedup = true);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
-                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out, bool fp4_ffn = false);
+                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out, bool fp4_ffn = false,
+                  const bf16* sub_prev = nullptr, const float* post_prev = nullptr, const float* comb_prev = nullptr,
+                  bool discard_sub_prev = false, bool discard_sub = true, bool discard_res = true);
   void index_p(int L, int a, int M);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)

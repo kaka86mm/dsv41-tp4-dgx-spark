@@ -1,5 +1,6 @@
 // The many-row path (prefill.cu): buffers for chunks of up to `cap` rows, made on the first prefill.
 #pragma once
+#include "engram/dedup.h"
 #include "model/impl.h"
 
 namespace model::detail {
@@ -52,6 +53,10 @@ struct PLayer {
   // DP=4 encoder shared expert (DSGB10_PF_SH=1, layers 0..19): overlapped with FFN all-gather
   uint8_t *sh_w1 = nullptr, *sh_s1 = nullptr, *sh_w3 = nullptr, *sh_s3 = nullptr;
   uint8_t *sh_w2 = nullptr, *sh_s2 = nullptr;     // [5120][2304] (L1, K-interleaved), scales
+  // Phase-1 Track 3: cuBLASLt VEC32_UE8M0 swizzled scale buffers (encoder L < 20 only)
+  uint8_t *sqa_swz = nullptr, *skv_swz = nullptr;
+  uint8_t *sqb_swz = nullptr, *sob_all_swz = nullptr;
+  uint8_t *sh_s2_swz = nullptr, *eskv_swz = nullptr;
   // Wave 11D: L3 MXFP4 DP shared expert (PF_DENSE_FP4 bit 8, L=2..19, 488T + saves 0.30 GiB/rank)
   uint8_t *sh_w1_4 = nullptr, *sh_s1_4 = nullptr, *sh_w3_4 = nullptr, *sh_s3_4 = nullptr;
   uint8_t *sh_w2_4 = nullptr, *sh_s2_4 = nullptr;
@@ -69,13 +74,17 @@ struct Prefill {
   bool moe_bf16rs = false;   // DSGB10_PF_MOE_BF16RS=1: bf16 wire in moe_strip_rs / moe_combine_rs
   bool moe_fp4 = false;      // DSGB10_PF_MOE_FP4=1: 488-TFLOPS MXFP4xMXFP4 MoE prefill + half-size MXFP4 agF
   int dense_fp4 = 0;         // DSGB10_PF_DENSE_FP4: 1=wqb, 4=wob (488T MXFP4 prefill dense, L=2..19)
-  bool prof = false;         // DSGB10_PF_PROF=1: per-stage ms breakdown on rank 0
+  bool use_cublaslt = false; // DSGB10_PF_CUBLASLT=1: cuBLASLt VEC32_UE8M0 encoder GEMMs (L < 20)
+  int prof_lvl = 0;          // DSGB10_PF_PROF=N: 0 off, 1 chunk sum, 2 per-layer breakdown on rank 0
+  bool skip_h4b_active = false;  // DSGB10_PF_SKIP_H4B: deferred mHC boundary between attention and FFN
   enum ProfStage {
     kPrWqa, kPrAgAttn, kPrQproj, kPrKv, kPrIdx, kPrAttn, kPrWoa, kPrWob, kPrAttnBnd,
     kPrRouter, kPrAgFfn, kPrMoeUp, kPrMoeDownRs, kPrFfnBnd, kPrCount
   };
   double prof_ms[kPrCount]{};
+  double eng_ms = 0.0, eng_layer_ms = 0.0;
   cudaEvent_t ev_pr[kPrCount + 1]{};
+  cudaEvent_t ev_eng[2]{};
   int rq = 0, r0 = 0, n = 0;  // the chunk in progress: rows per rank, this rank's first row and count
   int ag_slices = 1;          // Wave 4A: slice-major bndA->agF slices in flight for current layer (1, 2, or 4)
   int a_cur = 0;              // vision: the chunk's (or the replay's) first position
@@ -92,6 +101,7 @@ struct Prefill {
   uint8_t *yq, *ys, *yq4 = nullptr, *ys4 = nullptr, *qq, *qs, *oq, *os, *gath;
   uint8_t *oqa, *osa;  // every rank's wo_a output (act_quant) for this rank's rows: [rank][Q][2048], scales
   uint8_t *lin_kv, *lin_sc;  // one layer's window: up to 127 positions before the chunk, then the chunk
+  uint8_t *lin_kv_bnd = nullptr, *lin_sc_bnd = nullptr;  // DSGB10_PF_SWA_BOUNDARY_AG staging (256 rows/rank)
   int *tok, *pos, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;
   // Wave 7B-1 / 10C: packed multi-session prefill metadata (< 360 KB total)
   int *seg_base = nullptr, *seg_len = nullptr, *slot_d = nullptr, *acc_pos_d = nullptr, *acc_slot_d = nullptr;
@@ -120,10 +130,18 @@ struct Prefill {
   uint32_t* e_off[2][2];
   uint64_t *e_done, *e_wait;  // pinned [set][layer]: the store's completion flags, the seqs to wait for
   size_t e_seg[2][2] = {};
+  bool e_a2a[2][2] = {};  // DSGB10_PF_ENGRAM_A2A: set/e built as 264B sparse all-to-all buckets
+  int32_t *e_uniq_src_h = nullptr, *e_row2uniq_h = nullptr;  // pinned [Q] dedup plan staging
+  int32_t *e_uniq_src_d = nullptr, *e_row2uniq_d = nullptr;  // device [Q] dedup plan
+  engram::DedupPlan e_dedup_plan;
+  bool e_dedup_valid = false;
+  int e_dedup_a = -1, e_dedup_n = 0;
   int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
   int e_unit[2] = {-1, -1};                    // the unit / history generation the lookups were made for
   uint64_t e_gen[2] = {0, 0};
   int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
+  int e_gpu_set = -1;  // the Engram set in use by an undrained GPU prefill/prefill_batch stream (-1: drained)
+  int e_recent = 1;    // the Engram set most recently targeted by prefill_engram or consumed by prefill
   std::vector<uint32_t> ids[2];
   PLayer pl[kLayers];
 };

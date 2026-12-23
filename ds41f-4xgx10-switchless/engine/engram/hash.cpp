@@ -1,4 +1,5 @@
 // Engram hashing, a port of ref/inference/engram.py's NgramHashState.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -108,10 +109,13 @@ Split Split::of(const HashMap& m) {
 }
 
 void CellMap::build(const Split& s, int layer, const uint32_t* ids, int n) {
+  if (n < 0) die("engram: build: negative n %d", n);
   n_pos = n;
+  a2a_q = 0;
   owner.resize(size_t(n) * kCols);
   index.resize(size_t(n) * kCols);
   std::memset(count, 0, sizeof(count));
+  std::memset(count_a2a, 0, sizeof(count_a2a));
   for (int p = 0; p < n; p++)
     for (int c = 0; c < kCols; c++) {
       const int o = s.owner(layer, ids[(size_t(p) * kLayers + layer) * kCols + c]);
@@ -127,9 +131,60 @@ size_t CellMap::seg_bytes() const {
 }
 
 void CellMap::offsets(uint32_t* out) const {
+  if (a2a_q > 0) die("engram: offsets() called on A2A CellMap");
   const size_t seg = seg_bytes();
   if (seg * kWorld > 0xffffffffu) die("engram: %d positions do not fit 32-bit offsets", n_pos);
   for (size_t i = 0; i < size_t(n_pos) * kCols; i++) out[i] = uint32_t(owner[i] * seg + size_t(index[i]) * kRowBytes);
+}
+
+void CellMap::build_a2a(const Split& s, int layer, const uint32_t* ids, int n, int Q) {
+  if (Q <= 0) die("engram: build_a2a requires Q > 0 (got %d)", Q);
+  if (n < 0) die("engram: build_a2a: negative n %d", n);
+  n_pos = n;
+  a2a_q = Q;
+  owner.resize(size_t(n) * kCols);
+  index.resize(size_t(n) * kCols);
+  std::memset(count, 0, sizeof(count));
+  std::memset(count_a2a, 0, sizeof(count_a2a));
+  for (int p = 0; p < n; p++) {
+    int d = p / Q;
+    if (d >= kWorld) d = kWorld - 1;
+    for (int c = 0; c < kCols; c++) {
+      const int o = s.owner(layer, ids[(size_t(p) * kLayers + layer) * kCols + c]);
+      owner[size_t(p) * kCols + c] = uint8_t(o);
+      index[size_t(p) * kCols + c] = count_a2a[o][d]++;
+      count[o]++;
+    }
+  }
+}
+
+size_t CellMap::a2a_slot_bytes() const {
+  if (a2a_q <= 0) die("engram: a2a_slot_bytes requires build_a2a");
+  uint32_t most = 0;
+  for (int o = 0; o < kWorld; o++)
+    for (int d = 0; d < kWorld; d++) most = std::max(most, count_a2a[o][d]);
+  const size_t b = (size_t(most) * kRowBytes + 15) & ~size_t(15);
+  return b ? b : size_t(16);
+}
+
+void CellMap::offsets_a2a(int dst_rank, int r0, int n, uint32_t* out) const {
+  if (a2a_q <= 0) die("engram: offsets_a2a requires build_a2a");
+  const size_t slot = a2a_slot_bytes();
+  if (slot * kWorld > 0xffffffffu) die("engram: %d positions do not fit 32-bit offsets", n_pos);
+  if (dst_rank < 0 || dst_rank >= kWorld) die("engram: offsets_a2a: bad dst_rank %d", dst_rank);
+  if (r0 < 0 || n < 0 || int64_t(r0) + n > n_pos) die("engram: offsets_a2a: bad range [%d, %d) of %d", r0, r0 + n, n_pos);
+  for (int p = r0; p < r0 + n; p++) {
+    const int d = std::min(p / a2a_q, kWorld - 1);
+    if (d != dst_rank)
+      die("engram: offsets_a2a: position %d maps to dst_rank %d, not %d", p, d, dst_rank);
+  }
+  for (int lp = 0; lp < n; lp++) {
+    const int p = r0 + lp;
+    for (int c = 0; c < kCols; c++) {
+      const size_t gi = size_t(p) * kCols + c;
+      out[size_t(lp) * kCols + c] = uint32_t(size_t(owner[gi]) * slot + size_t(index[gi]) * kRowBytes);
+    }
+  }
 }
 
 }  // namespace engram

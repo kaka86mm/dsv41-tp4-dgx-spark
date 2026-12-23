@@ -228,6 +228,40 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
       for (int j = 0; j < 4; ++j)
         unpack8(*reinterpret_cast<const uint4*>(s0 + kSubBytes + (er * 4 + j) * (kBCols * 2) + ec * 16), y[j]);
       if constexpr (POST) {  // y[j] = bf16(post[j] sub + (((c0j x0 + c1j x1) + c2j x2) + c3j x3)), attn::hc_post
+        if (a.sub_prev != nullptr) {
+          // Phase-1 skip_h4b: recompute previous boundary's stream mid = hc_post(sub_prev, res, post_prev, comb_prev)
+          // exactly into y (y holds this boundary's res copies), then apply this boundary's hc_post to mid.
+          float pp[4], cp[16], spf[8];
+          if (er < nr) {
+            const int r = r0 + er;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) pp[j] = a.post_prev[r * 4 + j];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) cp[i] = a.comb_prev[r * 16 + i];
+            unpack8(*reinterpret_cast<const uint4*>(a.sub_prev + (size_t)r * kDim + cb * kBCols + ec * 8), spf);
+          } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) pp[j] = 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) cp[i] = 0.f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) spf[e] = 0.f;
+          }
+          __syncwarp();
+          if (er < nr && ec == 0 && a.discard_sub_prev)
+            discard_l2_128(a.sub_prev + (size_t)(r0 + er) * kDim + cb * kBCols);
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const float x0 = y[0][e], x1 = y[1][e], x2 = y[2][e], x3 = y[3][e];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              float v = __fadd_rn(__fmul_rn(cp[0 * 4 + j], x0), __fmul_rn(cp[1 * 4 + j], x1));
+              v = __fadd_rn(v, __fmul_rn(cp[2 * 4 + j], x2));
+              v = __fadd_rn(v, __fmul_rn(cp[3 * 4 + j], x3));
+              y[j][e] = attn::bfround(__fadd_rn(__fmul_rn(pp[j], spf[e]), v));
+            }
+          }
+        }
         float sf[8];
         unpack8(*reinterpret_cast<const uint4*>(s0 + er * (kBCols * 2) + ec * 16), sf);
 #pragma unroll
@@ -557,6 +591,36 @@ __global__ void __launch_bounds__(kSThreads) hc_bsplit_kernel(HcBoundary a, int 
 #pragma unroll
         for (int i = 0; i < 4; ++i) unpack8(*reinterpret_cast<const uint4*>(s0 + kSubB + (rr * 4 + i) * (kSHalf * 2) + ec * 16), xs[i]);
         unpack8(*reinterpret_cast<const uint4*>(s0 + rr * (kSHalf * 2) + ec * 16), sf);
+        if (a.sub_prev != nullptr) {
+          // Phase-1 skip_h4b: xs <- mid = hc_post(sub_prev, res, post_prev, comb_prev), in place (xs copies res).
+          float pp[4], cp[16], spf[8];
+          if (rr < nr) {
+            const int r = r0 + rr;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) pp[i] = a.post_prev[r * 4 + i];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) cp[i] = a.comb_prev[r * 16 + i];
+            unpack8(*reinterpret_cast<const uint4*>(a.sub_prev + (size_t)r * kDim + cb * kBCols + c0 + ec * 8), spf);
+          } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) pp[i] = 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) cp[i] = 0.f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) spf[e] = 0.f;
+          }
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const float x0 = xs[0][e], x1 = xs[1][e], x2 = xs[2][e], x3 = xs[3][e];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              float v = __fadd_rn(__fmul_rn(cp[0 * 4 + i], x0), __fmul_rn(cp[1 * 4 + i], x1));
+              v = __fadd_rn(v, __fmul_rn(cp[2 * 4 + i], x2));
+              v = __fadd_rn(v, __fmul_rn(cp[3 * 4 + i], x3));
+              xs[i][e] = attn::bfround(__fadd_rn(__fmul_rn(pp[i], spf[e]), v));
+            }
+          }
+        }
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
           float v = __fadd_rn(__fmul_rn(m[8 + j], xs[0][e]), __fmul_rn(m[12 + j], xs[1][e]));
@@ -852,6 +916,8 @@ struct SmemR4 {
   float rsx[4];                          // 16 B
   float sx_red[4][2][4];                 // 128 B
   float ssy_red[4][2];                   // 32 B
+  uint8_t stage_sp[2][4 * kBCols * 2];   // 1,024 B: adjacent sublayer output for skip_h4b
+  float mix_prev[4][20];                 // 320 B: previous post (4) + comb (16) for skip_h4b
 };
 static_assert(sizeof(SmemR4) <= 50688, "SmemR4 fits 2 CTAs/SM on SM121");
 static_assert(sizeof(float) * 8 * 4 * 24 <= sizeof(SmemR4::stage), "red aliases stage");
@@ -867,7 +933,7 @@ __device__ __forceinline__ uint2 pack4(const float (&v)[4]) {
                     (__float_as_uint(v[2]) >> 16) | (__float_as_uint(v[3]) & 0xffff0000u));
 }
 
-template <bool POST, int NP, bool WRITE_X>
+template <bool POST, int NP, bool WRITE_X, bool SKIP_H4B = false>
 __global__ void __launch_bounds__(kBThreads, 2) hc_boundary_r4_smem(HcBoundary a, int rows) {
   constexpr int kBRows = 4, kSubB = kBRows * kBCols * 2;
   extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -882,6 +948,14 @@ __global__ void __launch_bounds__(kBThreads, 2) hc_boundary_r4_smem(HcBoundary a
     if (rr < nr) v = k < 4 ? a.pre[r * 4 + k] : !POST ? 0.f : k < 8 ? a.post[r * 4 + k - 4] : a.comb[r * 16 + k - 8];
     sm.mix[rr][k] = v;
   }
+  if constexpr (SKIP_H4B) {
+    if (tid < kBRows * 20) {
+      const int rr = tid / 20, k = tid % 20, r = r0 + rr;
+      float v = 0.f;
+      if (rr < nr) v = k < 4 ? a.post_prev[r * 4 + k] : a.comb_prev[r * 16 + (k - 4)];
+      sm.mix_prev[rr][k] = v;
+    }
+  }
   const uint64_t pol_stream = policy_evict_first();
   auto load = [&](int cb, int st) {
     uint8_t* s0 = sm.stage[st];
@@ -892,6 +966,10 @@ __global__ void __launch_bounds__(kBThreads, 2) hc_boundary_r4_smem(HcBoundary a
         const int rr = i >> 3, c = i & 7;
         const bool ok = rr < nr;
         pa::cp16(s0 + rr * 128 + c * 16, a.sub + (size_t)(ok ? r0 + rr : 0) * kDim + cb * kBCols + c * 8, ok);
+        if constexpr (POST && SKIP_H4B) {
+          pa::cp16(sm.stage_sp[st] + rr * 128 + c * 16,
+                   a.sub_prev + (size_t)(ok ? r0 + rr : 0) * kDim + cb * kBCols + c * 8, ok);
+        }
       } else {
         const int i2 = i - kSubC, rr = i2 >> 5, j = (i2 >> 3) & 3, c = i2 & 7;
         const bool ok = rr < nr;
@@ -937,6 +1015,22 @@ __global__ void __launch_bounds__(kBThreads, 2) hc_boundary_r4_smem(HcBoundary a
 #pragma unroll
       for (int j = 0; j < 4; ++j)
         unpack4(*reinterpret_cast<const uint2*>(s0 + kSubB + (er * 4 + j) * 128 + col16 * 8), y[j]);
+      if constexpr (POST && SKIP_H4B) {
+        const float* mp = sm.mix_prev[er];
+        float spf[4];
+        unpack4(*reinterpret_cast<const uint2*>(sm.stage_sp[cb & 1] + er * 128 + col16 * 8), spf);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float x0 = y[0][e], x1 = y[1][e], x2 = y[2][e], x3 = y[3][e];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float v = __fadd_rn(__fmul_rn(mp[4 + j], x0), __fmul_rn(mp[8 + j], x1));
+            v = __fadd_rn(v, __fmul_rn(mp[12 + j], x2));
+            v = __fadd_rn(v, __fmul_rn(mp[16 + j], x3));
+            y[j][e] = attn::bfround(__fadd_rn(__fmul_rn(mp[j], spf[e]), v));
+          }
+        }
+      }
       if constexpr (POST) {
         float sf[4];
         unpack4(*reinterpret_cast<const uint2*>(s0 + er * 128 + col16 * 8), sf);
@@ -986,6 +1080,10 @@ __global__ void __launch_bounds__(kBThreads, 2) hc_boundary_r4_smem(HcBoundary a
       const int d_id = tid - 64;
       if constexpr (POST) {
         if (a.discard_sub && d_id < nr) discard_l2_128(a.sub + (size_t)(r0 + d_id) * kDim + cb * kBCols);
+      }
+      if constexpr (POST && SKIP_H4B) {
+        if (a.discard_sub_prev && d_id < nr)
+          discard_l2_128(a.sub_prev + (size_t)(r0 + d_id) * kDim + cb * kBCols);
       }
       if (a.discard_res && d_id < nr * 4) {
         const int rr = d_id >> 2, j = d_id & 3;
@@ -1167,13 +1265,24 @@ __global__ void __launch_bounds__(kBThreads, 2) hc_boundary_r4_smem(HcBoundary a
 template <int NP, bool WRITE_X>
 void launch_r4_smem_np(const HcBoundary& a, int rows, cudaStream_t s) {
   const size_t smem = sizeof(SmemR4);
+  const dim3 grid((rows + 3) / 4);
+  if (a.sub && a.sub_prev) {
+    static bool attr_skip = false;
+    if (!attr_skip) {
+      CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_r4_smem<true, NP, WRITE_X, true>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+      attr_skip = true;
+    }
+    hc_boundary_r4_smem<true, NP, WRITE_X, true><<<grid, kBThreads, smem, s>>>(a, rows);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   static bool attr = false;
   if (!attr) {
     CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_r4_smem<true, NP, WRITE_X>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_r4_smem<false, NP, WRITE_X>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     attr = true;
   }
-  const dim3 grid((rows + 3) / 4);
   if (a.sub) hc_boundary_r4_smem<true, NP, WRITE_X><<<grid, kBThreads, smem, s>>>(a, rows);
   else hc_boundary_r4_smem<false, NP, WRITE_X><<<grid, kBThreads, smem, s>>>(a, rows);
   CUDA_CHECK(cudaGetLastError());
@@ -1237,13 +1346,14 @@ struct BSmemV5 {
   float sx[R][4][kEPerRow][8];          // 8,192 B (frees 32 regs/thread -> enables 2 CTAs/SM!)
   float red[8][16][24];                 // 12,288 B
   float mix[R][24];                     // 768 B
+  float mix_prev[R][20];                // 640 B (skip_h4b: previous post + comb)
   float raw[R][25];                     // 800 B
   float rsx[R];                         // 32 B
   int tile_idx;
 };
 static_assert(sizeof(BSmemV5) <= 49152, "BSmemV5 must fit 2 CTAs/SM on GB10");
 
-template <bool POST>
+template <bool POST, bool SKIP_H4B = false>
 __global__ void __launch_bounds__(kBThreads, 2)
 hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restrict__ x_tmp, int* __restrict__ ctr) {
   constexpr int R = BSmemV5::R;
@@ -1287,6 +1397,14 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
       if (rr < nr) v = k < 4 ? a.pre[r * 4 + k] : !POST ? 0.f : k < 8 ? a.post[r * 4 + k - 4] : a.comb[r * 16 + k - 8];
       sm.mix[rr][k] = v;
     }
+    if constexpr (SKIP_H4B) {
+      for (int i = tid; i < R * 20; i += kBThreads) {
+        const int rr = i / 20, k = i % 20, r = r0 + rr;
+        float v = 0.f;
+        if (rr < nr) v = k < 4 ? a.post_prev[r * 4 + k] : a.comb_prev[r * 16 + (k - 4)];
+        sm.mix_prev[rr][k] = v;
+      }
+    }
     if (a.norm_w) {
       uint4* sx4 = reinterpret_cast<uint4*>(sm.sx);
 #pragma unroll
@@ -1296,18 +1414,26 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
     const size_t gr = (size_t)(wrow ? r0 + warp : 0);
     const uint16_t* const res_p = a.res + gr * kHcDim + cj * kDim + ec * 8;
     const uint16_t* const sub_p = POST ? (a.sub + gr * kDim + ec * 8) : nullptr;
+    const uint16_t* sp_p = nullptr;
+    if constexpr (SKIP_H4B) sp_p = a.sub_prev + gr * kDim + ec * 8;
 
     uint4 r_st[kS];
     uint4 s_st[kS];
-    auto load_slot = [&](int cb, uint4& rd, uint4& sd) {
+    uint4 sp_st[kS] = {};
+    auto load_slot = [&](int cb, uint4& rd, uint4& sd, uint4& spd) {
       if (wrow) {
         rd = ld16_ef(res_p + cb * kBCols);
         if constexpr (POST) {
           if (cj == 0) sd = ld16_ef(sub_p + cb * kBCols);
         }
+        if constexpr (SKIP_H4B) {
+          if (cj == 0) spd = ld16_ef(sp_p + cb * kBCols);
+          else spd = make_uint4(0, 0, 0, 0);
+        }
       } else {
         rd = make_uint4(0, 0, 0, 0);
         if constexpr (POST) sd = make_uint4(0, 0, 0, 0);
+        if constexpr (SKIP_H4B) spd = make_uint4(0, 0, 0, 0);
       }
     };
 
@@ -1319,7 +1445,7 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
     };
 
 #pragma unroll
-    for (int s = 0; s < kS; ++s) load_slot(s, r_st[s], s_st[s]);
+    for (int s = 0; s < kS; ++s) load_slot(s, r_st[s], s_st[s], sp_st[s]);
     if (proj) fn_load_range(0, 0, kFnU4);
     __syncthreads();
 
@@ -1342,15 +1468,41 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
           uint4 ypk;
           if constexpr (POST) {
             const float pj_m = m[4 + cj], c0 = m[8 + cj], c1 = m[12 + cj], c2 = m[16 + cj], c3 = m[20 + cj];
+            float spj = 0.f, sc0 = 0.f, sc1 = 0.f, sc2 = 0.f, sc3 = 0.f;
+            if constexpr (SKIP_H4B) {
+              const float* mp = sm.mix_prev[warp];
+              spj = mp[cj];
+              sc0 = mp[4 + cj];
+              sc1 = mp[8 + cj];
+              sc2 = mp[12 + cj];
+              sc3 = mp[16 + cj];
+            }
             uint32_t yw[4];
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-              const uint32_t rw = pa::word_of(r_st[st], w);
-              const uint32_t w0 = __shfl_sync(0xffffffffu, rw, ec);
-              const uint32_t w1 = __shfl_sync(0xffffffffu, rw, 8 + ec);
-              const uint32_t w2 = __shfl_sync(0xffffffffu, rw, 16 + ec);
-              const uint32_t w3 = __shfl_sync(0xffffffffu, rw, 24 + ec);
+              uint32_t w0 = __shfl_sync(0xffffffffu, pa::word_of(r_st[st], w), ec);
+              uint32_t w1 = __shfl_sync(0xffffffffu, pa::word_of(r_st[st], w), 8 + ec);
+              uint32_t w2 = __shfl_sync(0xffffffffu, pa::word_of(r_st[st], w), 16 + ec);
+              uint32_t w3 = __shfl_sync(0xffffffffu, pa::word_of(r_st[st], w), 24 + ec);
               const uint32_t sw = __shfl_sync(0xffffffffu, pa::word_of(s_st[st], w), ec);
+              if constexpr (SKIP_H4B) {
+                // Phase-1 skip_h4b: mid = bf16(post_prev * sub_prev + comb_prev . res), exact FP32 ops + bfround.
+                const uint32_t spw = __shfl_sync(0xffffffffu, pa::word_of(sp_st[st], w), ec);
+                float mv0 = __fadd_rn(__fmul_rn(sc0, __uint_as_float(w0 << 16)), __fmul_rn(sc1, __uint_as_float(w1 << 16)));
+                mv0 = __fadd_rn(mv0, __fmul_rn(sc2, __uint_as_float(w2 << 16)));
+                mv0 = __fadd_rn(mv0, __fmul_rn(sc3, __uint_as_float(w3 << 16)));
+                const float mid0 = attn::bfround(__fadd_rn(__fmul_rn(spj, __uint_as_float(spw << 16)), mv0));
+                float mv1 = __fadd_rn(__fmul_rn(sc0, __uint_as_float(w0 & 0xffff0000u)),
+                                      __fmul_rn(sc1, __uint_as_float(w1 & 0xffff0000u)));
+                mv1 = __fadd_rn(mv1, __fmul_rn(sc2, __uint_as_float(w2 & 0xffff0000u)));
+                mv1 = __fadd_rn(mv1, __fmul_rn(sc3, __uint_as_float(w3 & 0xffff0000u)));
+                const float mid1 = attn::bfround(__fadd_rn(__fmul_rn(spj, __uint_as_float(spw & 0xffff0000u)), mv1));
+                const uint32_t mw = (__float_as_uint(mid0) >> 16) | (__float_as_uint(mid1) & 0xffff0000u);
+                w0 = __shfl_sync(0xffffffffu, mw, ec);
+                w1 = __shfl_sync(0xffffffffu, mw, 8 + ec);
+                w2 = __shfl_sync(0xffffffffu, mw, 16 + ec);
+                w3 = __shfl_sync(0xffffffffu, mw, 24 + ec);
+              }
               float v0 = __fadd_rn(__fmul_rn(c0, __uint_as_float(w0 << 16)), __fmul_rn(c1, __uint_as_float(w1 << 16)));
               v0 = __fadd_rn(v0, __fmul_rn(c2, __uint_as_float(w2 << 16)));
               v0 = __fadd_rn(v0, __fmul_rn(c3, __uint_as_float(w3 << 16)));
@@ -1423,7 +1575,7 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
         }
 
         // Refill register slot st with block cb + kS directly (zero shift MOVs, overlaps with MMA!)
-        if (cb + kS < kNBlk) load_slot(cb + kS, r_st[st], s_st[st]);
+        if (cb + kS < kNBlk) load_slot(cb + kS, r_st[st], s_st[st], sp_st[st]);
 
         if (!proj) continue;
         // SINGLE __syncthreads() per cb (double-buffered ytile[2] eliminates the post-MMA barrier!)
@@ -1661,7 +1813,9 @@ void launch_boundary_v5(const HcBoundary& a, int rows, cudaStream_t s) {
   const int waves_sm = (min_tiles + kV2SMs - 1) / kV2SMs;
   const int total_tiles = rows < kV2SMs ? rows : waves_sm * kV2SMs;
   const int grid_x = total_tiles < kMaxCtas ? total_tiles : kMaxCtas;
-  if (a.sub)
+  if (a.sub && a.sub_prev)
+    hc_boundary_v5_kernel<true, true><<<grid_x, kBThreads, smem, s>>>(a, rows, total_tiles, st.x_tmp, st.ctr);
+  else if (a.sub)
     hc_boundary_v5_kernel<true><<<grid_x, kBThreads, smem, s>>>(a, rows, total_tiles, st.x_tmp, st.ctr);
   else
     hc_boundary_v5_kernel<false><<<grid_x, kBThreads, smem, s>>>(a, rows, total_tiles, st.x_tmp, st.ctr);
@@ -1718,8 +1872,11 @@ void hc_boundary_split(int max_rows, int rows_per_cta) {
 
 void hc_boundary_tuning(int rows_per_cta, int prefetch_blocks) { g_hc_rows = rows_per_cta, g_hc_pf = prefetch_blocks; }
 
-void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s) {
+void hc_boundary_p(const HcBoundary& a_in, int rows, cudaStream_t s) {
+  HcBoundary a = a_in;
+  if (a.y && a.y == a.res) a.discard_res = false;  // in-place y == res: never discard the lines we write
   if (rows < 1 || !a.res || !a.pre || (!a.x_out && a.norm_w) || (a.sub && (!a.post || !a.comb)) ||
+      (a.sub_prev && (!a.sub || !a.post_prev || !a.comb_prev)) ||
       (a.fn_parts && (!a.scale || !a.base || !a.pre_out || !a.post_out || !a.comb_out)) || ((a.xq || a.xq4) && !a.norm_w))
     die("hc_boundary_p: bad arguments (rows %d)", rows);
   if (g_split_max > 0 && rows <= g_split_max) {  // the split kernel: rows per CTA by the chunk's rows
