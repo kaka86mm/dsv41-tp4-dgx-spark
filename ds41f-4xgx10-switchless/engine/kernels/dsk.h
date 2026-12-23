@@ -407,6 +407,8 @@ void prefill_tuning(const PrefillTuning& t);
 void prefill_wide_opt_override(int mode);
 // Test-only runtime override of DSGB10_PF_DOWN_HQ_EF (-1: read the env/default, >= 0: force value).
 void prefill_down_hq_ef_override(int v);
+// Test-only runtime override of DSGB10_PF_UP_P43A and DSGB10_PF_T128_ORD (-1: read the env/default).
+void prefill_up_p43a_override(int p43a, int t128_ord);
 // DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M] (unset or empty: today's kernels). hc: the split mHC boundary
 // (hc_boundary_split) for chunks of up to ROWS rows a rank (default 344); gate / sh / small (= both): the small tiles
 // for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096).
