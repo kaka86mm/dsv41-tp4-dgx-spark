@@ -118,7 +118,7 @@ struct Prefill {
   uint8_t* ymoe_strip[2]{};   // ping-pong L2-resident strip buffers [M4][kDim/moe_at] (fp32 or bf16)
   uint64_t* rs_sbase = nullptr;       // Wave 2: 8-byte device seq base for decoupled single-strip RS
   size_t ymoe_strip_alloc_bytes = 0;  // total bytes allocated in ymoe_strip[0] (2 * max strip_bytes)
-  bool ymoe_strip_dirty = false;      // true after discard.global.L2 on ymoe_strip[0]; must memset before reuse
+  size_t ymoe_strip_dirty_bytes = 0;  // bytes dirtied after discard.global.L2 on ymoe_strip[0]; memset before reuse
   size_t l2_pin_limit_active = 0;     // active chunk-scoped cudaLimitPersistingL2CacheSize (mode 5)
   uint8_t *shq_dp = nullptr, *shs_dp = nullptr;  // dp_sh intermediate [Q][2304], scales
   bf16* sh_sub = nullptr;                        // dp_sh output [Q][5120]

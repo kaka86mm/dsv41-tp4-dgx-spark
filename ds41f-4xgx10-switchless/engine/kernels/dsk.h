@@ -409,6 +409,8 @@ void prefill_wide_opt_override(int mode);
 void prefill_down_hq_ef_override(int v);
 // Test-only runtime override of DSGB10_PF_UP_P43A and DSGB10_PF_T128_ORD (-1: read the env/default).
 void prefill_up_p43a_override(int p43a, int t128_ord);
+// Test-only runtime override of DSGB10_PF_UP_PIPE_MIN_M (-1: read the env/default; clamped to >= 1024).
+void prefill_up_pipe_min_m_override(int min_m);
 // DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M] (unset or empty: today's kernels). hc: the split mHC boundary
 // (hc_boundary_split) for chunks of up to ROWS rows a rank (default 344); gate / sh / small (= both): the small tiles
 // for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096).
@@ -447,6 +449,9 @@ void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, boo
 // Wave 2: decoupled single-strip MoE RS. copy_post copies the bf16 L2-hot strip to the ring
 // (zeroing it when !discard_l2, else discarding its dead L2 lines) and publishes all pieces;
 // rs_reduce waits, sums the four ranks in rank order + optional sh_sub, rounds to bf16 into out.
+// Both kernels require a constant cols (so the piece count npieces is the same across strips
+// 0..ng-1), and callers must ensure rs_reduce(c - 1) has completed before copy_post(c) when
+// npieces == 2 (the ring slots of adjacent strips overlap).
 void moe_strip_copy_post(const comm::DevChannel& ch, void* y_strip, int M, int rq, int cols,
                          int strip_idx, uint64_t* s_base_dev, bool discard_l2, cudaStream_t st,
                          int blocks = 48);

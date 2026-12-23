@@ -46,6 +46,7 @@ int g_test_swz = -1, g_test_tile = -1, g_test_woa = -1, g_test_up_v2 = -1, g_tes
 int g_test_wide_opt = -1;
 int g_test_down_hq_ef = -1;
 int g_test_up_p43a = -1, g_test_t128_ord = -1;
+int g_up_pipe_min_m_ovr = -1;
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 
@@ -87,12 +88,16 @@ __device__ __forceinline__ uint64_t l2_policy(int pri) {
 // With H the access carries the policy; without, it is the plain instruction (no cache-hint operand).
 template <bool H>
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, bool pred, uint64_t pol) {
-  if constexpr (H)
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 5))
+  if constexpr (H) {
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" ::"r"(dst), "l"(src),
                  "r"(pred ? 16 : 0), "l"(pol)
                  : "memory");
-  else
-    cp_async16(dst, src, pred);
+    return;
+  }
+#endif
+  (void)pol;
+  cp_async16(dst, src, pred);
 }
 template <bool H>
 __device__ __forceinline__ void cp_async8(uint32_t dst, const void* src, bool pred, uint64_t pol) {
@@ -3570,7 +3575,7 @@ struct PipeJobV8 {
 
 struct alignas(128) SmemUpV8Pipe {
   struct Stage {
-    uint4 a[96 * 4];    // 6 KiB: [96][64 B], swizzled 16B chunks: c ^ ((r >> 1) & 3)
+    uint4 a[96 * 4];    // 6 KiB: [96][64 B], swizzled 16B chunks: c ^ (((r >> 1) & 1) << 1)
     uint4 b1[12 * 32];  // 6 KiB: [12 nq][32 lanes] pre-tiled L3 w1
     uint4 b3[12 * 32];  // 6 KiB: [12 nq][32 lanes] pre-tiled L3 w3
   } st[4];              // 72 KiB
@@ -3617,7 +3622,7 @@ k_moe_up_v8_pipe(MoePArgs a, const int4* __restrict__ up_work, const int* __rest
     const int lane = tid & 31;
     if (tid >= 480) {
       // Role 1: scout warp.
-      const uint64_t pol_ef = l2_policy(1);
+      const uint64_t pol_ef = l2_policy(a.l2 == 8 ? 0 : 1);
       uint32_t runs = 0;
       for (uint32_t jn = 0;; ++jn) {
         const uint32_t s = jn & 1u;
@@ -3680,7 +3685,7 @@ k_moe_up_v8_pipe(MoePArgs a, const int4* __restrict__ up_work, const int* __rest
           if (x_pf) {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
-              if (jflags & kPipeKeepX) prefetch_l2_el(x_pf + w * 512 + l * 128);
+              if ((jflags & kPipeKeepX) && a.l2 != 8) prefetch_l2_el(x_pf + w * 512 + l * 128);
               else prefetch_l2(x_pf + w * 512 + l * 128);
             }
           }
@@ -3688,7 +3693,7 @@ k_moe_up_v8_pipe(MoePArgs a, const int4* __restrict__ up_work, const int* __rest
 #pragma unroll
             for (int i = 0; i < 12; ++i) {
               const size_t off = (size_t)e * kW13P + ((size_t)(nq0 + i) * kP1P + 8 * w) * 512 + lane * 128;
-              if (jflags & kPipeKeepW) {
+              if ((jflags & kPipeKeepW) && a.l2 != 8) {
                 prefetch_l2_el(a.w.w1 + off);
                 prefetch_l2_el(a.w.w3 + off);
               } else {
@@ -3728,7 +3733,6 @@ k_moe_up_v8_pipe(MoePArgs a, const int4* __restrict__ up_work, const int* __rest
     }
     // Role 2: 3 loader warps (2-in-flight state machine).
     const int first = (tid - 384) >> 5;
-    const uint64_t pol_ef = l2_policy(1), pol_el = l2_policy(2), pol_norm = l2_policy(0);
     uint32_t gi = (uint32_t)first, ga = (uint32_t)first, jn = 0, run = ~0u;
     int ks = first;
     bool fresh = true, drained = false;
@@ -3765,8 +3769,10 @@ k_moe_up_v8_pipe(MoePArgs a, const int4* __restrict__ up_work, const int* __rest
         auto& stage = sm.st[st];
         uint64_t pol_w = 0, pol_x = 0;
         if constexpr (H) {
-          pol_w = (a.l2 & 1) ? ((j.flags & kPipeKeepW) ? pol_el : pol_ef) : pol_norm;
-          pol_x = (a.l2 & 4) ? ((j.flags & kPipeKeepX) ? pol_el : pol_ef) : pol_norm;
+          const int pw = (a.l2 & 1) ? ((j.flags & kPipeKeepW) ? 2 : 1) : 0;
+          const int px = (a.l2 & 4) ? ((j.flags & kPipeKeepX) ? 2 : 1) : 0;
+          pol_w = l2_policy(pw);
+          pol_x = l2_policy(px);
         }
 #pragma unroll
         for (int i = 0; i < 12; ++i) {
@@ -3839,7 +3845,7 @@ k_moe_up_v8_pipe(MoePArgs a, const int4* __restrict__ up_work, const int* __rest
   const int wm = (warp_id / 6) * 48, wn = warp_id % 6;
   const uint32_t a_row_off = (uint32_t)((wm + g) * 64 + 8 * t);
   const int sa = wm + g + ((t & 1) ? 8 : 0);
-  const uint64_t pol_out = l2_policy(1);
+  const uint64_t pol_out = l2_policy(a.l2 == 8 ? 0 : 1);
   uint32_t step = 0;
   for (uint32_t jn = 0;; ++jn) {
     const uint32_t slot = jn & 1u;
@@ -3886,22 +3892,29 @@ k_moe_up_v8_pipe(MoePArgs a, const int4* __restrict__ up_work, const int* __rest
           }
           auto do_nq = [&](auto nq_ic) {
             constexpr int nq_sub = nq_ic.value;
-            const uint4 w1v = lds128(stage_b1 + (uint32_t)(nq_sub * 512));
-            const uint4 w3v = lds128(stage_b3 + (uint32_t)(nq_sub * 512));
-            const uint2 bw1_0 = e2m1x8_expand(kb ? w1v.y : w1v.x);
-            const uint2 bw1_1 = e2m1x8_expand(kb ? w1v.w : w1v.z);
-            const uint2 bw3_0 = e2m1x8_expand(kb ? w3v.y : w3v.x);
-            const uint2 bw3_1 = e2m1x8_expand(kb ? w3v.w : w3v.z);
+            {
+              const uint4 w1v = lds128(stage_b1 + (uint32_t)(nq_sub * 512));
+              const uint2 bw1_0 = e2m1x8_expand(kb ? w1v.y : w1v.x);
+              const uint2 bw1_1 = e2m1x8_expand(kb ? w1v.w : w1v.z);
 #pragma unroll
-            for (int mi = 0; mi < SUB; ++mi) {
-              mma_e4m3_e2m1_sel<kb, 0, kb, 2 * nq_sub + 0>(
-                  gate_acc[mi][2 * nq_sub + 0], av[mi][0], av[mi][1], av[mi][2], av[mi][3], bw1_0, sfa[mi], sw);
-              mma_e4m3_e2m1_sel<kb, 0, 2 + kb, 2 * nq_sub + 0>(
-                  gate_acc[mi][2 * nq_sub + 1], av[mi][0], av[mi][1], av[mi][2], av[mi][3], bw1_1, sfa[mi], sw);
-              mma_e4m3_e2m1_sel<kb, 0, kb, 2 * nq_sub + 1>(
-                  up_acc[mi][2 * nq_sub + 0], av[mi][0], av[mi][1], av[mi][2], av[mi][3], bw3_0, sfa[mi], sw);
-              mma_e4m3_e2m1_sel<kb, 0, 2 + kb, 2 * nq_sub + 1>(
-                  up_acc[mi][2 * nq_sub + 1], av[mi][0], av[mi][1], av[mi][2], av[mi][3], bw3_1, sfa[mi], sw);
+              for (int mi = 0; mi < SUB; ++mi) {
+                mma_e4m3_e2m1_sel<kb, 0, kb, 2 * nq_sub + 0>(
+                    gate_acc[mi][2 * nq_sub + 0], av[mi][0], av[mi][1], av[mi][2], av[mi][3], bw1_0, sfa[mi], sw);
+                mma_e4m3_e2m1_sel<kb, 0, 2 + kb, 2 * nq_sub + 0>(
+                    gate_acc[mi][2 * nq_sub + 1], av[mi][0], av[mi][1], av[mi][2], av[mi][3], bw1_1, sfa[mi], sw);
+              }
+            }
+            {
+              const uint4 w3v = lds128(stage_b3 + (uint32_t)(nq_sub * 512));
+              const uint2 bw3_0 = e2m1x8_expand(kb ? w3v.y : w3v.x);
+              const uint2 bw3_1 = e2m1x8_expand(kb ? w3v.w : w3v.z);
+#pragma unroll
+              for (int mi = 0; mi < SUB; ++mi) {
+                mma_e4m3_e2m1_sel<kb, 0, kb, 2 * nq_sub + 1>(
+                    up_acc[mi][2 * nq_sub + 0], av[mi][0], av[mi][1], av[mi][2], av[mi][3], bw3_0, sfa[mi], sw);
+                mma_e4m3_e2m1_sel<kb, 0, 2 + kb, 2 * nq_sub + 1>(
+                    up_acc[mi][2 * nq_sub + 1], av[mi][0], av[mi][1], av[mi][2], av[mi][3], bw3_1, sfa[mi], sw);
+              }
             }
           };
           do_nq(std::integral_constant<int, 0>{});
@@ -7494,9 +7507,10 @@ int up_p43a_on() {
   return v != 0;
 }
 int up_pipe_min_m() {
+  if (g_up_pipe_min_m_ovr > 0) return std::max(1024, g_up_pipe_min_m_ovr);
   static const int v = []() {
     const char* e = std::getenv("DSGB10_PF_UP_PIPE_MIN_M");
-    return std::max(1, (e && *e) ? std::atoi(e) : 1024);
+    return std::max(1024, (e && *e) ? std::atoi(e) : 1024);
   }();
   return v;
 }
@@ -8156,8 +8170,8 @@ void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, boo
 void moe_strip_copy_post(const comm::DevChannel& ch, void* y_strip, int M, int rq, int cols,
                          int strip_idx, uint64_t* s_base_dev, bool discard_l2, cudaStream_t st,
                          int blocks) {
-  if (cols % 128 || cols < 128 || cols > kDimP || rq < 1 || 4 * rq < M || strip_idx < 0 || !s_base_dev ||
-      (((uintptr_t)y_strip) & 127u))
+  if (M < 1 || !y_strip || cols % 128 || cols < 128 || cols > kDimP || rq < 1 || 4 * rq < M || strip_idx < 0 ||
+      !s_base_dev || (((uintptr_t)y_strip) & 127u))
     die("moe_strip_copy_post: columns %d, rq %d, M %d, strip %d", cols, rq, M, strip_idx);
   const uint32_t piece = (ch.cap / 4) & ~127u;
   const size_t qbytes = (size_t)rq * cols * 2;
@@ -8177,8 +8191,8 @@ void moe_strip_rs_reduce(const comm::DevChannel& ch, const __nv_bfloat16* sh_sub
                          int col0, int cols, __nv_bfloat16* out, size_t ld_out,
                          int strip_idx, uint64_t* s_base_dev, bool is_last, cudaStream_t st,
                          int blocks) {
-  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 8 ||
-      strip_idx < 0 || !s_base_dev || !out)
+  if (M < 1 || col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M ||
+      ld_out % 8 || strip_idx < 0 || !s_base_dev || !out)
     die("moe_strip_rs_reduce: columns %d +%d, rq %d, M %d, strip %d", col0, cols, rq, M, strip_idx);
   const uint32_t piece = (ch.cap / 4) & ~127u;
   const size_t qbytes = (size_t)rq * cols * 2;
@@ -8325,7 +8339,7 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
     const bool build_w3_tiles = cfg.fp4_act && M >= 1024;
     const bool build_up128_tiles = !cfg.fp4_act && up_v2 > 0 && M >= 1024;
     const bool build128 = build_w3_tiles || build_up128_tiles;
-    const bool build_up_v8 = !cfg.fp4_act && up_v2 == 8 && M >= 1024;
+    const bool build_up_v8 = !cfg.fp4_act && up_v2 == 8 && M >= up_min_m;
     launch_pdl(k_moe_bucket, dim3(1), dim3(1024), 0, st, true, idx, P, E, b.cnt, b.off, b.cursor, b.ntiles, b.tiles,
                b.done, ndone, g_tune.tord >= 0 ? g_tune.tord : g_tune.down_m > 0 && M >= g_tune.down_m ? 1 : kTileOrder, tr,
                build128 ? b.ntiles128 : nullptr, build128 ? b.tiles128 : nullptr,
@@ -8367,7 +8381,7 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
       a128.tiles = b.tiles128;
       if (up_v2 == 8 && M >= up_min_m && (((uintptr_t)xs & 15u) == 0u)) {
         ensure_up_v8_attrs();
-        CUDA_CHECK(cudaMemsetAsync(b.up_ticket, 0, sizeof(uint32_t), st));
+        if (!(cfg.phases & 1)) CUDA_CHECK(cudaMemsetAsync(b.up_ticket, 0, sizeof(uint32_t), st));
         if (h) {
           if (cs13)
             k_moe_up_v8_pipe<true, true><<<dim3(num_sms), dim3(512), sizeof(SmemUpV8Pipe), st>>>(
@@ -8506,4 +8520,5 @@ void prefill_pure_fp8_override(int swz, int tile, int woa, int up, int down) {
 void prefill_wide_opt_override(int mode) { g_test_wide_opt = mode; }
 void prefill_down_hq_ef_override(int v) { g_test_down_hq_ef = v; }
 void prefill_up_p43a_override(int p43a, int t128_ord) { g_test_up_p43a = p43a, g_test_t128_ord = t128_ord; }
+void prefill_up_pipe_min_m_override(int min_m) { g_up_pipe_min_m_ovr = min_m; }
 }  // namespace dsk

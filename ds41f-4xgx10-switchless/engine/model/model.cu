@@ -1646,6 +1646,7 @@ uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampl
   const uint64_t n = n_steps;
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);  // its StepIn slot has been read
   ops::StepIn& in = next_in(n, R, pos0, tokens, sp);
+  ++hist_gen;
   if (store) {
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
     e_seq += 2;
@@ -1659,7 +1660,6 @@ uint64_t Model::Impl::launch(int R, int pos0, const int32_t* tokens, const Sampl
       if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
       hist.resize(pos0);
       for (int r = 0; r < R; ++r) hist.push_back(tokens[r]);
-      ++hist_gen;
       engram_prepare(pos0, R, seq);
     }
   }
@@ -1706,6 +1706,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   in.step = (uint32_t)n;
   in.spec = ops::kSpecOff;
   in.sbatch = 0;
+  ++hist_gen;
   if (store) {
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
     e_seq += 2;

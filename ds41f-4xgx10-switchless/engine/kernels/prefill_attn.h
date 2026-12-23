@@ -55,6 +55,7 @@ struct IdxSbCache {
   const uint8_t* ik_sc = nullptr;
   int ratio = 0;
   int valid_full_sb = 0;
+  bool has_hw = false;         // current [0, valid_full_sb) SB rows have chord hw built
   int unit = -1;
   uint64_t gen = 0;
   int next_a = -1;

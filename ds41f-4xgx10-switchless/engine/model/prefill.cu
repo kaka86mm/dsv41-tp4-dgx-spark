@@ -1786,17 +1786,22 @@ void Model::Impl::ffn_p(int L, int M) {
         set_l2_persist_window(st, sbuf, strip_bytes);
         pin_clear = true;
       }
-      if (p.ymoe_strip_dirty || !zero_on_consume) {
-        CUDA_CHECK(cudaMemsetAsync(sbuf, 0, strip_bytes, st));
-        p.ymoe_strip_dirty = false;
+      const size_t strip_cap = (size_t)(p.ymoe_strip[1] - p.ymoe_strip[0]);
+      if (p.ymoe_strip_dirty_bytes > 0) {
+        const size_t dirty = std::min(p.ymoe_strip_dirty_bytes, strip_cap);
+        CUDA_CHECK(cudaMemsetAsync(sbuf, 0, std::min(strip_cap, std::max(strip_bytes, dirty)), st));
+        p.ymoe_strip_dirty_bytes = 0;
+      } else if (!zero_on_consume) {
+        // Boot zeroes the slabs; a prior non-decoupled layer may have left strip 0 dirty without
+        // recording it, so clear once here. k_moe_strip_copy_post<false> zeroes c > 0 by itself.
+        CUDA_CHECK(cudaMemsetAsync(sbuf, 0, std::min(strip_cap, strip_bytes), st));
       }
       for (int c = 0; c < ng; ++c) {
-        if (c > 0 && !zero_on_consume) CUDA_CHECK(cudaMemsetAsync(sbuf, 0, strip_bytes, st));
         dsk::moe_prefill_down_at(p.moe_ws, M, kExperts, w.moe, sbuf, true, c * scols, scols, st, moe_fp4);
         if (c > 0) CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_rs_done[(c - 1) & 1], 0));
-        const bool discard_last = (c == ng - 1) && (pin_mode == 5 || !zero_on_consume);
+        const bool discard_last = (c == ng - 1) && (pin_async_clear || !zero_on_consume);
         dsk::moe_strip_copy_post(ch, sbuf, M, Q, scols, c, p.rs_sbase, discard_last, st, 48);
-        if (discard_last) p.ymoe_strip_dirty = true;
+        if (discard_last) p.ymoe_strip_dirty_bytes = std::max(p.ymoe_strip_dirty_bytes, strip_bytes);
         cs_after(p, st, c);
         dsk::moe_strip_rs_reduce(ch, p.sh_sub, M, Q, c * scols, scols, p.sub, kDim, c, p.rs_sbase, c == ng - 1,
                                  p.cs, pf_rsb()[1]);
@@ -1814,13 +1819,20 @@ void Model::Impl::ffn_p(int L, int M) {
       const int pin_mode = pf_l2_pin_mode();
       const bool pin_on = pin_mode > 0 && pin_mode <= 3 && M > 4096 && persist_cap >= (4u << 20);
       const size_t pair_bytes = (size_t)(p.ymoe_strip[1] - p.ymoe_strip[0]) + strip_bytes;
-      if (p.ymoe_strip_dirty && zero_on_consume) {
-        CUDA_CHECK(cudaMemsetAsync(p.ymoe_strip[0], 0, p.ymoe_strip_alloc_bytes, st));
-        p.ymoe_strip_dirty = false;
+      if (p.ymoe_strip_dirty_bytes > 0) {
+        if (zero_on_consume) {
+          const size_t strip_cap = (size_t)(p.ymoe_strip[1] - p.ymoe_strip[0]);
+          const size_t dirty = std::min(p.ymoe_strip_dirty_bytes, strip_cap);
+          CUDA_CHECK(cudaMemsetAsync(p.ymoe_strip[0], 0, std::min(strip_cap, std::max(strip_bytes, dirty)), st));
+        }
+        p.ymoe_strip_dirty_bytes = 0;
       }
       if (pin_mode == 5 && p.l2_pin_limit_active >= pair_bytes) {
         set_l2_persist_window(st, p.ymoe_strip[0], pair_bytes);
         set_l2_persist_window(p.cs, p.ymoe_strip[0], pair_bytes);
+        pin_async_clear = true;
+      } else if (pin_mode == 5 && p.l2_pin_limit_active >= strip_bytes) {
+        pin_single = true;
         pin_async_clear = true;
       } else if (pin_on && pin_mode != 3 && 2 * strip_bytes <= persist_cap && pair_bytes <= persist_cap) {
         CUDA_CHECK(cudaStreamSynchronize(st));
@@ -2298,6 +2310,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       attention_p(L, a, M, snaps);
       ffn_p(L, M);
     }
+    chunk_l2_pin.reset();
     if (p.n > 0) {
       CUDA_CHECK(cudaMemcpyAsync(loop_st.anchor_x, p.x, (size_t)p.n * kHcDim * 2, cudaMemcpyDeviceToDevice, st));
       CUDA_CHECK(cudaMemcpyAsync(loop_st.anchor_pm, p.pm, (size_t)p.n * kHc * 4, cudaMemcpyDeviceToDevice, st));
@@ -2354,7 +2367,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
         ffn_p(L, M);
       }
     }
-    if (ced) chunk_l2_pin.reset();
+    chunk_l2_pin.reset();
     // CED: the encoder stopped at layer 19; if its FFN boundary skipped layer 20's input (GLP fold), compute
     // it fresh now for ced_project / ced_keep / the replay's layer-20 input.
     if (ced && p.glp_on && gs.has_layer(19) && p.n > 0)

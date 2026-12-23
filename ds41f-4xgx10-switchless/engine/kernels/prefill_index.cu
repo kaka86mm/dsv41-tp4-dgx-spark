@@ -2411,6 +2411,7 @@ k_topk_from_hist_ov(const uint16_t* __restrict__ ov_keys, int keys_stride,
 }
 
 // Wave 1 Track C: strided m % 4 DP4 indexer pack/unpack kernels.
+static_assert(attn::kIdxHeads == 32 && kIdxStridedRowBytes == 2320, "strided idx Q pack layout");
 __global__ void __launch_bounds__(128)
 k_idx_strided_pack_q(const uint8_t* __restrict__ q, const uint32_t* __restrict__ sc,
                      const float* __restrict__ w, const int* __restrict__ pos, int rows,
@@ -2520,7 +2521,7 @@ bool try_index_topk_sublinear(const attn::IndexQ& q, const int* pos, int rows, i
   SbMeta* sb_meta;
   if (cache_ok) {
     sb_c = sb_cache->sb_c;
-    sb_hw = sb_cache->sb_hw;
+    sb_hw = use_chord ? sb_cache->sb_hw : nullptr;
     sb_rad4 = sb_cache->sb_rad4;
     sb_meta = reinterpret_cast<SbMeta*>(sb_cache->sb_meta);
   } else {
@@ -2599,16 +2600,19 @@ bool try_index_topk_sublinear(const attn::IndexQ& q, const int* pos, int rows, i
   // Stage 1: Build SB bounds (512-thr vectorized) + free clusterability classification!
   if (cache_ok) {
     sb_cache->built_this_call = true;
-    const int start_sb = (sb_cache->ik_k == ik.k && sb_cache->ik_sc == ik.sc && sb_cache->ratio == ratio)
-                             ? std::clamp(sb_cache->valid_full_sb, 0, n_sb)
-                             : 0;
+    int start_sb = (sb_cache->ik_k == ik.k && sb_cache->ik_sc == ik.sc && sb_cache->ratio == ratio)
+                       ? std::clamp(sb_cache->valid_full_sb, 0, n_sb)
+                       : 0;
+    if (use_chord && !sb_cache->has_hw) start_sb = 0;
     sb_cache->ik_k = ik.k;
     sb_cache->ik_sc = ik.sc;
     sb_cache->ratio = ratio;
-    if (n_sb > start_sb)
+    if (n_sb > start_sb) {
       k_build_sb_bounds<<<n_sb - start_sb, 512, 0, s>>>(
           ik.k, reinterpret_cast<const uint32_t*>(ik.sc), pos + rows - 1, ratio, max_n, n_sb, start_sb, sb_c, sb_hw,
           sb_rad4, sb_meta, nullptr);
+      sb_cache->has_hw = use_chord;
+    }
     k_reduce_sb_stats<<<1, 256, 0, s>>>(sb_meta, pos + rows - 1, ratio, max_n, n_sb, sb_stats);
   } else {
     CUDA_CHECK(cudaMemsetAsync(sb_stats, 0, 16, s));
@@ -2796,6 +2800,7 @@ void idx_strided_unpack_q(const uint8_t* src, const attn::IndexQ& q, int* pos, i
 void idx_strided_unpack_topk(const int* src, int rows, int kmax, int* out_topk, int out_stride, cudaStream_t s) {
   if (rows <= 0 || kmax <= 0) return;
   if (rows & 3) die("idx_strided_unpack_topk: rows %d not a multiple of 4", rows);
+  if (out_stride < kmax) die("idx_strided_unpack_topk: out_stride %d < kmax %d", out_stride, kmax);
   const size_t tot = (size_t)rows * kmax;
   const int grid = (int)((tot + 255) / 256);
   k_idx_strided_unpack_topk<<<grid, 256, 0, s>>>(src, rows, kmax, out_topk, out_stride);

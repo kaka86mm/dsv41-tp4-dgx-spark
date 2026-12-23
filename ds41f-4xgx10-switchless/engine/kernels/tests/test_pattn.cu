@@ -25,6 +25,27 @@ namespace {
 
 std::string g_root;
 
+// Restores an environment variable on scope exit (avoids getenv pointers invalidated by setenv).
+struct ScopedEnv {
+  const char* name;
+  bool had;
+  std::string old;
+  ScopedEnv(const char* n, const char* val) : name(n) {
+    const char* o = std::getenv(n);
+    had = o != nullptr;
+    if (had) old = o;
+    setenv(name, val, 1);
+  }
+  ~ScopedEnv() {
+    if (had)
+      setenv(name, old.c_str(), 1);
+    else
+      unsetenv(name);
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
 // ---- host formats ---------------------------------------------------------------------------------
 float h_e4m3(uint8_t b) {
   int e = (b >> 3) & 15, m = b & 7;
@@ -344,6 +365,283 @@ void test_attn_dp32_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo 
   }
   if (bad1) ++g_failures;
   std::printf("%-40s fmt1 e4m3 vs fmt0 bf16: rel L2 max %.2e %s\n", name, max_rel1, bad1 ? "FAIL" : "ok");
+}
+
+// ---- Wave 4: 64-head single-CTA HalfRegQ sparse attention (DSGB10_PF_ATTN32=4) -----------------------
+void test_attn_dp64_case(const char* tag, int R, int ctx, int kmax, int winscale_lo, int win_lo, bool start_seq,
+                         bool do_fmt1, bool do_fmt2) {
+  std::string name = std::string("attn dp64 halfregq ") + tag;
+  const int p0 = start_seq ? 0 : ctx - R;
+  const int maxpos = std::max(ctx, R) + 16;
+  const int ncap = ctx / 2 + 1;
+  Dev<float2> table((size_t)maxpos * 32);
+  attn::rope_table_build(table.p, maxpos, true, 0);
+  std::vector<int> ph(R);
+  for (int r = 0; r < R; ++r) ph[r] = start_seq ? r : p0 + r;
+  Dev<int> pos(ph.data(), R);
+  Dev<uint16_t> q((size_t)R * 64 * 512);
+  rnd_bf16(q, 3.0f);
+  const int slots = R + 127;
+  const int win_base = p0 - 127;
+  Dev<uint8_t> wkv((size_t)slots * 512), wsc((size_t)slots * 16), ckv((size_t)ncap * 256), csc((size_t)ncap * 32);
+  rnd_u8(wkv, 0x77, 0);
+  rnd_u8(wsc, 7, winscale_lo);
+  rnd_u8(ckv, 0xFF, 0);
+  rnd_u8(csc, 0x1F, 0x10);
+  Dev<float> sink(64);
+  rnd_f32(sink, 2.0f);
+  std::vector<int> th((size_t)R * std::max(kmax, 1), -1);
+  std::mt19937 rng(4321 + R + ctx + kmax);
+  for (int r = 0; r < R && kmax > 0; ++r) {
+    int n = (ph[r] + 1) / 2, k = std::min(kmax, n);
+    if (r % 97 == 5) k = std::min(k, 37);
+    std::vector<int> pick;
+    std::uniform_int_distribution<int> u(0, std::max(n - 1, 0));
+    std::vector<uint8_t> used(std::max(n, 1), 0);
+    while ((int)pick.size() < k) {
+      int x = u(rng);
+      if (!used[x]) used[x] = 1, pick.push_back(x);
+    }
+    std::sort(pick.begin(), pick.end());
+    for (int i = 0; i < k; ++i) th[(size_t)r * kmax + i] = pick[i];
+  }
+  Dev<int> topk(th.data(), th.size());
+  attn::Window win{wkv.p, wsc.p, -1, win_base};
+  attn::Compressed cc{ckv.p, csc.p, ncap};
+  const size_t o0_n = (size_t)R * 64 * 512;
+  const size_t oq1_n = o0_n, os1_n = (size_t)R * 64 * 16;
+  const size_t oq2_n = (size_t)R * 64 * 256, os2_n = (size_t)R * 64 * 16;
+  Dev<uint16_t> ours0(o0_n), ref0(o0_n);
+  Dev<uint8_t> ours1(do_fmt1 ? oq1_n + os1_n : 1), ref1(do_fmt1 ? oq1_n + os1_n : 1);
+  Dev<uint8_t> ours2(do_fmt2 ? oq2_n + os2_n : 1), ref2(do_fmt2 ? oq2_n + os2_n : 1);
+  const int* tk = kmax ? topk.p : nullptr;
+
+  {
+    ScopedEnv env("DSGB10_PF_ATTN32", "2");
+    dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, ref0.p, 0, win_lo, 0, nullptr);
+    if (do_fmt1)
+      dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p,
+                              reinterpret_cast<uint16_t*>(ref1.p), 0, win_lo, 1, nullptr);
+    if (do_fmt2)
+      dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p,
+                              reinterpret_cast<uint16_t*>(ref2.p), 0, win_lo, 2, nullptr);
+  }
+  {
+    ScopedEnv env("DSGB10_PF_ATTN32", "4");
+    dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p, ours0.p, 0, win_lo, 0, nullptr);
+    if (do_fmt1)
+      dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p,
+                              reinterpret_cast<uint16_t*>(ours1.p), 0, win_lo, 1, nullptr);
+    if (do_fmt2)
+      dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, tk, kmax, sink.p,
+                              reinterpret_cast<uint16_t*>(ours2.p), 0, win_lo, 2, nullptr);
+  }
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  auto h0 = ours0.host(), hr0 = ref0.host(), hq = q.host();
+  auto hk = wkv.host(), hs = wsc.host(), hc = ckv.host(), hcs = csc.host();
+  auto ht = table.host();
+  auto hsink = sink.host();
+  Truth tr;
+  std::vector<double> o;
+  std::vector<int> rows;
+  for (int r : {0, 1, 5, 63, R / 2, R - 2, R - 1})
+    if (r >= 0 && r < R && std::find(rows.begin(), rows.end(), r) == rows.end()) rows.push_back(r);
+  for (int r : rows) {
+    const int p = ph[r];
+    std::vector<std::vector<float>> keys;
+    for (int kp = std::max(win_lo, p - 127); kp <= p; ++kp)
+      keys.push_back(win_key(hk, hs, kp - win_base));
+    for (int i = 0; i < kmax; ++i) {
+      int e = th[(size_t)r * kmax + i];
+      if (e >= 0) keys.push_back(ckv_key(hc, hcs, e));
+    }
+    const float* tb = reinterpret_cast<const float*>(ht.data()) + (size_t)p * 64;
+    for (int h = 0; h < 64; ++h) {
+      size_t off = ((size_t)r * 64 + h) * 512;
+      auto qr = q_rope(hq.data() + off, tb);
+      attn_truth(qr.data(), keys, hsink[h], tb, o);
+      tr.add(o, h0.data() + off, hr0.data() + off);
+    }
+  }
+  tr.report(name + " fmt0 vs fp64", "attn32");
+
+  if (do_fmt1) {
+    auto h1 = ours1.host(), hr1 = ref1.host();
+    double max_rel1 = 0, max_diff1 = 0;
+    int bad1 = 0, bad1diff = 0;
+    for (int r = 0; r < R; ++r) {
+      for (int h = 0; h < 64; ++h) {
+        const size_t off = ((size_t)r * 64 + h) * 512;
+        const uint8_t* oq = h1.data() + off;
+        const uint8_t* os = h1.data() + oq1_n + ((size_t)r * 64 + h) * 16;
+        const uint8_t* rq = hr1.data() + off;
+        const uint8_t* rs = hr1.data() + oq1_n + ((size_t)r * 64 + h) * 16;
+        double nt = 0, e = 0, nr = 0, dr = 0;
+        for (int d = 0; d < 512; ++d) {
+          double ref = bf2f(h0[off + d]);
+          double dec = (double)h_e4m3(oq[d]) * std::ldexp(1.0f, (int)os[d >> 5] - 127);
+          double decr = (double)h_e4m3(rq[d]) * std::ldexp(1.0f, (int)rs[d >> 5] - 127);
+          nt += ref * ref;
+          e += (dec - ref) * (dec - ref);
+          nr += decr * decr;
+          dr += (dec - decr) * (dec - decr);
+        }
+        double rel = std::sqrt(e / std::max(nt, 1e-30));
+        double rel_diff = std::sqrt(dr / std::max(nr, 1e-30));
+        if (!std::isfinite(rel) || rel > 6e-2) ++bad1;
+        if (!std::isfinite(rel_diff) || rel_diff > 6e-2) ++bad1diff;
+        if (std::isfinite(rel)) max_rel1 = std::max(max_rel1, rel);
+        if (std::isfinite(rel_diff)) max_diff1 = std::max(max_diff1, rel_diff);
+      }
+    }
+    if (bad1 || bad1diff) ++g_failures;
+    std::printf("%-44s fmt1 e4m3 vs fmt0 bf16: rel L2 max %.2e | vs attn32 fmt1 max %.2e %s\n", name.c_str(),
+                max_rel1, max_diff1, (bad1 || bad1diff) ? "FAIL" : "ok");
+  }
+
+  if (do_fmt2) {
+    auto h2 = ours2.host(), hr2 = ref2.host();
+    double max_rel2 = 0, max_diff = 0;
+    int bad2 = 0;
+    auto deq2 = [](const uint8_t* q8, const uint8_t* s8, int d) -> double {
+      uint8_t b = q8[d >> 1];
+      uint32_t nib = (d & 1) ? (uint32_t)(b >> 4) : (uint32_t)(b & 0xF);
+      return (double)h_e2m1(nib) * std::ldexp(1.0f, (int)s8[d >> 5] - 127);
+    };
+    for (int r = 0; r < R; ++r) {
+      for (int h = 0; h < 64; ++h) {
+        const uint8_t* oq = h2.data() + ((size_t)r * 64 + h) * 256;
+        const uint8_t* os = h2.data() + oq2_n + ((size_t)r * 64 + h) * 16;
+        const uint8_t* rq = hr2.data() + ((size_t)r * 64 + h) * 256;
+        const uint8_t* rs = hr2.data() + oq2_n + ((size_t)r * 64 + h) * 16;
+        double nt = 0, e = 0, nr = 0, dr = 0;
+        for (int d = 0; d < 512; ++d) {
+          double ref = bf2f(h0[((size_t)r * 64 + h) * 512 + d]);
+          double dec = deq2(oq, os, d);
+          double decr = deq2(rq, rs, d);
+          nt += ref * ref;
+          e += (dec - ref) * (dec - ref);
+          nr += decr * decr;
+          dr += (dec - decr) * (dec - decr);
+        }
+        double rel = std::sqrt(e / std::max(nt, 1e-30));
+        double rel_diff = std::sqrt(dr / std::max(nr, 1e-30));
+        if (!std::isfinite(rel) || !std::isfinite(rel_diff) || rel > 3e-1 || rel_diff > 1.5e-1) ++bad2;
+        if (std::isfinite(rel)) max_rel2 = std::max(max_rel2, rel);
+        if (std::isfinite(rel_diff)) max_diff = std::max(max_diff, rel_diff);
+      }
+    }
+    if (bad2) ++g_failures;
+    std::printf("%-44s fmt2 fp4 vs fmt0: rel max %.2e | vs attn32 fmt2 max %.2e %s\n", name.c_str(), max_rel2,
+                max_diff, bad2 ? "FAIL" : "ok");
+  }
+}
+
+// CED-style slot/seg_base/all-invalid row + scattered -1 topk case.
+void test_attn_dp64_slots() {
+  const int R = 17, ctx = 4096, kmax = 64;
+  const int p0 = ctx - R;
+  const int maxpos = ctx + 16, ncap = ctx / 2 + 1;
+  Dev<float2> table((size_t)maxpos * 32);
+  attn::rope_table_build(table.p, maxpos, true, 0);
+  std::vector<int> ph(R), sb(R), cs(R);
+  for (int r = 0; r < R; ++r) {
+    ph[r] = p0 + r;
+    sb[r] = (r >= 8) ? 2048 : 0;
+    cs[r] = (r >= 8) ? 1 : 0;
+  }
+  const int win_lo = ph[0] + 1;  // row 0 has win_lo > pos and all -1 topk
+  Dev<int> pos(ph.data(), R), seg_base(sb.data(), R), cslot(cs.data(), R);
+  Dev<uint16_t> q((size_t)R * 64 * 512);
+  rnd_bf16(q, 3.0f);
+  const int wslots = 8192;
+  Dev<uint8_t> wkv((size_t)wslots * 512), wsc((size_t)wslots * 16);
+  rnd_u8(wkv, 0x77, 0);
+  rnd_u8(wsc, 7, 112);
+  const size_t ckv_stride = (size_t)ncap * 256, csc_stride = (size_t)ncap * 32;
+  Dev<uint8_t> ckv(2 * ckv_stride), csc(2 * csc_stride);
+  rnd_u8(ckv, 0xFF, 0);
+  rnd_u8(csc, 0x1F, 0x10);
+  Dev<float> sink(64);
+  rnd_f32(sink, 2.0f);
+  std::vector<int> th((size_t)R * kmax, -1);
+  for (int r = 1; r < R; ++r) {
+    const int max_n = (ph[r] + 1) / 2;
+    for (int i = 0; i < kmax; ++i) {
+      if (i == 0 || i == kmax - 1 || ((i * 5 + r * 3) % 7 == 0))
+        th[(size_t)r * kmax + i] = (i * 37 + r * 11) % max_n;
+    }
+  }
+  Dev<int> topk(th.data(), th.size());
+  attn::Window win{wkv.p, wsc.p, -1, 0};
+  attn::Compressed cc{ckv.p, csc.p, ncap};
+  cc.slot = cslot.p;
+  cc.kv_stride = ckv_stride;
+  cc.sc_stride = csc_stride;
+  Dev<uint16_t> ours0((size_t)R * 64 * 512), ref0((size_t)R * 64 * 512);
+  {
+    ScopedEnv env("DSGB10_PF_ATTN32", "2");
+    dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, topk.p, kmax, sink.p, ref0.p, 0, win_lo, 0,
+                            seg_base.p);
+  }
+  {
+    ScopedEnv env("DSGB10_PF_ATTN32", "4");
+    dsk::sparse_attn_dp32_p(q.p, pos.p, R, table.p, win, cc, topk.p, kmax, sink.p, ours0.p, 0, win_lo, 0,
+                            seg_base.p);
+  }
+  CUDA_CHECK(cudaDeviceSynchronize());
+  auto h0 = ours0.host(), hr0 = ref0.host(), hq = q.host();
+  auto hk = wkv.host(), hs = wsc.host(), hc = ckv.host(), hcs = csc.host();
+  auto ht = table.host();
+  auto hsink = sink.host();
+  bool row0_ok = true;
+  for (int h = 0; h < 64; ++h)
+    for (int d = 0; d < 512; ++d) row0_ok &= (std::fabs(bf2f(h0[(size_t)h * 512 + d])) == 0.0f);
+  bool no_nan = true;
+  for (uint16_t v : h0) no_nan &= (((v >> 7) & 0xFFu) != 0xFFu) || ((v & 0x7Fu) == 0u);
+  if (!row0_ok || !no_nan) ++g_failures;
+  std::printf("%-44s row0 all-zero=%d no-nan=%d %s\n", "attn dp64 halfregq slots/all-invalid", (int)row0_ok,
+              (int)no_nan, (row0_ok && no_nan) ? "ok" : "FAIL");
+  Truth tr;
+  std::vector<double> o;
+  std::vector<int> rows;
+  for (int r : {1, 2, 7, 8, 9, R / 2, R - 2, R - 1})
+    if (r >= 0 && r < R && std::find(rows.begin(), rows.end(), r) == rows.end()) rows.push_back(r);
+  for (int r : rows) {
+    const int p = ph[r], c = cs[r], b = sb[r];
+    std::vector<std::vector<float>> keys;
+    for (int kp = std::max(win_lo, p - 127); kp <= p; ++kp) keys.push_back(win_key(hk, hs, b + kp));
+    for (int i = 0; i < kmax; ++i) {
+      int e = th[(size_t)r * kmax + i];
+      if (e < 0) continue;
+      std::vector<float> k(512);
+      for (int d = 0; d < 512; ++d) {
+        uint8_t by = hc[(size_t)c * ckv_stride + (size_t)e * 256 + d / 2];
+        k[d] = h_e2m1(d & 1 ? by >> 4 : by & 15) *
+               h_e4m3(hcs[(size_t)c * csc_stride + (size_t)e * 32 + d / 16]);
+      }
+      keys.push_back(k);
+    }
+    const float* tb = reinterpret_cast<const float*>(ht.data()) + (size_t)p * 64;
+    for (int h = 0; h < 64; ++h) {
+      size_t off = ((size_t)r * 64 + h) * 512;
+      auto qr = q_rope(hq.data() + off, tb);
+      attn_truth(qr.data(), keys, hsink[h], tb, o);
+      tr.add(o, h0.data() + off, hr0.data() + off);
+    }
+  }
+  tr.report("attn dp64 halfregq slots/seg_base fmt0 vs fp64", "attn32");
+}
+
+void test_attn_dp64_halfregq() {
+  ScopedEnv env("DSGB10_PF_ATTN32", "4");
+  test_attn_dp64_case("R=128 ctx=4096 kmax=512", 128, 4096, 512, 112, 0, false, true, true);
+  test_attn_dp64_case("R=96 ctx=20000 kmax=0", 96, 20000, 0, 116, 0, false, true, true);
+  test_attn_dp64_case("R=64 ctx=200 kmax=512", 64, 200, 512, 112, 0, true, true, false);
+  test_attn_dp64_case("R=37 ctx=4096 kmax=128 win_lo=4070", 37, 4096, 128, 112, 4070, false, true, true);
+  test_attn_dp64_slots();
+  test_attn_dp64_case("R=1 ctx=1024 kmax=512", 1, 1024, 512, 112, 0, false, true, true);
 }
 
 // ---- reference cases (gen_attn.py) -------------------------------------------------------------------
@@ -707,16 +1005,12 @@ void test_indexer_blocks_wide_over64k() {
 // Wave 1 Track C: persistent SB256 indexer cache across incremental chunks across partial superblock
 // boundaries (0 diffs vs fresh build) plus strided m % 4 pack/unpack round-trip bit-exactness.
 void test_idx_persist_sb() {
-  const char* old_prune = std::getenv("DSGB10_PF_IDX_PRUNE");
-  const char* old_nth = std::getenv("DSGB10_PF_IDX_NTHRESH");
-  const char* old_psb = std::getenv("DSGB10_PF_IDX_PERSIST_SB");
-  std::string sp = old_prune ? old_prune : "", sn = old_nth ? old_nth : "", sb_old = old_psb ? old_psb : "";
-  setenv("DSGB10_PF_IDX_PRUNE", "2", 1);
-  setenv("DSGB10_PF_IDX_NTHRESH", "1024", 1);
-  setenv("DSGB10_PF_IDX_PERSIST_SB", "1", 1);
+  ScopedEnv env_prune("DSGB10_PF_IDX_PRUNE", "2");
+  ScopedEnv env_nth("DSGB10_PF_IDX_NTHRESH", "1024");
+  ScopedEnv env_psb("DSGB10_PF_IDX_PERSIST_SB", "1");
   {
     const int R = 64, K = 512, ratio = 2, cap_sb = 64, max_cap_n = 16384;
-    const int stride = 16384, batch = 64, cap = max_cap_n / ratio + 128;
+    const int stride = 16384, batch = 64, cap = std::max(max_cap_n / ratio + 128, 8448);
     Dev<uint8_t> qq((size_t)R * 32 * 64), kk((size_t)cap * 64), ksc((size_t)cap * 4), qsc8((size_t)R * 32 * 4);
     Dev<float> qw((size_t)R * 32);
     rnd_u8(qq, 0xFF, 0);
@@ -849,9 +1143,6 @@ void test_idx_persist_sb() {
     if (!tpass) ++g_failures;
     std::printf("idx strided unpack_topk Q=%d K=%d: bad=%ld %s\n", Q, KK, badt, tpass ? "ok" : "FAIL");
   }
-  if (old_prune) setenv("DSGB10_PF_IDX_PRUNE", sp.c_str(), 1); else unsetenv("DSGB10_PF_IDX_PRUNE");
-  if (old_nth) setenv("DSGB10_PF_IDX_NTHRESH", sn.c_str(), 1); else unsetenv("DSGB10_PF_IDX_NTHRESH");
-  if (old_psb) setenv("DSGB10_PF_IDX_PERSIST_SB", sb_old.c_str(), 1); else unsetenv("DSGB10_PF_IDX_PERSIST_SB");
 }
 
 // The prefill call of the case's index-source layers: keys against attn's, top-k against model.py's
@@ -1305,6 +1596,7 @@ int main(int argc, char** argv) {
       if (npy_exists(g_root + "/" + c + "/manifest.json")) test_attn_case(g_root + "/" + c);
     test_attn_dp32_synth(128, 4096, 512, 112);
     test_attn_dp32_synth(96, 20000, 128, 116);
+    test_attn_dp64_halfregq();
   }
   if (want("index")) {
     test_index_synth(300, 4096, 2, false, 64);
