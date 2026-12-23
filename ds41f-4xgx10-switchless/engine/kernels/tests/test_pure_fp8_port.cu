@@ -4,7 +4,7 @@
 //   3. moe_prefill_sliced !fp4_act M=2048 ag_slices 1,2   UP_V2=0 vs 1,2,7 -> bit-exact hq/hs
 //   4. moe_prefill_down_at !fp4_act M=2048 cols=512      DOWN_V2=0 vs 1,2,3, FP32 & BF16 strips
 //   5. hc_boundary_p   rows=1024 xq4=nullptr             HC_V2=0 vs HC_V2=6
-// All allocations are released between tests; peak GPU memory stays under 256 MiB.
+// Tests 1-8 release all allocations between cases (peak < 256 MiB); test 10 (rows=4096 mHC parity) peaks ~0.7 GiB.
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <algorithm>
@@ -13,9 +13,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "kernels/dsk.h"
+#include "kernels/cublaslt_fp8.h"
 #include "kernels/prefill_attn.h"
 
 namespace dsk {
@@ -203,6 +205,34 @@ static std::vector<uint8_t> to_u8_bytes(const void* p, size_t n) {
   std::vector<uint8_t> h(n);
   CK(cudaMemcpy(h.data(), p, n, cudaMemcpyDeviceToHost));
   return h;
+}
+
+template <class F>
+static float time_ms_cold(F&& f, uint8_t* flush, size_t flush_bytes, cudaStream_t st, int reps) {
+  cudaEvent_t a, b;
+  CK(cudaEventCreate(&a));
+  CK(cudaEventCreate(&b));
+  float total = 0.f;
+  for (int i = 0; i < reps; ++i) {
+    CK(cudaMemsetAsync(flush, 0x5A, flush_bytes, st));
+    CK(cudaEventRecord(a, st));
+    f();
+    CK(cudaEventRecord(b, st));
+    CK(cudaEventSynchronize(b));
+    float ms = 0.f;
+    CK(cudaEventElapsedTime(&ms, a, b));
+    total += ms;
+  }
+  CK(cudaEventDestroy(a));
+  CK(cudaEventDestroy(b));
+  return total / (float)reps;
+}
+
+static int bf16_ulp_diff(uint16_t a, uint16_t b) {
+  const int ia = (a & 0x8000u) ? -(int)(a & 0x7fffu) : (int)(a & 0x7fffu);
+  const int ib = (b & 0x8000u) ? -(int)(b & 0x7fffu) : (int)(b & 0x7fffu);
+  const int d = ia - ib;
+  return d < 0 ? -d : d;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1173,6 +1203,618 @@ static int test_dspark_skip_dup_moe(cudaStream_t st) {
   return fails;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Phase-1 Track 1: dynamic cuBLASLt VEC32_UE8M0 MXFP8 GEMM parity + untile round-trip
+static int test_cublaslt_mxfp8_parity(cudaStream_t st) {
+  setenv("DSGB10_PF_CUBLASLT", "1", 1);
+  printf("[9] cublaslt mxfp8 parity + untile round-trip (libcublasLt %zu, available=%d)\n",
+         dsk::cublaslt_fp8_version(), (int)dsk::cublaslt_fp8_available());
+  int fails = 0;
+  // untile_fp8_l1_to_rm is the exact byte inverse of tile_fp8.
+  {
+    const int N = 1280, K = 5120;
+    const size_t nw = (size_t)N * K;
+    uint8_t *src, *tiled, *back;
+    CK(cudaMalloc(&src, nw));
+    CK(cudaMalloc(&tiled, nw));
+    CK(cudaMalloc(&back, nw));
+    k_fill_e4m3<<<256, 256, 0, st>>>(src, nw, 901);
+    dsk::tile_fp8(src, tiled, N, K, st);
+    dsk::untile_fp8_l1_to_rm(tiled, back, N, K, st);
+    CK(cudaStreamSynchronize(st));
+    auto h0 = to_u8_bytes(src, nw), h1 = to_u8_bytes(back, nw);
+    const size_t d = diff_u8(h0.data(), h1.data(), nw);
+    const bool ok = d == 0;
+    printf("    untile_fp8_l1_to_rm round-trip N=%d K=%d: byte diffs=%zu %s\n", N, K, d, ok ? "PASS" : "FAIL");
+    fails += !ok;
+    CK(cudaFree(src));
+    CK(cudaFree(tiled));
+    CK(cudaFree(back));
+  }
+
+  // Prewarm (workspace 16 MiB + activation staging + heuristic cache/autotune); safe at startup.
+  dsk::cublaslt_fp8_prewarm(4096, 8192, st);
+  CK(cudaStreamSynchronize(st));
+
+  uint8_t* flush = nullptr;
+  const size_t flush_bytes = 64u << 20;
+  CK(cudaMalloc(&flush, flush_bytes));
+
+  struct Shape {
+    int N, K;
+  };
+  const Shape shapes[5] = {{1280, 5120}, {512, 5120}, {5120, 8192}, {5120, 2304}, {6400, 6144}};
+  const int ms_small[] = {1, 7, 16, 17, 127, 128, 256};
+  const int ms_big_wqa[] = {1024, 2048, 2049, 2050, 2063, 3791, 4096};
+  const int ms_big[] = {1024, 2048};
+  dsk::prefill_pure_fp8_override(0, 0, 0, 0, 0);
+
+  for (int si = 0; si < 5; ++si) {
+    const int N = shapes[si].N, K = shapes[si].K;
+    const size_t nw = (size_t)N * K, ns = (size_t)(N / 32) * (K / 32);
+    uint8_t *w_tiled, *w_rm, *s_blk, *s_swz;
+    CK(cudaMalloc(&w_tiled, nw));
+    CK(cudaMalloc(&w_rm, nw));
+    CK(cudaMalloc(&s_blk, ns));
+    CK(cudaMalloc(&s_swz, dsk::cublaslt_scale_swz_bytes(N, K)));
+    k_fill_e4m3<<<256, 256, 0, st>>>(w_tiled, nw, 910 + si);
+    k_fill_scale<<<8, 256, 0, st>>>(s_blk, ns, 920 + si);
+    dsk::untile_fp8_l1_to_rm(w_tiled, w_rm, N, K, st);
+    dsk::cublaslt_swizzle_sfb_blk32(s_blk, s_swz, N, K, st);
+    CK(cudaStreamSynchronize(st));
+
+    std::vector<int> mlist(ms_small, ms_small + 7);
+    if (si <= 1) mlist.insert(mlist.end(), ms_big_wqa, ms_big_wqa + 4);
+    else mlist.insert(mlist.end(), ms_big, ms_big + 2);
+
+    for (int M : mlist) {
+      const size_t nxq = (size_t)M * K, nxs = (size_t)M * (K / 32), ny = (size_t)M * N;
+      uint8_t *xq, *xs;
+      __nv_bfloat16 *y_ref, *y_got;
+      CK(cudaMalloc(&xq, nxq));
+      CK(cudaMalloc(&xs, nxs));
+      CK(cudaMalloc(&y_ref, ny * 2));
+      CK(cudaMalloc(&y_got, ny * 2));
+      k_fill_e4m3<<<256, 256, 0, st>>>(xq, nxq, 930 + si * 16 + (M & 15));
+      k_fill_scale<<<16, 256, 0, st>>>(xs, nxs, 940 + si * 16 + (M & 15));
+      dsk::Fp8Seg seg{w_tiled, s_blk, y_ref, N};
+      dsk::gemm_fp8_p(xq, xs, M, &seg, 1, K, st);
+      CK(cudaStreamSynchronize(st));
+      dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y_got, st);
+      CK(cudaStreamSynchronize(st));
+      std::vector<uint16_t> href(ny), hgot(ny);
+      CK(cudaMemcpy(href.data(), y_ref, ny * 2, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hgot.data(), y_got, ny * 2, cudaMemcpyDeviceToHost));
+      size_t exact = 0, bad = 0;
+      int max_ulp = 0;
+      float max_abs = 0.f;
+      for (size_t i = 0; i < ny; ++i) {
+        if (href[i] == hgot[i]) ++exact;
+        const float ad = fabsf(bf16_to_f(href[i]) - bf16_to_f(hgot[i]));
+        if (ad > max_abs) max_abs = ad;
+        const int ulp = bf16_ulp_diff(href[i], hgot[i]);
+        if (ulp > max_ulp) max_ulp = ulp;
+        if (ulp > 1 && ad > 1e-2f) ++bad;
+      }
+      const double rate = (double)exact / (double)ny;
+      const bool ok = rate > 0.99 && bad == 0;
+      printf("    N=%4d K=%4d M=%4d: exact=%.3f%% max_ulp=%d max_abs=%.3g bad=%zu %s\n", N, K, M,
+             100.0 * rate, max_ulp, max_abs, bad, ok ? "PASS" : "FAIL");
+      fails += !ok;
+      if (M == 1024) {
+        auto run_p = [&] {
+          dsk::Fp8Seg s2{w_tiled, s_blk, y_ref, N};
+          dsk::gemm_fp8_p(xq, xs, M, &s2, 1, K, st);
+        };
+        auto run_c = [&] { dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y_got, st); };
+        const float tp = time_ms_cold(run_p, flush, flush_bytes, st, 3);
+        const float tc = time_ms_cold(run_c, flush, flush_bytes, st, 3);
+        printf("      cold-L2 M=1024 N=%4d K=%4d: gemm_fp8_p %.3f ms  cublaslt %.3f ms  %.2fx\n", N, K, tp, tc,
+               tp / (tc > 0.f ? tc : 1e-9f));
+      }
+      CK(cudaFree(xq));
+      CK(cudaFree(xs));
+      CK(cudaFree(y_ref));
+      CK(cudaFree(y_got));
+    }
+    CK(cudaFree(w_tiled));
+    CK(cudaFree(w_rm));
+    CK(cudaFree(s_blk));
+    CK(cudaFree(s_swz));
+  }
+
+  // Strict 0-ULP determinism between ROWSPLIT=2048 and 4096 at M=4096.
+  {
+    const int M = 4096, N = 1280, K = 5120;
+    const size_t nxq = (size_t)M * K, nxs = (size_t)M * (K / 32), ny = (size_t)M * N;
+    const size_t nw = (size_t)N * K, ns = (size_t)(N / 32) * (K / 32);
+    uint8_t *xq, *xs, *w_tiled, *w_rm, *s_blk, *s_swz;
+    __nv_bfloat16 *y0, *y1;
+    CK(cudaMalloc(&xq, nxq));
+    CK(cudaMalloc(&xs, nxs));
+    CK(cudaMalloc(&w_tiled, nw));
+    CK(cudaMalloc(&w_rm, nw));
+    CK(cudaMalloc(&s_blk, ns));
+    CK(cudaMalloc(&s_swz, dsk::cublaslt_scale_swz_bytes(N, K)));
+    CK(cudaMalloc(&y0, ny * 2));
+    CK(cudaMalloc(&y1, ny * 2));
+    k_fill_e4m3<<<256, 256, 0, st>>>(xq, nxq, 951);
+    k_fill_scale<<<16, 256, 0, st>>>(xs, nxs, 952);
+    k_fill_e4m3<<<256, 256, 0, st>>>(w_tiled, nw, 953);
+    k_fill_scale<<<8, 256, 0, st>>>(s_blk, ns, 954);
+    dsk::untile_fp8_l1_to_rm(w_tiled, w_rm, N, K, st);
+    dsk::cublaslt_swizzle_sfb_blk32(s_blk, s_swz, N, K, st);
+    CK(cudaStreamSynchronize(st));
+    const char* old = std::getenv("DSGB10_PF_CUBLASLT_ROWSPLIT");
+    const bool had = old != nullptr;
+    std::string oldv = had ? old : "";
+    setenv("DSGB10_PF_CUBLASLT_ROWSPLIT", "2048", 1);
+    dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y0, st);
+    CK(cudaStreamSynchronize(st));
+    setenv("DSGB10_PF_CUBLASLT_ROWSPLIT", "4096", 1);
+    dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y1, st);
+    CK(cudaStreamSynchronize(st));
+    if (had) setenv("DSGB10_PF_CUBLASLT_ROWSPLIT", oldv.c_str(), 1);
+    else unsetenv("DSGB10_PF_CUBLASLT_ROWSPLIT");
+    auto h0 = to_u8_bytes(y0, ny * 2), h1 = to_u8_bytes(y1, ny * 2);
+    const size_t d = diff_u8(h0.data(), h1.data(), ny * 2);
+    const bool ok = d == 0;
+    printf("    ROWSPLIT=2048 vs 4096 M=%d N=%d K=%d: byte diffs=%zu %s\n", M, N, K, d, ok ? "PASS" : "FAIL");
+    fails += !ok;
+    CK(cudaFree(xq));
+    CK(cudaFree(xs));
+    CK(cudaFree(w_tiled));
+    CK(cudaFree(w_rm));
+    CK(cudaFree(s_blk));
+    CK(cudaFree(s_swz));
+    CK(cudaFree(y0));
+    CK(cudaFree(y1));
+  }
+  // Non-128-aligned N = 64 (fallback path): exact block-32 UE8M0 reduction vs gemm_fp8_p.
+  {
+    const int M = 32, N = 64, K = 5120;
+    const size_t nw = (size_t)N * K, ns = (size_t)(N / 32) * (K / 32);
+    const size_t nxq = (size_t)M * K, nxs = (size_t)M * (K / 32), ny = (size_t)M * N;
+    uint8_t *w_tiled, *w_rm, *s_blk, *s_swz, *xq, *xs;
+    __nv_bfloat16 *y_ref, *y_got;
+    CK(cudaMalloc(&w_tiled, nw));
+    CK(cudaMalloc(&w_rm, nw));
+    CK(cudaMalloc(&s_blk, ns));
+    CK(cudaMalloc(&s_swz, dsk::cublaslt_scale_swz_bytes(N, K)));
+    CK(cudaMalloc(&xq, nxq));
+    CK(cudaMalloc(&xs, nxs));
+    CK(cudaMalloc(&y_ref, ny * 2));
+    CK(cudaMalloc(&y_got, ny * 2));
+    k_fill_e4m3<<<256, 256, 0, st>>>(w_tiled, nw, 960);
+    k_fill_scale<<<8, 256, 0, st>>>(s_blk, ns, 961);
+    k_fill_e4m3<<<256, 256, 0, st>>>(xq, nxq, 962);
+    k_fill_scale<<<16, 256, 0, st>>>(xs, nxs, 963);
+    dsk::untile_fp8_l1_to_rm(w_tiled, w_rm, N, K, st);
+    dsk::cublaslt_swizzle_sfb_blk32(s_blk, s_swz, N, K, st);
+    CK(cudaStreamSynchronize(st));
+    dsk::Fp8Seg seg{w_tiled, s_blk, y_ref, N};
+    dsk::gemm_fp8_p(xq, xs, M, &seg, 1, K, st);
+    CK(cudaStreamSynchronize(st));
+    dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y_got, st);
+    CK(cudaStreamSynchronize(st));
+    std::vector<uint16_t> href(ny), hgot(ny);
+    CK(cudaMemcpy(href.data(), y_ref, ny * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hgot.data(), y_got, ny * 2, cudaMemcpyDeviceToHost));
+    int max_ulp = 0;
+    for (size_t i = 0; i < ny; ++i) max_ulp = std::max(max_ulp, bf16_ulp_diff(href[i], hgot[i]));
+    const bool ok = max_ulp <= 1;
+    printf("    fallback N=%d K=%d M=%d: max_ulp=%d %s\n", N, K, M, max_ulp, ok ? "PASS" : "FAIL");
+    fails += !ok;
+    CK(cudaFree(w_tiled));
+    CK(cudaFree(w_rm));
+    CK(cudaFree(s_blk));
+    CK(cudaFree(s_swz));
+    CK(cudaFree(xq));
+    CK(cudaFree(xs));
+    CK(cudaFree(y_ref));
+    CK(cudaFree(y_got));
+  }
+
+  // CUDA graph capture: must take the fallback path (no cudaFree(nullptr)/cublasLtCreate during capture).
+  {
+    const int M = 512, N = 1280, K = 5120;
+    const size_t nw = (size_t)N * K, ns = (size_t)(N / 32) * (K / 32);
+    const size_t nxq = (size_t)M * K, nxs = (size_t)M * (K / 32), ny = (size_t)M * N;
+    uint8_t *w_tiled, *w_rm, *s_blk, *s_swz, *xq, *xs;
+    __nv_bfloat16 *y_eager, *y_graph;
+    CK(cudaMalloc(&w_tiled, nw));
+    CK(cudaMalloc(&w_rm, nw));
+    CK(cudaMalloc(&s_blk, ns));
+    CK(cudaMalloc(&s_swz, dsk::cublaslt_scale_swz_bytes(N, K)));
+    CK(cudaMalloc(&xq, nxq));
+    CK(cudaMalloc(&xs, nxs));
+    CK(cudaMalloc(&y_eager, ny * 2));
+    CK(cudaMalloc(&y_graph, ny * 2));
+    k_fill_e4m3<<<256, 256, 0, st>>>(w_tiled, nw, 970);
+    k_fill_scale<<<8, 256, 0, st>>>(s_blk, ns, 971);
+    k_fill_e4m3<<<256, 256, 0, st>>>(xq, nxq, 972);
+    k_fill_scale<<<16, 256, 0, st>>>(xs, nxs, 973);
+    dsk::untile_fp8_l1_to_rm(w_tiled, w_rm, N, K, st);
+    dsk::cublaslt_swizzle_sfb_blk32(s_blk, s_swz, N, K, st);
+    CK(cudaStreamSynchronize(st));
+    dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y_eager, st);
+    CK(cudaStreamSynchronize(st));
+    CK(cudaMemsetAsync(y_graph, 0xA5, ny * 2, st));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y_graph, st);
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&exec, graph, 0));
+    CK(cudaGraphLaunch(exec, st));
+    CK(cudaStreamSynchronize(st));
+    std::vector<uint16_t> heager(ny), hgraph(ny);
+    CK(cudaMemcpy(heager.data(), y_eager, ny * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hgraph.data(), y_graph, ny * 2, cudaMemcpyDeviceToHost));
+    size_t exact = 0, bad = 0;
+    int max_ulp = 0;
+    for (size_t i = 0; i < ny; ++i) {
+      if (heager[i] == hgraph[i]) ++exact;
+      const float ad = fabsf(bf16_to_f(heager[i]) - bf16_to_f(hgraph[i]));
+      const int ulp = bf16_ulp_diff(heager[i], hgraph[i]);
+      if (ulp > max_ulp) max_ulp = ulp;
+      if (ulp > 1 && ad > 1e-2f) ++bad;
+    }
+    const double rate = (double)exact / (double)ny;
+    const bool ok = rate > 0.99 && bad == 0;
+    printf("    CUDA graph capture M=%d N=%d K=%d: exact=%.3f%% max_ulp=%d bad=%zu %s\n", M, N, K, 100.0 * rate,
+           max_ulp, bad, ok ? "PASS" : "FAIL");
+    fails += !ok;
+    CK(cudaGraphExecDestroy(exec));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaFree(w_tiled));
+    CK(cudaFree(w_rm));
+    CK(cudaFree(s_blk));
+    CK(cudaFree(s_swz));
+    CK(cudaFree(xq));
+    CK(cudaFree(xs));
+    CK(cudaFree(y_eager));
+    CK(cudaFree(y_graph));
+  }
+  CK(cudaFree(flush));
+  return fails;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase-1 Track 1: mHC skip_h4b (recompute previous hc_post in registers) 0-ULP parity
+static int test_mhc_skip_h4b_parity(cudaStream_t st) {
+  printf("[10] mhc skip_h4b parity rows=1..4096 HC_V2=0,6 + bsplit + skip_x_out (in-place y==res, post/comb aliases)\n");
+  int fails = 0;
+  const int row_list[] = {1, 17, 50, 128, 344, 345, 512, 1024, 4096};
+  const size_t nfn = (size_t)24 * 20480;
+  float *fn, *scale, *base;
+  uint32_t* parts;
+  uint16_t* nw;
+  CK(cudaMalloc(&fn, nfn * 4));
+  CK(cudaMalloc(&parts, dsk::hc_fn_parts_bytes()));
+  CK(cudaMalloc(&scale, 12));
+  CK(cudaMalloc(&base, 96));
+  CK(cudaMalloc(&nw, (size_t)kDim * 2));
+  k_fill_f32<<<64, 256, 0, st>>>(fn, nfn, 801, 0.01f);
+  k_fill_f32<<<1, 32, 0, st>>>(scale, 3, 802, 1.f);
+  k_fill_f32<<<1, 32, 0, st>>>(base, 24, 803, 0.5f);
+  k_fill_bf16<<<32, 256, 0, st>>>(nw, kDim, 804, 0.5f);
+  {
+    std::vector<float> hs(3), hb(24);
+    CK(cudaMemcpy(hs.data(), scale, 12, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hb.data(), base, 96, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < 3; ++i) hs[i] = 0.2f + 0.1f * (float)i;
+    for (int i = 0; i < 24; ++i) hb[i] = (i < 4 ? 0.1f : i < 8 ? 0.2f : 0.05f * (float)((i % 5) - 2));
+    CK(cudaMemcpy(scale, hs.data(), 12, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(base, hb.data(), 96, cudaMemcpyHostToDevice));
+  }
+  dsk::hc_fn_parts(fn, parts, st);
+  CK(cudaStreamSynchronize(st));
+
+  for (int rows : row_list) {
+    const size_t nsub = (size_t)rows * kDim;
+    const size_t nres = (size_t)rows * 4 * kDim;
+    const size_t ny = nres, nx = nsub;
+    const size_t nxq = (size_t)rows * kDim, nxs = (size_t)rows * (kDim / 32);
+    uint16_t *sub_a, *sub_b, *res, *mid, *y_ref, *x_ref, *x_cand, *x_a;
+    uint8_t *xq_ref, *xs_ref, *xq_cand, *xs_cand, *xq_a, *xs_a;
+    float *pre, *post_a, *comb_a, *post_b, *comb_b;
+    float *pre_ref, *post_ref, *comb_ref, *proj_ref;
+    float *pre_cand, *proj_cand;
+    float *pre_a, *post_a_out, *comb_a_out, *proj_a;
+    CK(cudaMalloc(&sub_a, nsub * 2));
+    CK(cudaMalloc(&sub_b, nsub * 2));
+    CK(cudaMalloc(&res, nres * 2));
+    CK(cudaMalloc(&mid, nres * 2));
+    CK(cudaMalloc(&y_ref, ny * 2));
+    CK(cudaMalloc(&x_ref, nx * 2));
+    CK(cudaMalloc(&x_cand, nx * 2));
+    CK(cudaMalloc(&x_a, nx * 2));
+    CK(cudaMalloc(&xq_ref, nxq));
+    CK(cudaMalloc(&xs_ref, nxs));
+    CK(cudaMalloc(&xq_cand, nxq));
+    CK(cudaMalloc(&xs_cand, nxs));
+    CK(cudaMalloc(&xq_a, nxq));
+    CK(cudaMalloc(&xs_a, nxs));
+    CK(cudaMalloc(&pre, (size_t)rows * 4 * 4));
+    CK(cudaMalloc(&post_a, (size_t)rows * 4 * 4));
+    CK(cudaMalloc(&comb_a, (size_t)rows * 16 * 4));
+    CK(cudaMalloc(&post_b, (size_t)rows * 4 * 4));
+    CK(cudaMalloc(&comb_b, (size_t)rows * 16 * 4));
+    CK(cudaMalloc(&pre_ref, (size_t)rows * 4 * 4));
+    CK(cudaMalloc(&post_ref, (size_t)rows * 4 * 4));
+    CK(cudaMalloc(&comb_ref, (size_t)rows * 16 * 4));
+    CK(cudaMalloc(&proj_ref, (size_t)rows * 25 * 4));
+    CK(cudaMalloc(&pre_cand, (size_t)rows * 4 * 4));
+    CK(cudaMalloc(&proj_cand, (size_t)rows * 25 * 4));
+    CK(cudaMalloc(&pre_a, (size_t)rows * 4 * 4));
+    CK(cudaMalloc(&post_a_out, (size_t)rows * 4 * 4));
+    CK(cudaMalloc(&comb_a_out, (size_t)rows * 16 * 4));
+    CK(cudaMalloc(&proj_a, (size_t)rows * 25 * 4));
+
+    struct Cfg {
+      int mode;
+      bool split;
+    };
+    std::vector<Cfg> cfgs = {{0, false}, {6, false}};
+    if (rows == 1 || rows == 17 || rows == 50 || rows == 128 || rows == 344 || rows == 512)
+      cfgs.push_back({0, true});
+
+    for (const Cfg& cfg : cfgs) {
+      const int mode = cfg.mode;
+      if (cfg.split) dsk::hc_boundary_split(512, 0);
+      else dsk::hc_boundary_split(0);
+
+      k_fill_bf16<<<256, 256, 0, st>>>(sub_a, nsub, 811 + mode, 0.7f);
+      k_fill_bf16<<<256, 256, 0, st>>>(sub_b, nsub, 812 + mode, 0.6f);
+      k_fill_bf16<<<256, 256, 0, st>>>(res, nres, 813 + mode, 1.1f);
+      k_fill_f32<<<64, 256, 0, st>>>(pre, (size_t)rows * 4, 814 + mode, 0.4f);
+      k_fill_f32<<<64, 256, 0, st>>>(post_a, (size_t)rows * 4, 815 + mode, 0.5f);
+      k_fill_f32<<<64, 256, 0, st>>>(comb_a, (size_t)rows * 16, 816 + mode, 0.5f);
+      k_fill_f32<<<64, 256, 0, st>>>(post_b, (size_t)rows * 4, 817 + mode, 0.5f);
+      k_fill_f32<<<64, 256, 0, st>>>(comb_b, (size_t)rows * 16, 818 + mode, 0.5f);
+      CK(cudaStreamSynchronize(st));
+      dsk::prefill_mhc_override(mode);
+
+      // Reference: bndA writes mid = hc_post(sub_a, res, post_a, comb_a) plus production outputs;
+      // bndF(mid) writes all its outputs.
+      dsk::HcBoundary bndA;
+      bndA.sub = sub_a;
+      bndA.res = res;
+      bndA.pre = pre;
+      bndA.post = post_a;
+      bndA.comb = comb_a;
+      bndA.fn_parts = parts;
+      bndA.scale = scale;
+      bndA.base = base;
+      bndA.norm_w = nw;
+      bndA.y = mid;
+      bndA.x_out = x_a;
+      bndA.xq = xq_a;
+      bndA.xs = xs_a;
+      bndA.pre_out = pre_a;
+      bndA.post_out = post_a_out;
+      bndA.comb_out = comb_a_out;
+      bndA.proj_out = proj_a;
+      dsk::hc_boundary_p(bndA, rows, st);
+      dsk::HcBoundary bndF;
+      bndF.sub = sub_b;
+      bndF.res = mid;
+      bndF.pre = pre;
+      bndF.post = post_b;
+      bndF.comb = comb_b;
+      bndF.fn_parts = parts;
+      bndF.scale = scale;
+      bndF.base = base;
+      bndF.norm_w = nw;
+      bndF.y = y_ref;
+      bndF.x_out = x_ref;
+      bndF.xq = xq_ref;
+      bndF.xs = xs_ref;
+      bndF.pre_out = pre_ref;
+      bndF.post_out = post_ref;
+      bndF.comb_out = comb_ref;
+      bndF.proj_out = proj_ref;
+      dsk::hc_boundary_p(bndF, rows, st);
+      CK(cudaStreamSynchronize(st));
+      auto href_y = to_u8_bytes(y_ref, ny * 2);
+      auto href_x = to_u8_bytes(x_ref, nx * 2);
+      auto href_xq = to_u8_bytes(xq_ref, nxq);
+      auto href_xs = to_u8_bytes(xs_ref, nxs);
+      auto href_pre = to_u8_bytes(pre_ref, (size_t)rows * 4 * 4);
+      auto href_post = to_u8_bytes(post_ref, (size_t)rows * 4 * 4);
+      auto href_comb = to_u8_bytes(comb_ref, (size_t)rows * 16 * 4);
+      auto href_proj = to_u8_bytes(proj_ref, (size_t)rows * 25 * 4);
+      auto hrefA_x = to_u8_bytes(x_a, nx * 2);
+      auto hrefA_xq = to_u8_bytes(xq_a, nxq);
+      auto hrefA_xs = to_u8_bytes(xs_a, nxs);
+      auto hrefA_pre = to_u8_bytes(pre_a, (size_t)rows * 4 * 4);
+      auto hrefA_post = to_u8_bytes(post_a_out, (size_t)rows * 4 * 4);
+      auto hrefA_comb = to_u8_bytes(comb_a_out, (size_t)rows * 16 * 4);
+      auto hrefA_proj = to_u8_bytes(proj_a, (size_t)rows * 25 * 4);
+
+      // Candidate A: production y=nullptr path must match reference A's outputs with 0-byte diffs.
+      dsk::HcBoundary cndA;
+      cndA.sub = sub_a;
+      cndA.res = res;
+      cndA.pre = pre;
+      cndA.post = post_a;
+      cndA.comb = comb_a;
+      cndA.fn_parts = parts;
+      cndA.scale = scale;
+      cndA.base = base;
+      cndA.norm_w = nw;
+      cndA.y = nullptr;
+      cndA.x_out = x_a;
+      cndA.xq = xq_a;
+      cndA.xs = xs_a;
+      cndA.pre_out = pre_a;
+      cndA.post_out = post_a_out;
+      cndA.comb_out = comb_a_out;
+      cndA.proj_out = proj_a;
+      dsk::hc_boundary_p(cndA, rows, st);
+      CK(cudaStreamSynchronize(st));
+      auto hcndA_x = to_u8_bytes(x_a, nx * 2);
+      auto hcndA_xq = to_u8_bytes(xq_a, nxq);
+      auto hcndA_xs = to_u8_bytes(xs_a, nxs);
+      auto hcndA_pre = to_u8_bytes(pre_a, (size_t)rows * 4 * 4);
+      auto hcndA_post = to_u8_bytes(post_a_out, (size_t)rows * 4 * 4);
+      auto hcndA_comb = to_u8_bytes(comb_a_out, (size_t)rows * 16 * 4);
+      auto hcndA_proj = to_u8_bytes(proj_a, (size_t)rows * 25 * 4);
+      const size_t dAx = diff_u8(hrefA_x.data(), hcndA_x.data(), nx * 2);
+      const size_t dAxq = diff_u8(hrefA_xq.data(), hcndA_xq.data(), nxq);
+      const size_t dAxs = diff_u8(hrefA_xs.data(), hcndA_xs.data(), nxs);
+      const size_t dApre = diff_u8(hrefA_pre.data(), hcndA_pre.data(), hrefA_pre.size());
+      const size_t dApost = diff_u8(hrefA_post.data(), hcndA_post.data(), hrefA_post.size());
+      const size_t dAcomb = diff_u8(hrefA_comb.data(), hcndA_comb.data(), hrefA_comb.size());
+      const size_t dAproj = diff_u8(hrefA_proj.data(), hcndA_proj.data(), hrefA_proj.size());
+      const bool okA = dAx == 0 && dAxq == 0 && dAxs == 0 && dApre == 0 && dApost == 0 && dAcomb == 0 && dAproj == 0;
+
+      // Candidate F: in place with y==res, post_out==post_prev, comb_out==comb_prev.
+      dsk::HcBoundary cndF;
+      cndF.sub = sub_b;
+      cndF.res = res;
+      cndF.pre = pre;
+      cndF.post = post_b;
+      cndF.comb = comb_b;
+      cndF.fn_parts = parts;
+      cndF.scale = scale;
+      cndF.base = base;
+      cndF.norm_w = nw;
+      cndF.y = res;
+      cndF.x_out = x_cand;
+      cndF.xq = xq_cand;
+      cndF.xs = xs_cand;
+      cndF.pre_out = pre_cand;
+      cndF.post_out = post_a;
+      cndF.comb_out = comb_a;
+      cndF.proj_out = proj_cand;
+      cndF.sub_prev = sub_a;
+      cndF.post_prev = post_a;
+      cndF.comb_prev = comb_a;
+      cndF.discard_sub = true;
+      cndF.discard_res = true;
+      cndF.discard_sub_prev = true;
+      dsk::hc_boundary_p(cndF, rows, st);
+      CK(cudaStreamSynchronize(st));
+      auto hcnd_y = to_u8_bytes(res, ny * 2);
+      auto hcnd_x = to_u8_bytes(x_cand, nx * 2);
+      auto hcnd_xq = to_u8_bytes(xq_cand, nxq);
+      auto hcnd_xs = to_u8_bytes(xs_cand, nxs);
+      auto hcnd_pre = to_u8_bytes(pre_cand, (size_t)rows * 4 * 4);
+      auto hcnd_post = to_u8_bytes(post_a, (size_t)rows * 4 * 4);
+      auto hcnd_comb = to_u8_bytes(comb_a, (size_t)rows * 16 * 4);
+      auto hcnd_proj = to_u8_bytes(proj_cand, (size_t)rows * 25 * 4);
+      const size_t dy = diff_u8(href_y.data(), hcnd_y.data(), ny * 2);
+      const size_t dx = diff_u8(href_x.data(), hcnd_x.data(), nx * 2);
+      const size_t dxq = diff_u8(href_xq.data(), hcnd_xq.data(), nxq);
+      const size_t dxs = diff_u8(href_xs.data(), hcnd_xs.data(), nxs);
+      const size_t dpre = diff_u8(href_pre.data(), hcnd_pre.data(), href_pre.size());
+      const size_t dpost = diff_u8(href_post.data(), hcnd_post.data(), href_post.size());
+      const size_t dcomb = diff_u8(href_comb.data(), hcnd_comb.data(), href_comb.size());
+      const size_t dproj = diff_u8(href_proj.data(), hcnd_proj.data(), href_proj.size());
+      const bool okF =
+          dy == 0 && dx == 0 && dxq == 0 && dxs == 0 && dpre == 0 && dpost == 0 && dcomb == 0 && dproj == 0;
+      printf("    rows=%4d HC_V2=%d split=%d: A x=%zu xq=%zu xs=%zu pre=%zu post=%zu comb=%zu proj=%zu | "
+             "F y=%zu x=%zu xq=%zu xs=%zu pre=%zu post=%zu comb=%zu proj=%zu %s\n",
+             rows, mode, (int)cfg.split, dAx, dAxq, dAxs, dApre, dApost, dAcomb, dAproj, dy, dx, dxq, dxs, dpre,
+             dpost, dcomb, dproj, (okA && okF) ? "PASS" : "FAIL");
+      fails += !(okA && okF);
+
+      // skip_x_out on rows=512 for HC_V2=0 (r4_smem) and HC_V2=6 (v5).
+      if (rows == 512 && !cfg.split) {
+        k_fill_bf16<<<256, 256, 0, st>>>(res, nres, 813 + mode, 1.1f);
+        k_fill_f32<<<64, 256, 0, st>>>(post_a, (size_t)rows * 4, 815 + mode, 0.5f);
+        k_fill_f32<<<64, 256, 0, st>>>(comb_a, (size_t)rows * 16, 816 + mode, 0.5f);
+        CK(cudaMemsetAsync(xq_cand, 0xA5, nxq, st));
+        CK(cudaMemsetAsync(xs_cand, 0xA5, nxs, st));
+        CK(cudaStreamSynchronize(st));
+        dsk::HcBoundary cndS;
+        cndS.sub = sub_b;
+        cndS.res = res;
+        cndS.pre = pre;
+        cndS.post = post_b;
+        cndS.comb = comb_b;
+        cndS.fn_parts = parts;
+        cndS.scale = scale;
+        cndS.base = base;
+        cndS.norm_w = nw;
+        cndS.y = res;
+        cndS.x_out = x_cand;
+        cndS.xq = xq_cand;
+        cndS.xs = xs_cand;
+        cndS.pre_out = pre_cand;
+        cndS.post_out = post_a;
+        cndS.comb_out = comb_a;
+        cndS.proj_out = proj_cand;
+        cndS.sub_prev = sub_a;
+        cndS.post_prev = post_a;
+        cndS.comb_prev = comb_a;
+        cndS.discard_sub = true;
+        cndS.discard_res = true;
+        cndS.discard_sub_prev = true;
+        cndS.skip_x_out = true;
+        dsk::hc_boundary_p(cndS, rows, st);
+        CK(cudaStreamSynchronize(st));
+        auto hS_y = to_u8_bytes(res, ny * 2);
+        auto hS_xq = to_u8_bytes(xq_cand, nxq);
+        auto hS_xs = to_u8_bytes(xs_cand, nxs);
+        auto hS_pre = to_u8_bytes(pre_cand, (size_t)rows * 4 * 4);
+        auto hS_post = to_u8_bytes(post_a, (size_t)rows * 4 * 4);
+        auto hS_comb = to_u8_bytes(comb_a, (size_t)rows * 16 * 4);
+        const size_t dSy = diff_u8(href_y.data(), hS_y.data(), ny * 2);
+        const size_t dSxq = diff_u8(href_xq.data(), hS_xq.data(), nxq);
+        const size_t dSxs = diff_u8(href_xs.data(), hS_xs.data(), nxs);
+        const size_t dSpre = diff_u8(href_pre.data(), hS_pre.data(), href_pre.size());
+        const size_t dSpost = diff_u8(href_post.data(), hS_post.data(), href_post.size());
+        const size_t dScomb = diff_u8(href_comb.data(), hS_comb.data(), href_comb.size());
+        const bool okS = dSy == 0 && dSxq == 0 && dSxs == 0 && dSpre == 0 && dSpost == 0 && dScomb == 0;
+        printf("    rows=%4d HC_V2=%d skip_x_out=1: y=%zu xq=%zu xs=%zu pre=%zu post=%zu comb=%zu %s\n", rows, mode,
+               dSy, dSxq, dSxs, dSpre, dSpost, dScomb, okS ? "PASS" : "FAIL");
+        fails += !okS;
+      }
+    }
+    if (rows <= 512) dsk::hc_boundary_split(0);
+    CK(cudaFree(sub_a));
+    CK(cudaFree(sub_b));
+    CK(cudaFree(res));
+    CK(cudaFree(mid));
+    CK(cudaFree(y_ref));
+    CK(cudaFree(x_ref));
+    CK(cudaFree(x_cand));
+    CK(cudaFree(x_a));
+    CK(cudaFree(xq_ref));
+    CK(cudaFree(xs_ref));
+    CK(cudaFree(xq_cand));
+    CK(cudaFree(xs_cand));
+    CK(cudaFree(xq_a));
+    CK(cudaFree(xs_a));
+    CK(cudaFree(pre));
+    CK(cudaFree(post_a));
+    CK(cudaFree(comb_a));
+    CK(cudaFree(post_b));
+    CK(cudaFree(comb_b));
+    CK(cudaFree(pre_ref));
+    CK(cudaFree(post_ref));
+    CK(cudaFree(comb_ref));
+    CK(cudaFree(proj_ref));
+    CK(cudaFree(pre_cand));
+    CK(cudaFree(proj_cand));
+    CK(cudaFree(pre_a));
+    CK(cudaFree(post_a_out));
+    CK(cudaFree(comb_a_out));
+    CK(cudaFree(proj_a));
+  }
+  dsk::hc_boundary_split(0);
+  dsk::prefill_mhc_override(-1);
+  CK(cudaFree(fn));
+  CK(cudaFree(parts));
+  CK(cudaFree(scale));
+  CK(cudaFree(base));
+  CK(cudaFree(nw));
+  return fails;
+}
+
 int main() {
   cudaStream_t st;
   CK(cudaStreamCreate(&st));
@@ -1186,6 +1828,8 @@ int main() {
   fails += test_wqa_wkv_small_m(st);
   fails += test_wide_opt_moe(st);
   fails += test_dspark_skip_dup_moe(st);
+  fails += test_cublaslt_mxfp8_parity(st);
+  fails += test_mhc_skip_h4b_parity(st);
   CK(cudaStreamDestroy(st));
   printf("%s (%d failures)\n", fails == 0 ? "ALL PURE-FP8 PORT TESTS PASSED" : "PURE-FP8 PORT TESTS FAILED", fails);
   return fails == 0 ? 0 : 1;

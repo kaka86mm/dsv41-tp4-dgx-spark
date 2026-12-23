@@ -70,7 +70,10 @@ struct CellMap {
   std::vector<uint8_t> owner;   // [n_pos * kCols]
   std::vector<uint32_t> index;  // [n_pos * kCols]
   uint32_t count[kWorld] = {};  // records in each rank's segment
+  uint32_t count_a2a[kWorld][kWorld] = {};  // [owner][dst_rank]: records owned by `owner` needed by `dst_rank`
+  int a2a_q = 0;                            // Q used by build_a2a (> 0 when built for A2A)
   void build(const Split& s, int layer, const uint32_t* ids, int n_pos);  // ids as hash_positions
+  void build_a2a(const Split& s, int layer, const uint32_t* ids, int n_pos, int Q);
 
   // comm::allgather moves one size from every rank: the largest segment, rounded up to 16 bytes.
   // Each rank sends its count[rank] records followed by padding.
@@ -78,6 +81,13 @@ struct CellMap {
   // Where each cell's row lands in the gathered [seg_0 | seg_1 | seg_2 | seg_3]:
   // owner * seg_bytes() + index * kRowBytes. out: [n_pos * kCols], for the Engram kernel.
   void offsets(uint32_t* out) const;
+
+  // Uniform per-peer byte stride for comm::alltoall_rows: max_{o,d}(count_a2a[o][d]) * kRowBytes
+  // rounded up to 16 bytes (at least 16).
+  size_t a2a_slot_bytes() const;
+  // Byte offsets into the received [owner][a2a_slot_bytes()] buffer for dst_rank's positions
+  // [r0, r0 + n). out: [n * kCols].
+  void offsets_a2a(int dst_rank, int r0, int n, uint32_t* out) const;
 };
 
 // ---- the row store --------------------------------------------------------------------------
@@ -119,6 +129,8 @@ struct Request {
   uint8_t* out = nullptr;
   std::atomic<uint64_t>* done = nullptr;
   uint64_t seq = 0;
+  int bucket_q = 0;          // > 0: pack owned cells into 4 dst-rank buckets (d = min(p / bucket_q, kWorld - 1))
+  size_t bucket_stride = 0;  // byte stride between dst-rank buckets in `out` (from CellMap::a2a_slot_bytes())
 };
 
 struct StoreStats {

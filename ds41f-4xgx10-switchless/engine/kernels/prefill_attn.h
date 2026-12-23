@@ -93,6 +93,12 @@ struct HcBoundary {
   bool skip_x_out = false;     // Wave 13: caller will not read x_out (normed p.y); skip DRAM write when x_raw is in SMEM
   bool discard_sub = false;    // Wave 1F: discard dead L2 lines of sub after reading (128B aligned)
   bool discard_res = false;    // Wave 1F: discard dead L2 lines of res after reading (128B aligned)
+  // Phase-1 skip_h4b: when sub_prev != nullptr, recompute mid = hc_post(sub_prev, res, post_prev, comb_prev)
+  // in registers BEFORE applying hc_post(sub, mid, post, comb), eliminating the 160 MiB/layer p.mid write+read!
+  const uint16_t* sub_prev = nullptr;  // [rows][5120] previous sublayer output (e.g., attention output)
+  const float* post_prev = nullptr;    // [rows][4] previous sublayer post weights (a_post)
+  const float* comb_prev = nullptr;    // [rows][16] previous sublayer comb weights (a_comb)
+  bool discard_sub_prev = false;       // discard dead L2 lines of sub_prev after reading
 };
 void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s);
 // hc_boundary_p's rows per CTA (4, 8, 16, 32; -1: by the chunk's rows; 0: the default) and L2 prefetch

@@ -172,6 +172,7 @@ struct Store::Impl {
     Request r;
     int p = 0, c = 0;
     uint32_t k = 0, pending = 0;
+    uint32_t k_d[kWorld] = {};
     bool scanned = false, complete = false;
   };
   Active q[kQ];
@@ -288,6 +289,9 @@ struct Store::Impl {
 
   // ---- control thread side ----
   void submit(const Request& r) {
+    if (r.bucket_q < 0) die("engram: bad bucket_q %d", r.bucket_q);
+    if (r.bucket_q > 0 && (cfg.rank < 0 || r.bucket_stride < kRowBytes))
+      die("engram: bad bucket request (rank=%d, bucket_q=%d, stride=%zu)", cfg.rank, r.bucket_q, r.bucket_stride);
     const uint32_t t = q_tail.load(std::memory_order_relaxed);
     while (t - q_head.load(std::memory_order_acquire) >= kQ) {
     }
@@ -295,6 +299,7 @@ struct Store::Impl {
     a.r = r;
     a.p = a.c = 0;
     a.k = a.pending = 0;
+    std::memset(a.k_d, 0, sizeof(a.k_d));
     a.scanned = a.complete = false;
     q_tail.store(t + 1, std::memory_order_seq_cst);
     if (sleeping.load(std::memory_order_seq_cst)) wake();
@@ -355,7 +360,15 @@ struct Store::Impl {
           uint8_t* dest;
           if (cfg.rank >= 0) {
             if (sp.owner(r.layer, row) != cfg.rank) continue;
-            dest = r.out + size_t(a.k) * kRowBytes;
+            if (r.bucket_q > 0) {
+              int d = a.p / r.bucket_q;
+              if (d >= kWorld) d = kWorld - 1;
+              if (size_t(a.k_d[d] + 1) * kRowBytes > r.bucket_stride)
+                die("engram: bucket %d overflow (%u rows > stride %zu)", d, a.k_d[d] + 1, r.bucket_stride);
+              dest = r.out + size_t(d) * r.bucket_stride + size_t(a.k_d[d]) * kRowBytes;
+            } else {
+              dest = r.out + size_t(a.k) * kRowBytes;
+            }
           } else {
             dest = r.out + (size_t(a.p) * kCols + a.c) * kRowBytes;
           }
@@ -406,6 +419,11 @@ struct Store::Impl {
             a.pending++;
           }
           lookups++;
+          if (cfg.rank >= 0 && r.bucket_q > 0) {
+            int d = a.p / r.bucket_q;
+            if (d >= kWorld) d = kWorld - 1;
+            ++a.k_d[d];
+          }
           a.k++;
           did = true;
           if (queued >= batch || pend_cnt >= uint32_t(qd) * 2) {
