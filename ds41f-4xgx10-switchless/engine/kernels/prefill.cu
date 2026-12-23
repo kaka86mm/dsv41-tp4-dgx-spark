@@ -44,6 +44,7 @@ constexpr int kT13P = kInterP / 16, kT2P = kDimP / 16, kB13P = code_block_words(
 // Runtime test override hook (dsk_prefill_pure_fp8_override); -1: read the env-var default once.
 int g_test_swz = -1, g_test_tile = -1, g_test_woa = -1, g_test_up_v2 = -1, g_test_down_v2 = -1;
 int g_test_wide_opt = -1;
+int g_test_down_hq_ef = -1;
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 
@@ -5380,7 +5381,7 @@ constexpr int kDownL2V5Slab = 4160;  // 4096 + 64: shifts odd slabs by 16 SMEM b
 constexpr int kDownL2V5Smem = 9 * kDownL2V5Slab + 64 * 20 + 64 * 4;  // 38,976 B
 static_assert(kDownL2V5Smem == 38976 && 2 * kDownL2V5Smem <= 101376, "2 CTAs/SM on GB10");
 
-template <bool CS, int YMODE>
+template <bool CS, int YMODE, bool HQ_EF = false>
 __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v5(L2DownArgs a) {
   constexpr int NS = kP2P;
   extern __shared__ __align__(16) uint8_t dsm[];
@@ -5416,8 +5417,8 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v5(L2DownArgs a) {
     const int i = tid + j * 256;
     const int r = i / 36, c16 = i % 36;
     const int p = c16 >> 2, c = c16 & 3;
-    cp_async16(sA0 + p * kDownL2V5Slab + r * 64 + 32 * ((c >> 1) ^ ((r >> 1) & 1)) + 16 * (c & 1),
-               a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows);
+    cp_async16<HQ_EF>(sA0 + p * kDownL2V5Slab + r * 64 + 32 * ((c >> 1) ^ ((r >> 1) & 1)) + 16 * (c & 1),
+                      a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP + 16 * c16, r < rows, pol_ef);
   }
   cp_async_commit();
 
@@ -5519,6 +5520,14 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v5(L2DownArgs a) {
           if (p + 2 < NS) {
             load_w(b_n16w, w_nxt, p + 2);
             load_s(b_n16w, s_nxt, p + 2, fl);
+          }
+          if (p == NS - 2 && b + 1 < nb2 && (lane & 7) == 0) {
+            const int nxt_n16w = n16_w0 + 16 * (b + 1);
+            const uint8_t* wn0 = a.w.w2 + (size_t)e * kW2P + ((size_t)nxt_n16w * kP2P * 32 + lane) * 16;
+            prefetch_l2(wn0);
+            prefetch_l2(wn0 + 512);
+            prefetch_l2(wn0 + (size_t)kP2P * 512);
+            prefetch_l2(wn0 + (size_t)(kP2P + 1) * 512);
           }
         }
         const int off_swz = 32 * (blk ^ ((r_ld_base >> 1) & 1)) + 8 * t;
@@ -6612,6 +6621,165 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs_v2(comm::DevChannel ch, St
   comm::finish_grid(ch, s0 + npieces - 1);
 }
 
+// Wave 2: decoupled single-strip copy/post and RS reduce. copy_post streams the bf16 L2-hot strip into
+// its RDMA contribution buffers (zeroing them when !DISCARD, else discarding the dead L2 lines) and
+// publishes all pieces after one grid fence (no ch.arrive race across pieces).
+template <bool DISCARD>
+__global__ void __launch_bounds__(256) k_moe_strip_copy_post(comm::DevChannel ch, void* y_strip, int M, int rq,
+                                                             int cols, int strip_idx, uint64_t* s_base_dev,
+                                                             uint32_t piece) {
+  const size_t qbytes = (size_t)rq * cols * 2;
+  const uint32_t npieces = ((uint32_t)qbytes + piece - 1u) / piece;
+  const uint64_t s0 = (strip_idx == 0) ? comm::next_seq(ch) : (*s_base_dev + (uint64_t)strip_idx * npieces);
+  if (strip_idx == 0 && blockIdx.x == 0 && threadIdx.x == 0) *s_base_dev = s0;
+  const size_t pl_full = piece / 16;
+  const size_t q_u4 = (size_t)rq * (cols / 8);
+  const size_t max_u4 = (size_t)M * (cols / 8);
+  uint4* ys = reinterpret_cast<uint4*>(y_strip);
+  const int lane = threadIdx.x & 31;
+  const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int nwarps = (gridDim.x * blockDim.x) >> 5;
+  const uint64_t pol_ef = l2_policy(1);
+  for (uint32_t i = 0; i < npieces; ++i) {
+    const uint32_t len_i = (uint32_t)(qbytes - (size_t)i * piece < piece ? qbytes - (size_t)i * piece : piece);
+    const uint32_t pl = len_i / 16;
+    uint4* sb = reinterpret_cast<uint4*>(comm::send_buf(ch, s0 + i));
+    const size_t base_u = (size_t)i * pl_full;
+    for (int k = 0; k < 4; ++k) {
+      uint4* dstk = sb + (size_t)k * pl;
+      const size_t base = (size_t)k * q_u4 + base_u;
+      for (uint32_t jb = (uint32_t)warp_g * 64; jb < pl; jb += (uint32_t)nwarps * 64) {
+        for (int u = 0; u < 2; ++u) {
+          const uint32_t j = jb + u * 32 + lane;
+          const bool jok = j < pl;
+          const size_t idx = base + j;
+          uint4 outv = make_uint4(0, 0, 0, 0);
+          if (jok) {
+            if (idx < max_u4) {
+              outv = DISCARD ? __ldcs(ys + idx) : ys[idx];
+              if constexpr (!DISCARD) ys[idx] = make_uint4(0, 0, 0, 0);
+            }
+            stg128<true>(dstk + j, outv, pol_ef);
+          }
+          if constexpr (DISCARD) {
+            __syncwarp(0xFFu << (lane & ~7));
+            if (jok && (lane & 7) == 0 && idx + 7 < max_u4)
+              asm volatile("discard.global.L2 [%0], 128;" ::"l"(ys + idx) : "memory");
+          }
+        }
+      }
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned total = gridDim.x;
+    bool last = (total == 1);
+    if (!last) {
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");
+      last = atomicAdd(ch.arrive, 1u) == total - 1;
+      if (last) {
+        *ch.arrive = 0;
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+      }
+    } else {
+      asm volatile("fence.acq_rel.sys;" ::: "memory");
+    }
+    if (last) {
+      for (uint32_t i = 0; i < npieces; ++i) {
+        const uint32_t len_i =
+            (uint32_t)(qbytes - (size_t)i * piece < piece ? qbytes - (size_t)i * piece : piece);
+        comm::Flag* f = ch.post[comm::slot(s0 + i)];
+        comm::st_relaxed_sys_u64(reinterpret_cast<uint64_t*>(&f->nbytes),
+                                 (uint64_t)(4u * len_i) | ((uint64_t)comm::kOpReduceScatter << 32));
+        comm::st_release_sys(&f->seq, s0 + i);
+      }
+    }
+  }
+}
+
+template <bool POW2, bool IS_LAST>
+__global__ void __launch_bounds__(256) k_moe_strip_rs_reduce(comm::DevChannel ch, const __nv_bfloat16* sh_sub,
+                                                             int rq, int c0, int cols, __nv_bfloat16* out,
+                                                             size_t ld_out, int strip_idx,
+                                                             const uint64_t* s_base_dev, uint32_t piece) {
+  const size_t qbytes = (size_t)rq * cols * 2;
+  const uint32_t npieces = ((uint32_t)qbytes + piece - 1u) / piece;
+  const uint64_t s0 = *s_base_dev + (uint64_t)strip_idx * npieces;
+  const int colsG = cols / 8, cshift = __ffs(colsG) - 1, cmask = colsG - 1;
+  const size_t pl_full = piece / 16;
+  const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  for (uint32_t i = 0; i < npieces; ++i) {
+    const uint64_t s = s0 + i;
+    comm::wait_all(ch, s);
+    const uint32_t len_i = (uint32_t)(qbytes - (size_t)i * piece < piece ? qbytes - (size_t)i * piece : piece);
+    const uint32_t pl = len_i / 16;
+    const size_t qoff = (size_t)ch.rank * pl * 16;
+    const uint8_t* p0 = comm::src(ch, s, 0) + qoff;
+    const uint8_t* p1 = comm::src(ch, s, 1) + qoff;
+    const uint8_t* p2 = comm::src(ch, s, 2) + qoff;
+    const uint8_t* p3 = comm::src(ch, s, 3) + qoff;
+    const size_t base_u = (size_t)i * pl_full;
+    auto emit = [&](uint32_t j, uint4 v0, uint4 v1, uint4 v2, uint4 v3) {
+      const size_t uu = base_u + j;
+      int r, cg;
+      if constexpr (POW2) {
+        r = (int)(uu >> cshift);
+        cg = (int)(uu & cmask);
+      } else {
+        const uint32_t u32 = (uint32_t)uu;
+        const uint32_t cg32 = (uint32_t)colsG;
+        r = (int)(u32 / cg32);
+        cg = (int)(u32 - (uint32_t)r * cg32);
+      }
+      const int col = c0 + cg * 8;
+      float f[8];
+      comm::bf16x8_to_f32(v0, f);
+      {
+        float t[8];
+        comm::bf16x8_to_f32(v1, t);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) f[q] += t[q];
+      }
+      {
+        float t[8];
+        comm::bf16x8_to_f32(v2, t);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) f[q] += t[q];
+      }
+      {
+        float t[8];
+        comm::bf16x8_to_f32(v3, t);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) f[q] += t[q];
+      }
+      if (sh_sub) {
+        const uint4 sv = *reinterpret_cast<const uint4*>(sh_sub + (size_t)r * ld_out + col);
+        f[0] += bf16_lo(sv.x), f[1] += bf16_hi(sv.x), f[2] += bf16_lo(sv.y), f[3] += bf16_hi(sv.y);
+        f[4] += bf16_lo(sv.z), f[5] += bf16_hi(sv.z), f[6] += bf16_lo(sv.w), f[7] += bf16_hi(sv.w);
+      }
+      *reinterpret_cast<uint4*>(out + (size_t)r * ld_out + col) =
+          make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]), pack_bf16x2(f[4], f[5]),
+                     pack_bf16x2(f[6], f[7]));
+    };
+    uint32_t j = t0;
+    for (; j + stride < pl; j += 2 * stride) {
+      const size_t j1 = j + stride;
+      const size_t o0 = (size_t)j * 16, o1 = j1 * 16;
+      const uint4 a0 = comm::ld_cv16(p0 + o0), a1 = comm::ld_cv16(p1 + o0), a2 = comm::ld_cv16(p2 + o0),
+                  a3 = comm::ld_cv16(p3 + o0);
+      const uint4 b0 = comm::ld_cv16(p0 + o1), b1 = comm::ld_cv16(p1 + o1), b2 = comm::ld_cv16(p2 + o1),
+                  b3 = comm::ld_cv16(p3 + o1);
+      emit(j, a0, a1, a2, a3);
+      emit((uint32_t)j1, b0, b1, b2, b3);
+    }
+    for (; j < pl; j += stride) {
+      const size_t o0 = (size_t)j * 16;
+      emit(j, comm::ld_cv16(p0 + o0), comm::ld_cv16(p1 + o0), comm::ld_cv16(p2 + o0), comm::ld_cv16(p3 + o0));
+    }
+  }
+  if constexpr (IS_LAST) comm::finish_grid(ch, s0 + npieces - 1);
+}
+
 size_t align256(size_t b) { return (b + 255) & ~(size_t)255; }
 
 // Workspace carve-up (shared by moe_prefill and its size query).
@@ -6725,6 +6893,14 @@ int moe_down_v2_mode() {
   if (g_test_down_v2 >= 0) return g_test_down_v2;
   static const int v = []() { const char* e = std::getenv("DSGB10_PF_DOWN_V2"); return (e && *e) ? std::atoi(e) : 0; }();
   return v;
+}
+int moe_down_hq_ef_on() {
+  if (g_test_down_hq_ef >= 0) return g_test_down_hq_ef != 0;
+  static const int v = []() {
+    const char* e = std::getenv("DSGB10_PF_DOWN_HQ_EF");
+    return (e && *e) ? (std::atoi(e) != 0) : 1;
+  }();
+  return v != 0;
 }
 int moe_wide_opt_mode() {
   if (g_test_wide_opt >= 0) return g_test_wide_opt;
@@ -7183,10 +7359,14 @@ static void ensure_down_l2_v45_attrs() {
     reg4(k_moe_down_l2_v4<true, 0>, kDownL2V4Smem);
     reg4(k_moe_down_l2_v4<false, 2>, kDownL2V4Smem);
     reg4(k_moe_down_l2_v4<true, 2>, kDownL2V4Smem);
-    reg4(k_moe_down_l2_v5<false, 0>, kDownL2V5Smem);
-    reg4(k_moe_down_l2_v5<true, 0>, kDownL2V5Smem);
-    reg4(k_moe_down_l2_v5<false, 2>, kDownL2V5Smem);
-    reg4(k_moe_down_l2_v5<true, 2>, kDownL2V5Smem);
+    reg4(k_moe_down_l2_v5<false, 0, false>, kDownL2V5Smem);
+    reg4(k_moe_down_l2_v5<true, 0, false>, kDownL2V5Smem);
+    reg4(k_moe_down_l2_v5<false, 2, false>, kDownL2V5Smem);
+    reg4(k_moe_down_l2_v5<true, 2, false>, kDownL2V5Smem);
+    reg4(k_moe_down_l2_v5<false, 0, true>, kDownL2V5Smem);
+    reg4(k_moe_down_l2_v5<true, 0, true>, kDownL2V5Smem);
+    reg4(k_moe_down_l2_v5<false, 2, true>, kDownL2V5Smem);
+    reg4(k_moe_down_l2_v5<true, 2, true>, kDownL2V5Smem);
     return true;
   }();
   (void)once;
@@ -7257,12 +7437,22 @@ void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_st
           launch_pdl(cs2 ? k_moe_down_l2_v4<true, 0> : k_moe_down_l2_v4<false, 0>, dim3(gx, maxt_v2), dim3(256),
                      kDownL2V4Smem, st, true, a2);
       } else {
-        if (bf16_strip)
-          launch_pdl(cs2 ? k_moe_down_l2_v5<true, 2> : k_moe_down_l2_v5<false, 2>, dim3(gx, maxt_v2), dim3(256),
-                     kDownL2V5Smem, st, true, a2);
-        else
-          launch_pdl(cs2 ? k_moe_down_l2_v5<true, 0> : k_moe_down_l2_v5<false, 0>, dim3(gx, maxt_v2), dim3(256),
-                     kDownL2V5Smem, st, true, a2);
+        const bool hq_ef = moe_down_hq_ef_on();
+        if (bf16_strip) {
+          if (hq_ef)
+            launch_pdl(cs2 ? k_moe_down_l2_v5<true, 2, true> : k_moe_down_l2_v5<false, 2, true>, dim3(gx, maxt_v2),
+                       dim3(256), kDownL2V5Smem, st, true, a2);
+          else
+            launch_pdl(cs2 ? k_moe_down_l2_v5<true, 2, false> : k_moe_down_l2_v5<false, 2, false>, dim3(gx, maxt_v2),
+                       dim3(256), kDownL2V5Smem, st, true, a2);
+        } else {
+          if (hq_ef)
+            launch_pdl(cs2 ? k_moe_down_l2_v5<true, 0, true> : k_moe_down_l2_v5<false, 0, true>, dim3(gx, maxt_v2),
+                       dim3(256), kDownL2V5Smem, st, true, a2);
+          else
+            launch_pdl(cs2 ? k_moe_down_l2_v5<true, 0, false> : k_moe_down_l2_v5<false, 0, false>, dim3(gx, maxt_v2),
+                       dim3(256), kDownL2V5Smem, st, true, a2);
+        }
       }
       return;
     }
@@ -7366,6 +7556,60 @@ void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, boo
       if (bf16_wire) k_moe_strip_rs<false, true, false><<<blocks, 256, 0, st>>>(ch, a, piece);
       else k_moe_strip_rs<false, false, false><<<blocks, 256, 0, st>>>(ch, a, piece);
     }
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_strip_copy_post(const comm::DevChannel& ch, void* y_strip, int M, int rq, int cols,
+                         int strip_idx, uint64_t* s_base_dev, bool discard_l2, cudaStream_t st,
+                         int blocks) {
+  if (cols % 128 || cols < 128 || cols > kDimP || rq < 1 || 4 * rq < M || strip_idx < 0 || !s_base_dev ||
+      (((uintptr_t)y_strip) & 127u))
+    die("moe_strip_copy_post: columns %d, rq %d, M %d, strip %d", cols, rq, M, strip_idx);
+  const uint32_t piece = (ch.cap / 4) & ~127u;
+  const size_t qbytes = (size_t)rq * cols * 2;
+  if (piece == 0 || qbytes + piece - 1 > UINT32_MAX)
+    die("moe_strip_copy_post: piece %u qbytes %zu", piece, qbytes);
+  const uint32_t npieces = ((uint32_t)qbytes + piece - 1u) / piece;
+  if (npieces < 1 || npieces > 2) die("moe_strip_copy_post: npieces %u", npieces);
+  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  if (discard_l2)
+    k_moe_strip_copy_post<true><<<blocks, 256, 0, st>>>(ch, y_strip, M, rq, cols, strip_idx, s_base_dev, piece);
+  else
+    k_moe_strip_copy_post<false><<<blocks, 256, 0, st>>>(ch, y_strip, M, rq, cols, strip_idx, s_base_dev, piece);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_strip_rs_reduce(const comm::DevChannel& ch, const __nv_bfloat16* sh_sub, int M, int rq,
+                         int col0, int cols, __nv_bfloat16* out, size_t ld_out,
+                         int strip_idx, uint64_t* s_base_dev, bool is_last, cudaStream_t st,
+                         int blocks) {
+  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 8 ||
+      strip_idx < 0 || !s_base_dev || !out)
+    die("moe_strip_rs_reduce: columns %d +%d, rq %d, M %d, strip %d", col0, cols, rq, M, strip_idx);
+  const uint32_t piece = (ch.cap / 4) & ~127u;
+  const size_t qbytes = (size_t)rq * cols * 2;
+  if (piece == 0 || qbytes + piece - 1 > UINT32_MAX)
+    die("moe_strip_rs_reduce: piece %u qbytes %zu", piece, qbytes);
+  const uint32_t npieces = ((uint32_t)qbytes + piece - 1u) / piece;
+  if (npieces < 1 || npieces > 2) die("moe_strip_rs_reduce: npieces %u", npieces);
+  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  const int colsG = cols / 8;
+  const bool pow2 = (colsG & (colsG - 1)) == 0;
+  if (is_last) {
+    if (pow2)
+      k_moe_strip_rs_reduce<true, true><<<blocks, 256, 0, st>>>(ch, sh_sub, rq, col0, cols, out, ld_out,
+                                                                 strip_idx, s_base_dev, piece);
+    else
+      k_moe_strip_rs_reduce<false, true><<<blocks, 256, 0, st>>>(ch, sh_sub, rq, col0, cols, out, ld_out,
+                                                                  strip_idx, s_base_dev, piece);
+  } else {
+    if (pow2)
+      k_moe_strip_rs_reduce<true, false><<<blocks, 256, 0, st>>>(ch, sh_sub, rq, col0, cols, out, ld_out,
+                                                                  strip_idx, s_base_dev, piece);
+    else
+      k_moe_strip_rs_reduce<false, false><<<blocks, 256, 0, st>>>(ch, sh_sub, rq, col0, cols, out, ld_out,
+                                                                   strip_idx, s_base_dev, piece);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -7623,4 +7867,5 @@ void prefill_pure_fp8_override(int swz, int tile, int woa, int up, int down) {
   g_test_swz = swz, g_test_tile = tile, g_test_woa = woa, g_test_up_v2 = up, g_test_down_v2 = down;
 }
 void prefill_wide_opt_override(int mode) { g_test_wide_opt = mode; }
+void prefill_down_hq_ef_override(int v) { g_test_down_hq_ef = v; }
 }  // namespace dsk

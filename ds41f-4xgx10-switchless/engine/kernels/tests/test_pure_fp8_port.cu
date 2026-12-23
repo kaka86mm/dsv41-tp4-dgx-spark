@@ -19,6 +19,7 @@
 #include "kernels/dsk.h"
 #include "kernels/cublaslt_fp8.h"
 #include "kernels/prefill_attn.h"
+#include "comm/ring.h"
 
 namespace dsk {
 void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
@@ -1960,6 +1961,353 @@ static int test_mhc_skip_h4b_parity(cudaStream_t st) {
   return fails;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Wave 2 (#1): MoE dnRS overhaul tests
+//   [11a] k_moe_down_l2_v5 AT=10 (cols=512, nb2=2), HQ_EF=0/1 vs two cols=256 strips (AT=20, nb2=1),
+//         raw FP4 and ScaleCode CS=1, bf16 and fp32 strips -> 0 byte diffs.
+//   [11b] decoupled moe_strip_copy_post + moe_strip_rs_reduce loopback, 0 byte diffs vs exact host
+//         FP32-accumulated bf16 reference (+ sh_sub), seq advance semantics.
+// ---------------------------------------------------------------------------------------------
+static uint16_t det_bf16_w2(int rank, int r, int col) {
+  uint32_t h = (uint32_t)r * 73856093u ^ (uint32_t)col * 19349663u ^ (uint32_t)rank * 83492791u ^ 0x9e3779b9u;
+  h ^= h >> 15;
+  h *= 0x2c1b3c6du;
+  h ^= h >> 12;
+  const uint32_t sign = (h & 0x8000u);
+  const uint32_t exp = 112u + ((h >> 16) & 3u);
+  const uint32_t mant = h & 0x7Fu;
+  return (uint16_t)(sign | (exp << 7) | mant);
+}
+
+static int test_moe_down_v5_at10(cudaStream_t st) {
+  printf("[11a] k_moe_down_l2_v5 AT=10 cols=512 HQ_EF=0/1 vs two cols=256 strips (raw + ScaleCode)\n");
+  const int M = 2048, E = 32, P = M * 6;
+  const size_t ws_bytes = dsk::moe_prefill_workspace_bytes(M, E);
+  const WsOffsets off = ws_offsets(M, E);
+  const size_t w_b = (size_t)E * kInter * (kDim / 2), s_b = (size_t)E * kInter * (kDim / 32);
+  uint8_t *wbuf, *sbuf;
+  CK(cudaMalloc(&wbuf, w_b));
+  CK(cudaMalloc(&sbuf, s_b));
+  dsk::MoeWeights mw{};
+  mw.w1 = mw.w3 = mw.w2 = wbuf;
+  mw.s1 = mw.s3 = mw.s2 = sbuf;
+  {
+    std::vector<uint8_t> wh(w_b), sh(s_b, 124);
+    for (size_t i = 0; i < wh.size(); ++i) {
+      const uint32_t h = (uint32_t)(i * 2654435761u) ^ 41u;
+      wh[i] = (uint8_t)(((h & 1u) << 4) | ((h >> 1) & 1u));
+    }
+    CK(cudaMemcpy(wbuf, wh.data(), w_b, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(sbuf, sh.data(), s_b, cudaMemcpyHostToDevice));
+  }
+  const size_t nc2 = dsk::scale_code_words(E, kDim, kInter / 32);
+  uint32_t* code;
+  CK(cudaMalloc(&code, nc2 * 4));
+  int cbase = 0;
+  dsk::scale_code(sbuf, E, kDim, kInter / 32, code, &cbase, st);
+  CK(cudaStreamSynchronize(st));
+  dsk::MoeWeights mw_cs = mw;
+  mw_cs.c2.code = code;
+  mw_cs.c2.base4 = (uint32_t)cbase * 0x01010101u;
+
+  const size_t nxq = (size_t)M * kDim, nxs = (size_t)M * (kDim / 32);
+  uint8_t *xq, *xs;
+  int* idx;
+  float* wts;
+  void* ws;
+  CK(cudaMalloc(&xq, nxq));
+  CK(cudaMalloc(&xs, nxs));
+  CK(cudaMalloc(&idx, (size_t)M * 6 * 4));
+  CK(cudaMalloc(&wts, (size_t)M * 6 * 4));
+  CK(cudaMalloc(&ws, ws_bytes));
+  k_fill_e4m3<<<256, 256, 0, st>>>(xq, nxq, 43);
+  k_fill_scale<<<32, 256, 0, st>>>(xs, nxs, 44);
+  k_fill_routes<<<(M + 255) / 256, 256, 0, st>>>(idx, wts, M, E);
+  CK(cudaMemsetAsync(ws, 0, ws_bytes, st));
+  dsk::prefill_pure_fp8_override(0, 0, 0, 0, 0);
+  {
+    dsk::MoePCfg p1;
+    p1.phases = 1;
+    p1.fp4_act = false;
+    dsk::moe_prefill_sliced(xq, xs, M, idx, wts, E, mw, ws, nullptr, st, p1, 1, 0);
+  }
+  CK(cudaStreamSynchronize(st));
+  {
+    uint8_t* hq = static_cast<uint8_t*>(ws) + off.hq;
+    uint8_t* hs = static_cast<uint8_t*>(ws) + off.hs;
+    const size_t nhq = (size_t)P * kInter, nhs = (size_t)P * (kInter / 32);
+    std::vector<uint8_t> hhq(nhq), hhs(nhs, 127);
+    for (size_t i = 0; i < nhq; ++i) {
+      const uint32_t h = (uint32_t)(i * 2246822519u) ^ 45u;
+      hhq[i] = (uint8_t)((h & 0x80u) | 0x10u | (h & 0x07u));
+    }
+    CK(cudaMemcpy(hq, hhq.data(), nhq, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(hs, hhs.data(), nhs, cudaMemcpyHostToDevice));
+  }
+  CK(cudaStreamSynchronize(st));
+
+  void *y0, *y1, *y512;
+  CK(cudaMalloc(&y0, (size_t)M * 256 * 4));
+  CK(cudaMalloc(&y1, (size_t)M * 256 * 4));
+  CK(cudaMalloc(&y512, (size_t)M * 512 * 4));
+  int fails = 0;
+  for (bool cs : {false, true}) {
+    const dsk::MoeWeights& wcur = cs ? mw_cs : mw;
+    for (bool bf16 : {false, true}) {
+      const size_t eb = bf16 ? 2 : 4;
+      const size_t sbytes = (size_t)M * 256 * eb;
+      dsk::prefill_pure_fp8_override(0, 0, 0, 0, 3);
+      CK(cudaMemsetAsync(y0, 0, sbytes, st));
+      dsk::moe_prefill_down_at(ws, M, E, wcur, y0, bf16, 0, 256, st, false);
+      CK(cudaMemsetAsync(y1, 0, sbytes, st));
+      dsk::moe_prefill_down_at(ws, M, E, wcur, y1, bf16, 256, 256, st, false);
+      CK(cudaStreamSynchronize(st));
+      std::vector<uint8_t> h0(sbytes), h1(sbytes);
+      CK(cudaMemcpy(h0.data(), y0, sbytes, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(h1.data(), y1, sbytes, cudaMemcpyDeviceToHost));
+      for (int hq_ef : {0, 1}) {
+        dsk::prefill_down_hq_ef_override(hq_ef);
+        CK(cudaMemsetAsync(y512, 0, (size_t)M * 512 * eb, st));
+        dsk::moe_prefill_down_at(ws, M, E, wcur, y512, bf16, 0, 512, st, false);
+        CK(cudaStreamSynchronize(st));
+        std::vector<uint8_t> h512((size_t)M * 512 * eb);
+        CK(cudaMemcpy(h512.data(), y512, h512.size(), cudaMemcpyDeviceToHost));
+        size_t diffs = 0;
+        for (int m = 0; m < M; ++m) {
+          for (int c = 0; c < 512; ++c) {
+            const uint8_t* got = h512.data() + ((size_t)m * 512 + c) * eb;
+            const uint8_t* ref =
+                c < 256 ? h0.data() + ((size_t)m * 256 + c) * eb : h1.data() + ((size_t)m * 256 + (c - 256)) * eb;
+            for (size_t b = 0; b < eb; ++b) diffs += got[b] != ref[b];
+          }
+        }
+        const bool ok = diffs == 0;
+        printf("    cs=%d bf16=%d hq_ef=%d: diffs=%zu  %s\n", (int)cs, (int)bf16, hq_ef, diffs,
+               ok ? "PASS" : "FAIL");
+        fails += !ok;
+      }
+    }
+  }
+  dsk::prefill_down_hq_ef_override(-1);
+  dsk::prefill_pure_fp8_override(0, 0, 0, 0, 0);
+  CK(cudaFree(y0));
+  CK(cudaFree(y1));
+  CK(cudaFree(y512));
+  CK(cudaFree(ws));
+  CK(cudaFree(xq));
+  CK(cudaFree(xs));
+  CK(cudaFree(idx));
+  CK(cudaFree(wts));
+  CK(cudaFree(code));
+  CK(cudaFree(wbuf));
+  CK(cudaFree(sbuf));
+  return fails;
+}
+
+static int test_moe_strip_decoupled(cudaStream_t st) {
+  printf("[11b] moe_strip_copy_post + moe_strip_rs_reduce loopback\n");
+  struct Cfg {
+    int M, rq;
+  };
+  const Cfg cfgs[] = {{16384, 4096}, {11534, 2884}, {4096, 1024}};
+  const int cols = 512, ld_out = kDim;
+  const uint32_t cap = 8u << 20;
+  const uint32_t piece = (cap / 4) & ~127u;
+  comm::DevChannel ch{};
+  ch.rank = 0;
+  ch.cap = cap;
+  const size_t flag_count = (size_t)comm::kSlots * (comm::kNumWait + 1);
+  comm::Flag* flags_h = nullptr;
+  comm::Flag* flags_d = nullptr;
+  CK(cudaHostAlloc(&flags_h, flag_count * sizeof(comm::Flag), cudaHostAllocMapped));
+  CK(cudaHostGetDevicePointer((void**)&flags_d, flags_h, 0));
+  std::memset(flags_h, 0, flag_count * sizeof(comm::Flag));
+  for (int p = 0; p < comm::kSlots; ++p) {
+    for (int r = 0; r < comm::kRanks; ++r) {
+      CK(cudaMalloc(&ch.src[p][r], cap));
+      CK(cudaMemset(ch.src[p][r], 0, cap));
+    }
+    for (int w = 0; w < comm::kNumWait; ++w) ch.wait[p][w] = flags_d + p * (comm::kNumWait + 1) + w;
+    ch.post[p] = flags_d + p * (comm::kNumWait + 1) + comm::kNumWait;
+  }
+  unsigned long long* d_seq;
+  unsigned int* d_counters;
+  CK(cudaMalloc(&d_seq, 2 * sizeof(unsigned long long)));
+  CK(cudaMalloc(&d_counters, 2 * sizeof(unsigned int)));
+  ch.seq = d_seq;
+  ch.ready = d_seq + 1;
+  ch.arrive = d_counters;
+  ch.depart = d_counters + 1;
+  uint64_t* s_base_dev;
+  CK(cudaMalloc(&s_base_dev, sizeof(uint64_t)));
+  CK(cudaMemset(d_seq, 0, 2 * sizeof(unsigned long long)));
+  CK(cudaMemset(d_counters, 0, 2 * sizeof(unsigned int)));
+  CK(cudaMemset(s_base_dev, 0, sizeof(uint64_t)));
+
+  void* y_strip;
+  CK(cudaMalloc(&y_strip, (size_t)16384 * cols * 2));
+  __nv_bfloat16* sh_sub;
+  __nv_bfloat16* out;
+  const size_t max_out = (size_t)4096 * ld_out;
+  CK(cudaMalloc(&sh_sub, max_out * 2));
+  CK(cudaMalloc(&out, max_out * 2));
+  int fails = 0;
+  for (const Cfg& cfg : cfgs) {
+    const int M = cfg.M, rq = cfg.rq;
+    const int col0 = (M == 11534) ? 512 : 0;
+    const size_t qbytes = (size_t)rq * cols * 2;
+    const uint32_t npieces = ((uint32_t)qbytes + piece - 1u) / piece;
+    // Reset the fake channel to seq=10.
+    CK(cudaStreamSynchronize(st));
+    std::memset(flags_h, 0, flag_count * sizeof(comm::Flag));
+    CK(cudaMemset(d_seq, 0, 2 * sizeof(uint64_t)));
+    uint64_t seq0 = 10;
+    CK(cudaMemcpy(ch.seq, &seq0, sizeof(uint64_t), cudaMemcpyHostToDevice));
+    CK(cudaMemset(ch.ready, 0, sizeof(uint64_t)));
+    CK(cudaMemset(ch.arrive, 0, sizeof(unsigned int)));
+    CK(cudaMemset(ch.depart, 0, sizeof(unsigned int)));
+    CK(cudaMemset(s_base_dev, 0, sizeof(uint64_t)));
+    CK(cudaStreamSynchronize(st));
+
+    // Host inputs: rank 0's strip data and each rank's deterministic contributions.
+    std::vector<uint16_t> y_host((size_t)M * cols);
+    for (int r = 0; r < M; ++r)
+      for (int c = 0; c < cols; ++c) y_host[(size_t)r * cols + c] = det_bf16_w2(0, r, c);
+    std::vector<uint16_t> sh_host((size_t)rq * ld_out, 0);
+    for (int r = 0; r < rq; ++r)
+      for (int c = 0; c < cols; ++c)
+        sh_host[(size_t)r * ld_out + col0 + c] = det_bf16_w2(7, r, c);
+    CK(cudaMemcpy(sh_sub, sh_host.data(), sh_host.size() * 2, cudaMemcpyHostToDevice));
+    // Reference bf16 output (rank order 0,1,2,3 then sh_sub).
+    std::vector<uint16_t> ref((size_t)rq * cols);
+    for (int r = 0; r < rq; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        float f = bf16_to_f(det_bf16_w2(0, r, c));
+        f += bf16_to_f(det_bf16_w2(1, r, c));
+        f += bf16_to_f(det_bf16_w2(2, r, c));
+        f += bf16_to_f(det_bf16_w2(3, r, c));
+        f += bf16_to_f(sh_host[(size_t)r * ld_out + col0 + c]);
+        ref[(size_t)r * cols + c] = f32_to_bf16_rn_host(f);
+      }
+    }
+
+    for (int strip_idx = 0; strip_idx < 2; ++strip_idx) {
+      const bool discard = strip_idx == 1;
+      const bool is_last = strip_idx == 1;
+      // Restore y_strip (strip 0 with discard=false zeroes it on consume).
+      CK(cudaMemcpyAsync(y_strip, y_host.data(), y_host.size() * 2, cudaMemcpyHostToDevice, st));
+      dsk::moe_strip_copy_post(ch, y_strip, M, rq, cols, strip_idx, s_base_dev, discard, st, 48);
+      CK(cudaStreamSynchronize(st));
+      const uint64_t s_base = 11;
+      const uint64_t s0 = s_base + (uint64_t)strip_idx * npieces;
+      for (uint32_t i = 0; i < npieces; ++i) {
+        const uint32_t len_i =
+            (uint32_t)(qbytes - (size_t)i * piece < piece ? qbytes - (size_t)i * piece : piece);
+        const int sl = (int)((s0 + i) % comm::kSlots);
+        const comm::Flag* f = flags_h + sl * (comm::kNumWait + 1) + comm::kNumWait;
+        const uint32_t nb = __atomic_load_n(&f->nbytes, __ATOMIC_ACQUIRE);
+        const uint32_t op = __atomic_load_n(&f->op, __ATOMIC_ACQUIRE);
+        const uint64_t fs = __atomic_load_n(&f->seq, __ATOMIC_ACQUIRE);
+        const bool ok = nb == 4u * len_i && op == (uint32_t)comm::kOpReduceScatter && fs == s0 + i;
+        if (!ok) printf("    M=%d strip=%d piece=%u post flag mismatch: nb=%u op=%u seq=%llu\n", M,
+                        strip_idx, i, nb, op, (unsigned long long)fs);
+        fails += !ok;
+      }
+      if (!discard) {
+        std::vector<uint16_t> y_chk(y_host.size());
+        CK(cudaMemcpy(y_chk.data(), y_strip, y_chk.size() * 2, cudaMemcpyDeviceToHost));
+        size_t nz = 0;
+        for (uint16_t v : y_chk) nz += v != 0;
+        if (nz) printf("    M=%d strip=%d y_strip not zeroed: %zu\n", M, strip_idx, nz);
+        fails += nz != 0;
+        if (M < 4 * rq) {
+          // Verify copy_post zero padding for rows >= M in the last quarter's tail (last piece).
+          const uint32_t i_last = npieces - 1;
+          const uint32_t len_last =
+              (uint32_t)(qbytes - (size_t)i_last * piece < piece ? qbytes - (size_t)i_last * piece : piece);
+          const uint32_t pl_last = len_last / 16;
+          const int sl = (int)((s0 + i_last) % comm::kSlots);
+          std::vector<uint16_t> tail((size_t)(4 * rq - M) * cols);
+          const size_t off = (size_t)3 * pl_last * 16 + len_last - tail.size() * 2;
+          CK(cudaMemcpy(tail.data(), ch.src[sl][0] + off, tail.size() * 2, cudaMemcpyDeviceToHost));
+          size_t nz = 0;
+          for (uint16_t v : tail) nz += v != 0;
+          if (nz) printf("    M=%d strip=%d padding not zero: %zu\n", M, strip_idx, nz);
+          fails += nz != 0;
+        }
+      }
+      // Simulate ranks 1..3 arrivals for each piece of this strip.
+      for (uint32_t i = 0; i < npieces; ++i) {
+        const uint32_t len_i =
+            (uint32_t)(qbytes - (size_t)i * piece < piece ? qbytes - (size_t)i * piece : piece);
+        const int sl = (int)((s0 + i) % comm::kSlots);
+        for (int rk = 1; rk < comm::kRanks; ++rk) {
+          std::vector<uint16_t> buf((size_t)2 * len_i, 0);
+          const size_t qelems = len_i / 2;  // bf16 elements in one quarter's piece
+          size_t qe = (size_t)i * (piece / 2);
+          int rr = (int)(qe / (size_t)cols);
+          int cc = (int)(qe - (size_t)rr * cols);
+          for (size_t e = 0; e < qelems; ++e) {
+            for (int q = 0; q < 4; ++q) {
+              const int gr = q * rq + rr;
+              buf[(size_t)q * qelems + e] = gr < M ? det_bf16_w2(rk, gr, cc) : 0;
+            }
+            if (++cc == cols) {
+              cc = 0;
+              ++rr;
+            }
+          }
+          CK(cudaMemcpy(ch.src[sl][rk], buf.data(), buf.size() * 2, cudaMemcpyHostToDevice));
+        }
+        const uint64_t s = s0 + i;
+        for (int w = 0; w < comm::kNumWait; ++w)
+          __atomic_store_n(&flags_h[sl * (comm::kNumWait + 1) + w].seq, s, __ATOMIC_RELEASE);
+      }
+      __sync_synchronize();
+      CK(cudaMemsetAsync(out, 0, (size_t)rq * ld_out * 2, st));
+      dsk::moe_strip_rs_reduce(ch, sh_sub, M, rq, col0, cols, out, ld_out, strip_idx, s_base_dev, is_last,
+                               st, 8);
+      CK(cudaStreamSynchronize(st));
+      uint64_t seq_now = 0;
+      CK(cudaMemcpy(&seq_now, ch.seq, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+      const uint64_t seq_exp = is_last ? (s0 + npieces - 1) : seq0;
+      if (seq_now != seq_exp) printf("    M=%d strip=%d seq=%llu expected %llu\n", M, strip_idx,
+                                      (unsigned long long)seq_now, (unsigned long long)seq_exp);
+      fails += seq_now != seq_exp;
+      std::vector<uint16_t> out_host((size_t)rq * ld_out);
+      CK(cudaMemcpy(out_host.data(), out, out_host.size() * 2, cudaMemcpyDeviceToHost));
+      size_t diffs = 0;
+      for (int r = 0; r < rq; ++r) {
+        const uint16_t* g = out_host.data() + (size_t)r * ld_out + col0;
+        const uint16_t* e = ref.data() + (size_t)r * cols;
+        for (int c = 0; c < cols; ++c) diffs += g[c] != e[c];
+      }
+      const bool ok = diffs == 0;
+      printf("    M=%d rq=%d npieces=%u strip=%d discard=%d is_last=%d: diffs=%zu seq=%llu  %s\n", M, rq,
+             npieces, strip_idx, (int)discard, (int)is_last, diffs, (unsigned long long)seq_now,
+             ok ? "PASS" : "FAIL");
+      fails += !ok;
+    }
+  }
+  CK(cudaFree(out));
+  CK(cudaFree(sh_sub));
+  CK(cudaFree(y_strip));
+  CK(cudaFree(s_base_dev));
+  CK(cudaFree(d_seq));
+  CK(cudaFree(d_counters));
+  for (int p = 0; p < comm::kSlots; ++p)
+    for (int r = 0; r < comm::kRanks; ++r) CK(cudaFree(ch.src[p][r]));
+  CK(cudaFreeHost(flags_h));
+  return fails;
+}
+
+static int test_wave2_moe_dnrs(cudaStream_t st) {
+  int fails = 0;
+  fails += test_moe_down_v5_at10(st);
+  fails += test_moe_strip_decoupled(st);
+  return fails;
+}
+
 int main() {
   cudaStream_t st;
   CK(cudaStreamCreate(&st));
@@ -1975,6 +2323,7 @@ int main() {
   fails += test_dspark_skip_dup_moe(st);
   fails += test_cublaslt_mxfp8_parity(st);
   fails += test_mhc_skip_h4b_parity(st);
+  fails += test_wave2_moe_dnrs(st);
   CK(cudaStreamDestroy(st));
   printf("%s (%d failures)\n", fails == 0 ? "ALL PURE-FP8 PORT TESTS PASSED" : "PURE-FP8 PORT TESTS FAILED", fails);
   return fails == 0 ? 0 : 1;
