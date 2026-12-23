@@ -80,6 +80,41 @@ __global__ void k_fill_routes(int* idx, float* wts, int M, int E) {
     wts[r * 6 + k] = 0.1f + 0.05f * (float)k;
   }
 }
+// Wave 3A routing: a few hot experts get hundreds of picks (> 256) while many cold experts get ~40
+// picks each (10..80), so the P43A work queue interleaves hot multi-tile and cold single-tile experts.
+__global__ void k_fill_routes_wave3a(int* idx, float* wts, int M, int E) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= M) return;
+  const int hot = E >= 8 ? 4 : (E >= 2 ? E / 2 : 1);
+  const int cold = E - hot;
+  const long long total = (long long)M * 6;
+  long long cold_total = cold > 0 ? (long long)cold * 40 : 0;
+  if (cold_total > total / 2) cold_total = total / 2;
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const long long i = (long long)r * 6 + k;
+    const long long c0 = (i * cold_total) / total;
+    const long long c1 = ((i + 1) * cold_total) / total;
+    const bool is_cold = cold > 0 && c1 != c0;
+    const int e = is_cold ? hot + (int)(c0 % cold) : (int)((i - c0) % hot);
+    idx[r * 6 + k] = e;
+    wts[r * 6 + k] = 0.1f + 0.05f * (float)k;
+  }
+}
+// Realistic 1-bit ScaleCode weight scales: ~99% in {124, 125} + ~1% outlier 127 so both code & raw paths run.
+__global__ void k_fill_scale_cs_realistic(uint8_t* p, size_t n, uint32_t s) {
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const uint32_t h = h32(i, s);
+    p[i] = ((h & 0xFFFu) == 0u) ? (uint8_t)127 : (uint8_t)(124 + (h & 1u));
+  }
+}
+// Small finite e2m1 nibbles (0..7) for wave 3A MoE up weight tests.
+__global__ void k_fill_e2m1_small(uint8_t* p, size_t n, uint32_t s) {
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const uint32_t h = h32(i, s);
+    p[i] = (uint8_t)(h & 0x77u);
+  }
+}
 // Skewed but realistic routing: 75% of rows pick hot experts 0..5 (so some tiles have > 16 rows for
 // k_moe_up_p_big/k_moe_down_p_big), 25% spread across cold experts 16..E-1 (rows <= 16 for the
 // k_moe_up_wide16_512/k_moe_down_wide16_sA path).
@@ -407,6 +442,10 @@ static WsOffsets ws_offsets(int M, int E) {
   take((size_t)M * (kInter / 32));
   take(P * kDim * 2);
   take((size_t)M * kDim * 2);
+  const size_t max_upw = 3u * ((size_t)E + P / 96u + 1u);
+  take(4);
+  take(4);
+  take(max_upw * 16);
   return {hq, hs, pos_of, o};
 }
 
@@ -2301,6 +2340,164 @@ static int test_moe_strip_decoupled(cudaStream_t st) {
   return fails;
 }
 
+// Wave 3A: persistent warp-specialized MoE up k_moe_up_v8_pipe (96x192x64) + P43A queue + tiles128 order.
+static int test_wave3a_moe_up_v8_pipe(cudaStream_t st) {
+  printf("[12] moe_prefill_sliced !fp4_act UP_V2=2 vs UP_V2=8 (96x192x64 P43A, CS, ag_slices) cold-L2 64 MiB\n");
+  int fails = 0;
+  uint8_t* flush = nullptr;
+  const size_t flush_bytes = (size_t)64u << 20;
+  CK(cudaMalloc(&flush, flush_bytes));
+  const int Ms[4] = {1024, 4096, 11534, 16384};
+  for (int ci = 0; ci < 4; ++ci) {
+    const int M = Ms[ci];
+    const int E = (M == 16384) ? 384 : 64;
+    const int P = M * 6;
+    const size_t ws_bytes = dsk::moe_prefill_workspace_bytes(M, E);
+    const WsOffsets off = ws_offsets(M, E);
+    if (off.total != ws_bytes) {
+      printf("    workspace offset mismatch M=%d E=%d: calc %zu vs api %zu\n", M, E, off.total, ws_bytes);
+      fails++;
+      continue;
+    }
+    const size_t w_b = (size_t)E * kInter * (kDim / 2);
+    const size_t s_b = (size_t)E * kInter * (kDim / 32);
+    uint8_t *wbuf = nullptr, *sbuf = nullptr;
+    CK(cudaMalloc(&wbuf, w_b));
+    CK(cudaMalloc(&sbuf, s_b));
+    k_fill_e2m1_small<<<256, 256, 0, st>>>(wbuf, w_b, 71u + (uint32_t)M);
+    k_fill_scale_cs_realistic<<<32, 256, 0, st>>>(sbuf, s_b, 72u + (uint32_t)M);
+    dsk::MoeWeights mw{};
+    mw.w1 = mw.w3 = mw.w2 = wbuf;
+    mw.s1 = mw.s3 = mw.s2 = sbuf;
+    // ScaleCode (CS=true) with forced raw-override flags for steps 0 and 1 of expert 0, nq16=0: both
+    // the 1-bit code path and the raw fallback path execute.
+    const size_t nc13 = dsk::scale_code_words(E, kInter, kDim / 32);
+    uint32_t* code = nullptr;
+    CK(cudaMalloc(&code, nc13 * sizeof(uint32_t)));
+    int cbase = 0;
+    dsk::scale_code(sbuf, E, kInter, kDim / 32, code, &cbase, st);
+    const size_t kP1 = (size_t)kDim / 64;
+    uint32_t fw = 0;
+    CK(cudaMemcpy(&fw, code + kP1, 4, cudaMemcpyDeviceToHost));
+    fw |= 3u;
+    CK(cudaMemcpy(code + kP1, &fw, 4, cudaMemcpyHostToDevice));
+    dsk::MoeWeights mw_cs = mw;
+    mw_cs.c1 = {code, (uint32_t)cbase * 0x01010101u};
+    mw_cs.c3 = {code, (uint32_t)cbase * 0x01010101u};
+
+    const size_t nxq = (size_t)M * kDim, nxs = (size_t)M * (kDim / 32);
+    uint8_t *xq_lin = nullptr, *xs_lin = nullptr, *xq_sl = nullptr, *xs_sl = nullptr;
+    int* idx = nullptr;
+    float* wts = nullptr;
+    void* ws = nullptr;
+    CK(cudaMalloc(&xq_lin, nxq));
+    CK(cudaMalloc(&xs_lin, nxs));
+    CK(cudaMalloc(&idx, (size_t)P * 4));
+    CK(cudaMalloc(&wts, (size_t)P * 4));
+    CK(cudaMalloc(&ws, ws_bytes));
+    k_fill_e4m3<<<256, 256, 0, st>>>(xq_lin, nxq, 73u + (uint32_t)M);
+    k_fill_scale<<<32, 256, 0, st>>>(xs_lin, nxs, 74u + (uint32_t)M);
+    k_fill_routes_wave3a<<<(M + 255) / 256, 256, 0, st>>>(idx, wts, M, E);
+    const int Q = ((M + 3) / 4 + 7) & ~7;
+    if (M == 4096) {
+      CK(cudaMalloc(&xq_sl, nxq));
+      CK(cudaMalloc(&xs_sl, nxs));
+      k_to_slice_major<<<M, 256, 0, st>>>(xq_lin, xs_lin, xq_sl, xs_sl, Q, 2, kDim);
+    }
+    const size_t hq_bytes = (size_t)P * kInter, hs_bytes = (size_t)P * (kInter / 32);
+    dsk::MoePCfg p1;
+    p1.phases = 1;
+    p1.fp4_act = false;
+    dsk::MoePCfg p4;
+    p4.phases = 4;
+    p4.fp4_act = false;
+
+    for (int S : {1, 2}) {
+      if (S == 2 && M != 4096) continue;
+      const uint8_t* xq_u = S == 1 ? xq_lin : xq_sl;
+      const uint8_t* xs_u = S == 1 ? xs_lin : xs_sl;
+      const int ag_q = S == 1 ? 0 : Q;
+      dsk::prefill_pure_fp8_override(0, 0, 0, 2, 0);
+      dsk::prefill_up_p43a_override(1, 0);
+      CK(cudaMemset(ws, 0, ws_bytes));
+      dsk::moe_prefill_sliced(xq_lin, xs_lin, M, idx, wts, E, mw, ws, nullptr, st, p1, 1, 0);
+      CK(cudaStreamSynchronize(st));
+      std::vector<int> ref_pos(P);
+      CK(cudaMemcpy(ref_pos.data(), static_cast<uint8_t*>(ws) + off.pos_of, (size_t)P * 4,
+                    cudaMemcpyDeviceToHost));
+      CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hq, 0xA5, hq_bytes, st));
+      CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hs, 0x5A, hs_bytes, st));
+      dsk::moe_prefill_sliced(xq_u, xs_u, M, idx, wts, E, mw, ws, nullptr, st, p4, S, ag_q);
+      CK(cudaStreamSynchronize(st));
+      std::vector<uint8_t> ref_hq(hq_bytes), ref_hs(hs_bytes);
+      CK(cudaMemcpy(ref_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(ref_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
+      const int reps = M >= 11534 ? 1 : 2;
+      float t_v2 = 0.f;
+      if (S == 1) {
+        dsk::prefill_pure_fp8_override(0, 0, 0, 2, 0);
+        dsk::prefill_up_p43a_override(1, 0);
+        t_v2 = time_ms_cold(
+            [&] {
+              dsk::moe_prefill_sliced(xq_u, xs_u, M, idx, wts, E, mw, ws, nullptr, st, p4, S, ag_q);
+            },
+            flush, flush_bytes, st, reps);
+      }
+      for (int cs = 0; cs < 2; ++cs) {
+        const dsk::MoeWeights& wuse = cs ? mw_cs : mw;
+        for (int p43a : {1, 0}) {
+          dsk::prefill_pure_fp8_override(0, 0, 0, 8, 0);
+          dsk::prefill_up_p43a_override(p43a, 0);
+          // Rebuild buckets/scatter with UP_V2=8 so up_work reflects p43a (perm may differ -> mapped diff).
+          dsk::moe_prefill_sliced(xq_lin, xs_lin, M, idx, wts, E, wuse, ws, nullptr, st, p1, 1, 0);
+          CK(cudaStreamSynchronize(st));
+          CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hq, 0xA5, hq_bytes, st));
+          CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hs, 0x5A, hs_bytes, st));
+          dsk::moe_prefill_sliced(xq_u, xs_u, M, idx, wts, E, wuse, ws, nullptr, st, p4, S, ag_q);
+          CK(cudaStreamSynchronize(st));
+          std::vector<uint8_t> got_hq(hq_bytes), got_hs(hs_bytes);
+          std::vector<int> got_pos(P);
+          CK(cudaMemcpy(got_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(got_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(got_pos.data(), static_cast<uint8_t*>(ws) + off.pos_of, (size_t)P * 4,
+                        cudaMemcpyDeviceToHost));
+          const size_t dq = diff_u8_mapped(ref_hq, got_hq, ref_pos, got_pos, kInter, P);
+          const size_t ds = diff_u8_mapped(ref_hs, got_hs, ref_pos, got_pos, kInter / 32, P);
+          const bool ok = dq == 0 && ds == 0;
+          float t_v8 = 0.f;
+          if (S == 1) {
+            dsk::prefill_pure_fp8_override(0, 0, 0, 8, 0);
+            dsk::prefill_up_p43a_override(p43a, 0);
+            t_v8 = time_ms_cold(
+                [&] {
+                  dsk::moe_prefill_sliced(xq_u, xs_u, M, idx, wts, E, wuse, ws, nullptr, st, p4, S, ag_q);
+                },
+                flush, flush_bytes, st, reps);
+          }
+          printf("    M=%5d E=%3d ag_slices=%d CS=%d p43a=%d: hq diffs=%zu hs diffs=%zu  v2_cold %.3f ms  v8_cold %.3f ms  "
+                 "speedup %.2fx %s\n",
+                 M, E, S, cs, p43a, dq, ds, t_v2, t_v8, t_v8 > 0.f ? t_v2 / t_v8 : 0.f, ok ? "PASS" : "FAIL");
+          fails += !ok;
+        }
+      }
+    }
+    CK(cudaFree(ws));
+    CK(cudaFree(xq_lin));
+    CK(cudaFree(xs_lin));
+    if (xq_sl) CK(cudaFree(xq_sl));
+    if (xs_sl) CK(cudaFree(xs_sl));
+    CK(cudaFree(idx));
+    CK(cudaFree(wts));
+    CK(cudaFree(wbuf));
+    CK(cudaFree(sbuf));
+    CK(cudaFree(code));
+  }
+  CK(cudaFree(flush));
+  dsk::prefill_up_p43a_override(-1, -1);
+  dsk::prefill_pure_fp8_override(0, 0, 0, 0, 0);
+  return fails;
+}
+
 static int test_wave2_moe_dnrs(cudaStream_t st) {
   int fails = 0;
   fails += test_moe_down_v5_at10(st);
@@ -2324,6 +2521,7 @@ int main() {
   fails += test_cublaslt_mxfp8_parity(st);
   fails += test_mhc_skip_h4b_parity(st);
   fails += test_wave2_moe_dnrs(st);
+  fails += test_wave3a_moe_up_v8_pipe(st);
   CK(cudaStreamDestroy(st));
   printf("%s (%d failures)\n", fails == 0 ? "ALL PURE-FP8 PORT TESTS PASSED" : "PURE-FP8 PORT TESTS FAILED", fails);
   return fails == 0 ? 0 : 1;
