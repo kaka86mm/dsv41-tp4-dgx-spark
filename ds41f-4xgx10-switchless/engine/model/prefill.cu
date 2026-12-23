@@ -59,6 +59,10 @@ static bool pf_lean_mem_on() {
   static const bool v = pf_env_flag("DSGB10_PF_LEAN_MEM");
   return v;
 }
+static bool pf_decoupled_rs_on() {
+  static const bool v = pf_env_flag("DSGB10_PF_DECOUPLED_RS");
+  return v;
+}
 static bool pf_qnorm_fuse_on() {
   static const bool v = pf_env_flag("DSGB10_PF_QNORM_FUSE");
   return v;
@@ -293,7 +297,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     CUDA_CHECK(cudaMemset(raw, 0, 2 * strip_bytes));
     p.ymoe_strip[0] = raw;
     p.ymoe_strip[1] = raw + strip_bytes;
+    p.ymoe_strip_alloc_bytes = 2 * strip_bytes;
   }
+  p.rs_sbase = dalloc<uint64_t>(1);
   if (p.dp_sh) {
     p.shq_dp = dalloc<uint8_t>((size_t)Q * kRanks * kInterPart);
     p.shs_dp = dalloc<uint8_t>((size_t)Q * (kRanks * kInterPart / 32));
@@ -713,7 +719,7 @@ void Model::Impl::engram_apply_p(int L, int M, int set, bool allow_dedup) {
   else
     ops::engram_pack(p.e_gath, off_ptr, n, p.e_xq, p.e_xs, st);
   const size_t wb = (size_t)kEngramN * kEngramK, sb = (size_t)kEngramN / 32 * (kEngramK / 32);
-  if (p.use_cublaslt && gm >= 128 && g.eskv_swz) {
+  if (p.use_cublaslt && g.eskv_swz) {
     const size_t e_swz_b = dsk::cublaslt_scale_swz_bytes(kEngramN, kEngramK);
     for (int r = 0; r < kRanks; ++r)
       dsk::gemm_fp8_rm_cublaslt(p.e_xq, p.e_xs, gm, g.ewkv + (size_t)r * wb,
@@ -1012,7 +1018,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const loop::LayerLoRA* ll = active_loop_lora(L);
   const bool use_skip_h4b = pf_skip_h4b_on() && L < 20 && opt.wave_probe == 0 && !ll;
   if (n > 0) {
-    if (p.use_cublaslt && n >= 128 && g.sqa_swz && g.skv_swz) {
+    if (p.use_cublaslt && g.sqa_swz && g.skv_swz) {
       dsk::gemm_fp8_rm_cublaslt(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.wqa, g.sqa_swz,
                                 g.sqa, kQLora, kDim, p.qa + (size_t)r0 * kQLora, st);
       dsk::gemm_fp8_rm_cublaslt(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.wkv, g.skv_swz,
@@ -1124,7 +1130,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         dsk::gemm_mxf4_k64_p(q4, s4, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
       } else if (qnorm_fuse && !g.wqb_4) {
         attn::q_norm_act_quant(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), p.qq, p.qs, n, st);
-        if (p.use_cublaslt && n >= 128 && g.sqb_swz) {
+        if (p.use_cublaslt && g.sqb_swz) {
           dsk::gemm_fp8_rm_cublaslt(p.qq, p.qs, n, g.wqb, g.sqb_swz, g.sqb, kRanks * kQ, kQLora, p.q, st);
         } else {
           const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
@@ -1133,7 +1139,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       } else {
         attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
         dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
-        if (p.use_cublaslt && n >= 128 && g.sqb_swz) {
+        if (p.use_cublaslt && g.sqb_swz) {
           dsk::gemm_fp8_rm_cublaslt(p.qq, p.qs, n, g.wqb, g.sqb_swz, g.sqb, kRanks * kQ, kQLora, p.q, st);
         } else {
           const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
@@ -1203,7 +1209,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       bf16* attn_sub = use_skip_h4b ? p.mid : p.sub;
       if (g.wob_4) {
         dsk::gemm_mxf4_k64_p(p.oq, p.os, n, g.wob_4, g.sob_4, kDim, kRanks * kOPart, attn_sub, st);
-      } else if (p.use_cublaslt && n >= 128 && g.sob_all_swz) {
+      } else if (p.use_cublaslt && g.sob_all_swz) {
         dsk::gemm_fp8_rm_cublaslt(p.oq, p.os, n, g.wob_all, g.sob_all_swz, g.sob_all, kDim, kRanks * kOPart,
                                   attn_sub, st);
       } else {
@@ -1506,12 +1512,14 @@ static const int* pf_rsb() {
   return b;
 }
 
-// DSGB10_PF_L2_PIN=1|2|3: per-layer scoped persisting-L2 pinning of MoE strip buffers ONLY around
+// DSGB10_PF_L2_PIN=1|2|3|5: per-layer scoped persisting-L2 pinning of MoE strip buffers ONLY around
 // the FFN down+RS strip loop (resetting cudaLimitPersistingL2CacheSize back to 0 right after rs_join
 // so persisting lines never starve attention/boundary/GEMMs on GB10's 24 MiB L2).
 // Mode 1: pin ping-pong pair when pair_bytes <= persist_cap (for M > 4096).
 // Mode 2: mode 1 + single-strip fallback when only one strip fits.
 // Mode 3: force single-strip pinning (smaller L2 footprint for wide strips like AT=10).
+// Mode 5: chunk-scoped persisting L2 limit for encoder L0..19 + per-layer async accessPolicyWindow
+//         + discard.global.L2 at strip ng - 1, zero cudaStreamSynchronize inside L0..19.
 static int pf_l2_pin_mode() {
   static const int v = [] {
     const char* e = std::getenv("DSGB10_PF_L2_PIN");
@@ -1539,6 +1547,57 @@ static void set_l2_persist_window(cudaStream_t s, void* ptr, size_t bytes) {
   }
   CUDA_CHECK(cudaStreamSetAttribute(s, cudaStreamAttributeAccessPolicyWindow, &attr));
 }
+
+// Wave 2: chunk-scoped persisting-L2 limit (mode 5) for encoder layers. The constructor sets the
+// device limit once per chunk; ffn_p installs/clears per-layer accessPolicyWindow asynchronously
+// (no cudaStreamSynchronize inside L0..19). reset() returns the limit to 0 before decoder layers.
+struct ScopedChunkL2Pin {
+  Prefill& p;
+  cudaStream_t st;
+  ScopedChunkL2Pin(Prefill& p_, const comm::DevChannel& ch, cudaStream_t st_, int M) : p(p_), st(st_) {
+    if (pf_l2_pin_mode() == 5 && M > 4096 && p.moe_at > 0 && !dsk::moe_prefill_fuses(M)) {
+      static const bool at_auto =
+          !std::getenv("DSGB10_PF_MOE_AT_AUTO") || std::atoi(std::getenv("DSGB10_PF_MOE_AT_AUTO")) != 0;
+      const int Q = q_rows(M);
+      const uint32_t piece = (ch.cap / 4) & ~127u;
+      const int scols_dec = kDim / p.moe_at;
+      const size_t qbytes_dec = (size_t)Q * scols_dec * 2;
+      const uint32_t npieces_dec = piece > 0 ? (uint32_t)((qbytes_dec + piece - 1) / piece) : 99u;
+      const bool dec = pf_decoupled_rs_on() && p.moe_at_bf16 && p.moe_bf16rs && p.dp_sh &&
+                       (((uintptr_t)p.ymoe_strip[0]) & 127u) == 0 && (scols_dec % 128 == 0) &&
+                       piece > 0 && (qbytes_dec + piece - 1 <= UINT32_MAX) &&
+                       npieces_dec >= 1 && npieces_dec <= 2;
+      const int ng = dec ? p.moe_at : (at_auto && p.moe_at == 10 && p.moe_at_bf16 && M > 4096) ? 20 : p.moe_at;
+      const int scols = kDim / ng;
+      const size_t strip_bytes = (size_t)4 * Q * scols * (p.moe_at_bf16 ? 2 : 4);
+      const size_t persist_cap = std::min<size_t>(pf_l2_persist_max(), 18u << 20);
+      const size_t pair_bytes = (size_t)(p.ymoe_strip[1] - p.ymoe_strip[0]) + strip_bytes;
+      const size_t lim = dec ? strip_bytes : (pair_bytes <= persist_cap ? pair_bytes : strip_bytes);
+      if (lim >= (4u << 20) && lim <= persist_cap) {
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, lim));
+        p.l2_pin_limit_active = lim;
+      }
+    }
+  }
+  void reset(bool no_throw = false) noexcept {
+    if (p.l2_pin_limit_active > 0) {
+      if (no_throw) {
+        (void)cudaStreamSynchronize(st);
+        cudaStreamAttrValue attr{};
+        (void)cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
+        (void)cudaStreamSetAttribute(p.cs, cudaStreamAttributeAccessPolicyWindow, &attr);
+        (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+      } else {
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        set_l2_persist_window(st, nullptr, 0);
+        set_l2_persist_window(p.cs, nullptr, 0);
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
+      }
+      p.l2_pin_limit_active = 0;
+    }
+  }
+  ~ScopedChunkL2Pin() { reset(true); }
+};
 
 void Model::Impl::ffn_p(int L, int M) {
   NVTX_RANGE("ffn L%02d", L);
@@ -1638,7 +1697,7 @@ void Model::Impl::ffn_p(int L, int M) {
           dsk::gemm_fp8_swiglu_p(p.yq + qoff * kDim, p.ys + qoff * (kDim / 32), ns, g.sh_w1, g.sh_s1, g.sh_w3, g.sh_s3,
                                  kRanks * kInterPart, kDim, p.shq_dp + (size_t)off * (kRanks * kInterPart),
                                  p.shs_dp + (size_t)off * (kRanks * kInterPart / 32), st);
-          if (p.use_cublaslt && ns >= 128 && g.sh_s2_swz) {
+          if (p.use_cublaslt && g.sh_s2_swz) {
             dsk::gemm_fp8_rm_cublaslt(p.shq_dp + (size_t)off * (kRanks * kInterPart),
                                       p.shs_dp + (size_t)off * (kRanks * kInterPart / 32), ns, g.sh_w2, g.sh_s2_swz,
                                       g.sh_s2, kDim, kRanks * kInterPart, p.sh_sub + (size_t)off * kDim, st);
@@ -1651,7 +1710,7 @@ void Model::Impl::ffn_p(int L, int M) {
       } else {
         dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
                                g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);
-        if (p.use_cublaslt && n >= 128 && g.sh_s2_swz) {
+        if (p.use_cublaslt && g.sh_s2_swz) {
           dsk::gemm_fp8_rm_cublaslt(p.shq_dp, p.shs_dp, n, g.sh_w2, g.sh_s2_swz, g.sh_s2, kDim, kRanks * kInterPart,
                                     p.sh_sub, st);
         } else {
@@ -1696,44 +1755,99 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool use_fuse_bf16rs = fuses && p.moe_bf16rs && fstrips > 0;
   bool pin_clear = false;
   bool pin_single = false;
+  bool pin_async_clear = false;
+  static const bool zero_on_consume = [] {
+    const char* e = std::getenv("DSGB10_PF_ZERO_ON_CONSUME");
+    return e && std::atoi(e) != 0;
+  }();
   if (!fuses && p.moe_at > 0) {
     static const bool at_auto = !std::getenv("DSGB10_PF_MOE_AT_AUTO") || std::atoi(std::getenv("DSGB10_PF_MOE_AT_AUTO")) != 0;
-    const int ng = (at_auto && p.moe_at == 10 && p.moe_at_bf16 && M > 4096) ? 20 : p.moe_at;
-    const int scols = kDim / ng;
-    const size_t strip_bytes = (size_t)4 * Q * scols * (p.moe_at_bf16 ? 2 : 4);
-    const size_t persist_cap = std::min<size_t>(pf_l2_persist_max(), 18u << 20);
-    const int pin_mode = pf_l2_pin_mode();
-    const bool pin_on = pin_mode > 0 && pin_mode <= 3 && M > 4096 && persist_cap >= (4u << 20);
-    const size_t pair_bytes = (size_t)(p.ymoe_strip[1] - p.ymoe_strip[0]) + strip_bytes;
-    if (pin_on && pin_mode != 3 && 2 * strip_bytes <= persist_cap && pair_bytes <= persist_cap) {
-      CUDA_CHECK(cudaStreamSynchronize(st));
-      CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pair_bytes));
-      set_l2_persist_window(st, p.ymoe_strip[0], pair_bytes);
-      set_l2_persist_window(p.cs, p.ymoe_strip[0], pair_bytes);
-      pin_clear = true;
-    } else if (pin_on && pin_mode >= 2 && strip_bytes <= persist_cap) {
-      CUDA_CHECK(cudaStreamSynchronize(st));
-      CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, strip_bytes));
-      pin_single = true;
-      pin_clear = true;
-    }
-    for (int c = 0; c < ng; ++c) {
-      if (c >= 2) CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_rs_done[c & 1], 0));
-      void* sbuf = p.ymoe_strip[c & 1];
-      if (pin_single) {
+    const uint32_t piece = (ch.cap / 4) & ~127u;
+    const int ng_dec = p.moe_at;
+    const int scols_dec = kDim / ng_dec;
+    const size_t qbytes_dec = (size_t)Q * scols_dec * 2;
+    const uint32_t npieces_dec = piece > 0 ? (uint32_t)((qbytes_dec + piece - 1) / piece) : 99u;
+    const bool use_decoupled = pf_decoupled_rs_on() && L < 20 && p.moe_at_bf16 && p.moe_bf16rs && dp_sh &&
+                               (((uintptr_t)p.ymoe_strip[0]) & 127u) == 0 && (scols_dec % 128 == 0) &&
+                               piece > 0 && (qbytes_dec + piece - 1 <= UINT32_MAX) &&
+                               npieces_dec >= 1 && npieces_dec <= 2;
+    if (use_decoupled) {
+      const int ng = ng_dec, scols = scols_dec;
+      const size_t strip_bytes = (size_t)4 * Q * scols * 2;
+      void* sbuf = p.ymoe_strip[0];
+      const size_t persist_cap = std::min<size_t>(pf_l2_persist_max(), 18u << 20);
+      const int pin_mode = pf_l2_pin_mode();
+      if (pin_mode == 5 && p.l2_pin_limit_active >= strip_bytes) {
         set_l2_persist_window(st, sbuf, strip_bytes);
-        set_l2_persist_window(p.cs, sbuf, strip_bytes);
+        pin_async_clear = true;
+      } else if (pin_mode >= 1 && pin_mode <= 3 && M > 4096 && strip_bytes <= persist_cap) {
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, strip_bytes));
+        set_l2_persist_window(st, sbuf, strip_bytes);
+        pin_clear = true;
       }
-      static const bool zero_on_consume = [] {
-        const char* e = std::getenv("DSGB10_PF_ZERO_ON_CONSUME");
-        return e && std::atoi(e) != 0;
-      }();
-      if (!zero_on_consume) CUDA_CHECK(cudaMemsetAsync(sbuf, 0, strip_bytes, st));
-      dsk::moe_prefill_down_at(p.moe_ws, M, kExperts, w.moe, sbuf, p.moe_at_bf16, c * scols, scols, st, moe_fp4);
-      cs_after(p, st, c);
-      dsk::moe_strip_rs(ch, p.moe_ws, sbuf, p.moe_at_bf16, !dp_sh, dp_sh ? p.sh_sub : nullptr, M, kExperts, Q,
-                        c * scols, scols, p.sub, kDim, p.moe_bf16rs, p.cs, pf_rsb()[1]);
-      CUDA_CHECK(cudaEventRecord(p.ev_rs_done[c & 1], p.cs));
+      if (p.ymoe_strip_dirty || !zero_on_consume) {
+        CUDA_CHECK(cudaMemsetAsync(sbuf, 0, strip_bytes, st));
+        p.ymoe_strip_dirty = false;
+      }
+      for (int c = 0; c < ng; ++c) {
+        if (c > 0 && !zero_on_consume) CUDA_CHECK(cudaMemsetAsync(sbuf, 0, strip_bytes, st));
+        dsk::moe_prefill_down_at(p.moe_ws, M, kExperts, w.moe, sbuf, true, c * scols, scols, st, moe_fp4);
+        if (c > 0) CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_rs_done[(c - 1) & 1], 0));
+        const bool discard_last = (c == ng - 1) && (pin_mode == 5 || !zero_on_consume);
+        dsk::moe_strip_copy_post(ch, sbuf, M, Q, scols, c, p.rs_sbase, discard_last, st, 48);
+        if (discard_last) p.ymoe_strip_dirty = true;
+        cs_after(p, st, c);
+        dsk::moe_strip_rs_reduce(ch, p.sh_sub, M, Q, c * scols, scols, p.sub, kDim, c, p.rs_sbase, c == ng - 1,
+                                 p.cs, pf_rsb()[1]);
+        CUDA_CHECK(cudaEventRecord(p.ev_rs_done[c & 1], p.cs));
+      }
+      if (pin_async_clear) {
+        set_l2_persist_window(st, nullptr, 0);
+        pin_async_clear = false;
+      }
+    } else {
+      const int ng = (at_auto && p.moe_at == 10 && p.moe_at_bf16 && M > 4096) ? 20 : p.moe_at;
+      const int scols = kDim / ng;
+      const size_t strip_bytes = (size_t)4 * Q * scols * (p.moe_at_bf16 ? 2 : 4);
+      const size_t persist_cap = std::min<size_t>(pf_l2_persist_max(), 18u << 20);
+      const int pin_mode = pf_l2_pin_mode();
+      const bool pin_on = pin_mode > 0 && pin_mode <= 3 && M > 4096 && persist_cap >= (4u << 20);
+      const size_t pair_bytes = (size_t)(p.ymoe_strip[1] - p.ymoe_strip[0]) + strip_bytes;
+      if (p.ymoe_strip_dirty && zero_on_consume) {
+        CUDA_CHECK(cudaMemsetAsync(p.ymoe_strip[0], 0, p.ymoe_strip_alloc_bytes, st));
+        p.ymoe_strip_dirty = false;
+      }
+      if (pin_mode == 5 && p.l2_pin_limit_active >= pair_bytes) {
+        set_l2_persist_window(st, p.ymoe_strip[0], pair_bytes);
+        set_l2_persist_window(p.cs, p.ymoe_strip[0], pair_bytes);
+        pin_async_clear = true;
+      } else if (pin_on && pin_mode != 3 && 2 * strip_bytes <= persist_cap && pair_bytes <= persist_cap) {
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pair_bytes));
+        set_l2_persist_window(st, p.ymoe_strip[0], pair_bytes);
+        set_l2_persist_window(p.cs, p.ymoe_strip[0], pair_bytes);
+        pin_clear = true;
+      } else if (pin_on && pin_mode >= 2 && strip_bytes <= persist_cap) {
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, strip_bytes));
+        pin_single = true;
+        pin_clear = true;
+      }
+      for (int c = 0; c < ng; ++c) {
+        if (c >= 2) CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_rs_done[c & 1], 0));
+        void* sbuf = p.ymoe_strip[c & 1];
+        if (pin_single) {
+          set_l2_persist_window(st, sbuf, strip_bytes);
+          set_l2_persist_window(p.cs, sbuf, strip_bytes);
+        }
+        if (!zero_on_consume) CUDA_CHECK(cudaMemsetAsync(sbuf, 0, strip_bytes, st));
+        dsk::moe_prefill_down_at(p.moe_ws, M, kExperts, w.moe, sbuf, p.moe_at_bf16, c * scols, scols, st, moe_fp4);
+        cs_after(p, st, c);
+        dsk::moe_strip_rs(ch, p.moe_ws, sbuf, p.moe_at_bf16, !dp_sh, dp_sh ? p.sh_sub : nullptr, M, kExperts, Q,
+                          c * scols, scols, p.sub, kDim, p.moe_bf16rs, p.cs, pf_rsb()[1]);
+        CUDA_CHECK(cudaEventRecord(p.ev_rs_done[c & 1], p.cs));
+      }
     }
   } else if (use_fuse_bf16rs) {
     // Wave 8B: small-M fused MoE (incremental turns + CED replay) in fstrips + BF16-wire RS straight to p.sub
@@ -1760,6 +1874,10 @@ void Model::Impl::ffn_p(int L, int M) {
     }
   }
   rs_join(p, st);
+  if (pin_async_clear) {
+    set_l2_persist_window(st, nullptr, 0);
+    set_l2_persist_window(p.cs, nullptr, 0);
+  }
   if (pin_clear) {
     CUDA_CHECK(cudaStreamSynchronize(st));
     set_l2_persist_window(st, nullptr, 0);
@@ -2167,10 +2285,12 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     p.eng_ms = 0.0;
     p.eng_layer_ms = 0.0;
   }
+  ScopedChunkL2Pin chunk_l2_pin(p, ch, st, M);
   if (!ced && loop_depth >= 2 && loop_st.loaded) {
     const std::vector<std::pair<int, uint8_t*>> no_snaps;
     loop_pass = 0;
     for (int L = 0; L < loop_st.core_start; ++L) {
+      if (L == 20) chunk_l2_pin.reset();
       bool fresh = (L == 0) || (p.glp_on && gs.has_layer(L - 1));
       if (engram_layer(L) && store) { engram_apply_p(L, M, set); fresh = true; }
       if (fresh && p.n > 0)
@@ -2213,6 +2333,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   } else {
     loop_pass = 0;
     for (int L = 0; L < (ced ? 20 : kLayers); ++L) {
+      if (L == 20) chunk_l2_pin.reset();
       NVTX_RANGE("%s L%02d", ced ? "enc" : "ex", L);
       bool fresh = (L == 0) || (p.glp_on && gs.has_layer(L - 1));
       if (engram_layer(L) && store) {
@@ -2233,6 +2354,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
         ffn_p(L, M);
       }
     }
+    if (ced) chunk_l2_pin.reset();
     // CED: the encoder stopped at layer 19; if its FFN boundary skipped layer 20's input (GLP fold), compute
     // it fresh now for ced_project / ced_keep / the replay's layer-20 input.
     if (ced && p.glp_on && gs.has_layer(19) && p.n > 0)
@@ -2377,7 +2499,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
   const int kmax = max_nc > 0 ? std::min(kIdxTopk, (max_nc + 63) & ~63) : 0;
   const bool need_idx = max_nc > kIdxTopk && idx_src(L);
   if (n > 0) {
-    if (p.use_cublaslt && n >= 128 && g.sqa_swz && g.skv_swz) {
+    if (p.use_cublaslt && g.sqa_swz && g.skv_swz) {
       dsk::gemm_fp8_rm_cublaslt(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.wqa, g.sqa_swz,
                                 g.sqa, kQLora, kDim, p.qa + (size_t)r0 * kQLora, st);
       dsk::gemm_fp8_rm_cublaslt(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.wkv, g.skv_swz,
@@ -2423,7 +2545,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
           dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
           ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
         }
-        if (p.use_cublaslt && n >= 128 && g.sqb_swz) {
+        if (p.use_cublaslt && g.sqb_swz) {
           dsk::gemm_fp8_rm_cublaslt(p.qq, p.qs, n, g.wqb, g.sqb_swz, g.sqb, kRanks * kQ, kQLora, p.q, st);
         } else {
           const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
@@ -2443,7 +2565,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
           dsk::gemm_mxf4_k64_p(p.qq, p.qs, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
         } else {
           if (!need_idx) dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
-          if (p.use_cublaslt && n >= 128 && g.sqb_swz) {
+          if (p.use_cublaslt && g.sqb_swz) {
             dsk::gemm_fp8_rm_cublaslt(p.qq, p.qs, n, g.wqb, g.sqb_swz, g.sqb, kRanks * kQ, kQLora, p.q, st);
           } else {
             const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
@@ -2509,7 +2631,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
       }
       if (g.wob_4) {
         dsk::gemm_mxf4_k64_p(p.oq, p.os, n, g.wob_4, g.sob_4, kDim, kRanks * kOPart, p.sub, st);
-      } else if (p.use_cublaslt && n >= 128 && g.sob_all_swz) {
+      } else if (p.use_cublaslt && g.sob_all_swz) {
         dsk::gemm_fp8_rm_cublaslt(p.oq, p.os, n, g.wob_all, g.sob_all_swz, g.sob_all, kDim, kRanks * kOPart, p.sub, st);
       } else {
         const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
@@ -2785,8 +2907,10 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     CUDA_CHECK(cudaMemcpyAsync(p.acc_slot_d, acc_slot_h, (size_t)acc_w * 4, cudaMemcpyHostToDevice, st));
   }
   if (n > 0) ops::embed(embed, p.tok + r0, n, p.x, p.pm, st);
+  ScopedChunkL2Pin chunk_l2_pin(p, ch, st, M);
   const int enc_end = ced ? 20 : kLayers;
   for (int L = 0; L < enc_end; ++L) {
+    if (L == 20) chunk_l2_pin.reset();
     bool fresh = (L == 0) || (p.glp_on && gs.has_layer(L - 1));
     if (engram_layer(L) && store) {
       engram_apply_p(L, M, set, false);
@@ -2804,6 +2928,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     attention_p_batch(L, M, N, off.data(), lens, slots, pos0, any_warm, nullptr);
     ffn_p(L, M);
   }
+  chunk_l2_pin.reset();
   p.e_pos0[set] = -1;
   if (ced) {
     // Packed CED: layer 20 compressor over all M rows, repack last kReplay=128 rows/session, replay L=20..39.

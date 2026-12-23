@@ -405,6 +405,8 @@ struct PrefillTuning {
 void prefill_tuning(const PrefillTuning& t);
 // Test-only runtime override of DSGB10_WIDE_OPT (-1: read the env/default, >= 0: force value).
 void prefill_wide_opt_override(int mode);
+// Test-only runtime override of DSGB10_PF_DOWN_HQ_EF (-1: read the env/default, >= 0: force value).
+void prefill_down_hq_ef_override(int v);
 // DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M] (unset or empty: today's kernels). hc: the split mHC boundary
 // (hc_boundary_split) for chunks of up to ROWS rows a rank (default 344); gate / sh / small (= both): the small tiles
 // for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096).
@@ -440,6 +442,16 @@ void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_st
 void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, bool bf16_strip, bool add_ws_shout,
                   const __nv_bfloat16* sh_sub, int M, int E, int rq, int col0, int cols, __nv_bfloat16* out,
                   size_t ld_out, bool bf16_wire, cudaStream_t st, int blocks = 32);
+// Wave 2: decoupled single-strip MoE RS. copy_post copies the bf16 L2-hot strip to the ring
+// (zeroing it when !discard_l2, else discarding its dead L2 lines) and publishes all pieces;
+// rs_reduce waits, sums the four ranks in rank order + optional sh_sub, rounds to bf16 into out.
+void moe_strip_copy_post(const comm::DevChannel& ch, void* y_strip, int M, int rq, int cols,
+                         int strip_idx, uint64_t* s_base_dev, bool discard_l2, cudaStream_t st,
+                         int blocks = 48);
+void moe_strip_rs_reduce(const comm::DevChannel& ch, const __nv_bfloat16* sh_sub, int M, int rq,
+                         int col0, int cols, __nv_bfloat16* out, size_t ld_out,
+                         int strip_idx, uint64_t* s_base_dev, bool is_last, cudaStream_t st,
+                         int blocks = 8);
 
 // ---- the decode step's L2 prefetch (l2pf.cu) ------------------------------------------------------
 // While a collective, or the attention, leaves DRAM idle, a side stream prefetches into L2 the weights the
