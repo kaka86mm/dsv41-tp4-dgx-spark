@@ -4412,7 +4412,11 @@ void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const f
   a.out = out;
   a.seg_base = seg_base;
   const int rg = std::min(rows, std::max(1, nsm / 2));
-  if (mode == 4) {
+  // mode == 4: unconditional 64-head HalfRegQ (also used by small-R unit tests).
+  // mode == 5: auto HalfRegQ — use 64-head HalfRegQ once rows >= nsm/2 (>=50% SM fill, 2x less KV BW),
+  //            and fall back to 32-head attn_p32_v2 for tiny M (< nsm/2) for 2x SM occupancy & exact v1.0.1 parity.
+  const bool use_halfregq = (mode == 4) || (mode == 5 && rows >= std::max(1, nsm / 2));
+  if (use_halfregq) {
     const int grid = std::min(rows, nsm);
     if (kmax == 0) {
       if (out_fmt == 2)
@@ -4429,7 +4433,7 @@ void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const f
       else
         attn_p64_halfregq_kernel<0, true><<<grid, kThreads, k64Smem, s>>>(a);
     }
-  } else if (mode == 2) {
+  } else if (mode == 2 || mode == 5) {
     if (out_fmt == 2)
       attn_p32_v2_kernel<2><<<rg * 2, kThreads, k32Smem, s>>>(a);
     else if (out_fmt == 1)
