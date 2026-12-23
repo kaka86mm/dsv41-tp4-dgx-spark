@@ -2453,6 +2453,7 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = next_in(n, R, pos0, tokens, sp);
   spec_fill(in, ops::kSpecGiven, c);
+  ++hist_gen;
   if (store) {
     if (late.on) die("model: a step waits for its tokens");
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
@@ -2461,7 +2462,6 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
     hist.resize(pos0);
     for (int r = 0; r < R; ++r) hist.push_back(tokens[r]);
-    ++hist_gen;
     engram_prepare(pos0, R, seq);
   }
   if (spec_pld_mode() > 0 && spec->pld_hist) {

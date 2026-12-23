@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(128, 4)
     k_gemm_fp8_rm_smallm(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                          const uint8_t* __restrict__ W_rm, const uint8_t* __restrict__ S_blk32, int M, int N, int K,
                          __nv_bfloat16* __restrict__ y) {
-  __shared__ __align__(16) uint8_t sA[16][128];  // 2,048 B
+  __shared__ __align__(16) uint8_t sA[16][128 + 16];  // 2,304 B (padded stride 144 B avoids 8-way bank conflicts)
   __shared__ uint8_t sSa[16][4];                 // 64 B
   const int tid = threadIdx.x;
   const int m0 = (int)blockIdx.y * 16;
@@ -220,7 +220,7 @@ __global__ void k_gemm_fp8_rm_fallback(const uint8_t* __restrict__ xq, const uin
 
 void launch_fallback(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W_rm, const uint8_t* S_blk32, int N,
                      int K, __nv_bfloat16* y, cudaStream_t st) {
-  if ((N & 7) == 0 && (K & 31) == 0 && N >= 8 && K >= 32) {
+  if ((N & 7) == 0 && (K & 31) == 0 && N >= 8 && K >= 32 && ((reinterpret_cast<uintptr_t>(xq) & 15u) == 0)) {
     const int gx = (N + 31) / 32;
     const int gy = (M + 15) / 16;
     if (gx <= 65535 && gy <= 65535) {
@@ -642,15 +642,26 @@ void prewarm_shape(StreamCtx* ctx, int M, int N, int K, const void* as, const vo
     }
     best = bi;
   } else if (tb && tb->xq && tb->w && tb->y) {
-    // Execute one warm p_matmul on cands[0].algo at boot to trigger cuBLASLt CUBIN lazy-load now
-    // rather than stalling the first real M=4096 prefill request by ~80 ms.
+    // Execute one warm p_matmul at boot to trigger cuBLASLt CUBIN lazy-load now rather than stalling the
+    // first real M=4096 prefill request by ~80 ms. Pick the first candidate that succeeds; never pin a
+    // failing algo.
+    best = -1;
     if (set_scale_ptrs(g_api, e, as, bs)) {
       float alpha = 1.0f, beta = 0.0f;
-      if (g_api.p_matmul(g_api.handle, e.desc, &alpha, tb->w, e.layA, tb->xq, e.layB, &beta, tb->y, e.layC,
-                         tb->y, e.layC, &cands[0].algo, ctx->workspace, cands[0].workspace, ctx->stream) !=
-          kCublasSuccess) {
+      for (int i = 0; i < (int)cands.size(); ++i) {
+        if (g_api.p_matmul(g_api.handle, e.desc, &alpha, tb->w, e.layA, tb->xq, e.layB, &beta, tb->y, e.layC,
+                           tb->y, e.layC, &cands[i].algo, ctx->workspace, cands[i].workspace, ctx->stream) ==
+            kCublasSuccess) {
+          best = i;
+          break;
+        }
         cudaGetLastError();
       }
+    }
+    if (best < 0) {
+      destroy_shape_entry(g_api, e);
+      e.broken = true;
+      return;
     }
   }
   e.algo = cands[best].algo;
@@ -836,14 +847,19 @@ void cublaslt_fp8_prewarm(int max_M, int max_K, cudaStream_t st) {
       tb = TuneBufs{};
     }
   }
-  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
   if (tb_ok) {
     if (cudaMemsetAsync(tb.xq, 0x38, max_xq, st) != cudaSuccess ||
         cudaMemsetAsync(tb.sfa, 0x7F, max_sfa, st) != cudaSuccess ||
         cudaMemsetAsync(tb.w, 0x38, max_w, st) != cudaSuccess ||
         cudaMemsetAsync(tb.swz, 0x7F, max_swz, st) != cudaSuccess ||
-        cudaMemsetAsync(tb.y, 0x00, max_y, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess ||
-        cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev1) != cudaSuccess) {
+        cudaMemsetAsync(tb.y, 0x00, max_y, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
+      cudaGetLastError();
+      tb_ok = false;
+    }
+  }
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+  if (tune && tb_ok) {
+    if (cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev1) != cudaSuccess) {
       cudaGetLastError();
       tb_ok = false;
       if (ev0) cudaEventDestroy(ev0);
@@ -863,8 +879,10 @@ void cublaslt_fp8_prewarm(int max_M, int max_K, cudaStream_t st) {
     }
   }
 
-  if (ev0) cudaEventDestroy(ev0);
-  if (ev1) cudaEventDestroy(ev1);
+  if (tune) {
+    if (ev0) cudaEventDestroy(ev0);
+    if (ev1) cudaEventDestroy(ev1);
+  }
   if (tb.xq || tb.sfa || tb.w || tb.swz || tb.y) {
     cudaStreamSynchronize(st);
     cudaGetLastError();

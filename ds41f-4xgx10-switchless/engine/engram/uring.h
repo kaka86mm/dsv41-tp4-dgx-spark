@@ -48,6 +48,13 @@ class Uring {
     if (syscall(__NR_io_uring_register, fd_, IORING_REGISTER_BUFFERS, iov, n) < 0)
       die("io_uring register buffers: %s", strerror(errno));
   }
+  // Non-fatal variants used by the bulk rings so a registry failure degrades to fewer rings.
+  bool try_register_files(const int* fds, unsigned n) {
+    return syscall(__NR_io_uring_register, fd_, IORING_REGISTER_FILES, fds, n) == 0;
+  }
+  bool try_register_buffers(const iovec* iovs, unsigned n) {
+    return syscall(__NR_io_uring_register, fd_, IORING_REGISTER_BUFFERS, iovs, n) == 0;
+  }
 
   // The next free SQE, zeroed, or nullptr when the ring is full.
   io_uring_sqe* sqe() {

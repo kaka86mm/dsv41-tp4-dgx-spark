@@ -1337,7 +1337,9 @@ int hc_v2_mode() {
   }();
   return m;
 }
-void launch_boundary_v5(const HcBoundary& a, int rows, cudaStream_t s);
+template <int NP>
+void launch_boundary_v5_np(const HcBoundary& a, int rows, cudaStream_t s);
+void launch_boundary_v5(const HcBoundary& a, int rows, int np, cudaStream_t s);
 
 struct BSmemV5 {
   static constexpr int R = 8;
@@ -1353,7 +1355,7 @@ struct BSmemV5 {
 };
 static_assert(sizeof(BSmemV5) <= 49152, "BSmemV5 must fit 2 CTAs/SM on GB10");
 
-template <bool POST, bool SKIP_H4B = false>
+template <bool POST, int NP = 3, bool SKIP_H4B = false>
 __global__ void __launch_bounds__(kBThreads, 2)
 hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restrict__ x_tmp, int* __restrict__ ctr) {
   constexpr int R = BSmemV5::R;
@@ -1437,7 +1439,8 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
       }
     };
 
-    uint4 fr[kFnU4];
+    constexpr int kLoadU4 = NP * 3;
+    uint4 fr[kLoadU4];
     auto fn_load_range = [&](int cb, int i0, int i1) {
       const uint4* fp = fn_base + (size_t)(cb * 2) * kFnU4 * 32;
 #pragma unroll
@@ -1446,7 +1449,7 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
 
 #pragma unroll
     for (int s = 0; s < kS; ++s) load_slot(s, r_st[s], s_st[s], sp_st[s]);
-    if (proj) fn_load_range(0, 0, kFnU4);
+    if (proj) fn_load_range(0, 0, kLoadU4);
     __syncthreads();
 
     float acc[3][4] = {};
@@ -1457,9 +1460,13 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
 #pragma unroll
       for (int st = 0; st < kS; ++st) {
         const int cb = cb_base + st;
-        if (proj && ti < 4 && cb + 4 < kNBlk && tid < 72) {
+        constexpr int kPfLinesPerPair = NP * 12;
+        if (proj && ti < 4 && cb + 4 < kNBlk && tid < 2 * kPfLinesPerPair) {
+          const int pair_off = tid / kPfLinesPerPair;
+          const int line_in_pair = tid % kPfLinesPerPair;
           const uint8_t* pf_p = reinterpret_cast<const uint8_t*>(a.fn_parts) +
-                                (size_t)(ti * (kDim / 32) + 2 * (cb + 4)) * (kFnU4 * 512) + tid * 128;
+                                (size_t)(ti * (kDim / 32) + 2 * (cb + 4) + pair_off) * (kFnU4 * 512) +
+                                line_in_pair * 128;
           asm volatile("prefetch.global.L2 [%0];" ::"l"(pf_p));
         }
 
@@ -1588,7 +1595,7 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
 #pragma unroll
           for (int nt = 0; nt < 3; ++nt)
 #pragma unroll
-            for (int p = 2; p >= 0; --p) {
+            for (int p = NP - 1; p >= 0; --p) {
               const int idx = p * 12 + nt * 2;
               pa::mma_bf16(part[nt], af, pa::word_of(fr[idx >> 2], idx & 3),
                            pa::word_of(fr[(idx + 1) >> 2], (idx + 1) & 3));
@@ -1597,7 +1604,7 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
 #pragma unroll
           for (int nt = 0; nt < 3; ++nt)
 #pragma unroll
-            for (int p = 2; p >= 0; --p) {
+            for (int p = NP - 1; p >= 0; --p) {
               const int idx = p * 12 + 6 + nt * 2;
               pa::mma_bf16(part[nt], af, pa::word_of(fr[idx >> 2], idx & 3),
                            pa::word_of(fr[(idx + 1) >> 2], (idx + 1) & 3));
@@ -1606,7 +1613,7 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
           for (int nt = 0; nt < 3; ++nt)
 #pragma unroll
             for (int i = 0; i < 4; ++i) acc[nt][i] = __fadd_rn(acc[nt][i], part[nt][i]);
-          if (cb + 1 < kNBlk) fn_load_range(cb + 1, 0, kFnU4);
+          if (cb + 1 < kNBlk) fn_load_range(cb + 1, 0, kLoadU4);
         }
       }
     }
@@ -1743,8 +1750,8 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
             sb0 = act_scale_byte(mx);
-#pragma unroll
-            for (int e = 0; e < 8; ++e) (e < 4 ? qv0.x : qv0.y) |= quant_e4m3(o[e], sb0) << (8 * (e & 3));
+            const float inv0 = __uint_as_float((254u - sb0) << 23);
+            qv0 = make_uint2(e4m3x4_hw(o[0], o[1], o[2], o[3], inv0), e4m3x4_hw(o[4], o[5], o[6], o[7], inv0));
           }
         }
         {
@@ -1761,8 +1768,8 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
             sb1 = act_scale_byte(mx);
-#pragma unroll
-            for (int e = 0; e < 8; ++e) (e < 4 ? qv1.x : qv1.y) |= quant_e4m3(o[e], sb1) << (8 * (e & 3));
+            const float inv1 = __uint_as_float((254u - sb1) << 23);
+            qv1 = make_uint2(e4m3x4_hw(o[0], o[1], o[2], o[3], inv1), e4m3x4_hw(o[4], o[5], o[6], o[7], inv1));
           }
         }
         if (a.xq) {
@@ -1804,7 +1811,8 @@ hc_boundary_v5_kernel(HcBoundary a, int rows, int total_tiles, uint16_t* __restr
   }
 }
 
-void launch_boundary_v5(const HcBoundary& a, int rows, cudaStream_t s) {
+template <int NP>
+void launch_boundary_v5_np(const HcBoundary& a, int rows, cudaStream_t s) {
   const size_t smem = sizeof(BSmemV5);
   HcV2State& st = hc_v2_state(s);
   constexpr int R = BSmemV5::R;
@@ -1814,12 +1822,17 @@ void launch_boundary_v5(const HcBoundary& a, int rows, cudaStream_t s) {
   const int total_tiles = rows < kV2SMs ? rows : waves_sm * kV2SMs;
   const int grid_x = total_tiles < kMaxCtas ? total_tiles : kMaxCtas;
   if (a.sub && a.sub_prev)
-    hc_boundary_v5_kernel<true, true><<<grid_x, kBThreads, smem, s>>>(a, rows, total_tiles, st.x_tmp, st.ctr);
+    hc_boundary_v5_kernel<true, NP, true><<<grid_x, kBThreads, smem, s>>>(a, rows, total_tiles, st.x_tmp, st.ctr);
   else if (a.sub)
-    hc_boundary_v5_kernel<true><<<grid_x, kBThreads, smem, s>>>(a, rows, total_tiles, st.x_tmp, st.ctr);
+    hc_boundary_v5_kernel<true, NP, false><<<grid_x, kBThreads, smem, s>>>(a, rows, total_tiles, st.x_tmp, st.ctr);
   else
-    hc_boundary_v5_kernel<false><<<grid_x, kBThreads, smem, s>>>(a, rows, total_tiles, st.x_tmp, st.ctr);
+    hc_boundary_v5_kernel<false, NP, false><<<grid_x, kBThreads, smem, s>>>(a, rows, total_tiles, st.x_tmp, st.ctr);
   CUDA_CHECK(cudaGetLastError());
+}
+void launch_boundary_v5(const HcBoundary& a, int rows, int np, cudaStream_t s) {
+  if (np == 1) launch_boundary_v5_np<1>(a, rows, s);
+  else if (np == 2) launch_boundary_v5_np<2>(a, rows, s);
+  else launch_boundary_v5_np<3>(a, rows, s);
 }
 
 float* g_split_scr = nullptr;  // hc_boundary_split: the partials (kSMaxRows rows) and a counter per row group
@@ -1894,8 +1907,8 @@ void hc_boundary_p(const HcBoundary& a_in, int rows, cudaStream_t s) {
     if (v < 1 || v > 3) v = 3;
     return v;
   }();
-  if (hc_v2_mode() == 6 && mhc_parts == 3 && a.norm_w && a.xq4 == nullptr && a.fn_parts != nullptr) {
-    launch_boundary_v5(a, rows, s);
+  if (hc_v2_mode() == 6 && a.norm_w && a.xq4 == nullptr && a.fn_parts != nullptr) {
+    launch_boundary_v5(a, rows, mhc_parts, s);
     return;
   }
   static const int env_w13_r4 = std::getenv("DSGB10_PF_MHC_R4") ? std::atoi(std::getenv("DSGB10_PF_MHC_R4")) : 1;

@@ -240,6 +240,7 @@ struct Store::Impl {
     size_t job_lo = 0, job_hi = 0;
 
     ~BulkRing() {
+      ring.reset();
       if (slab) munmap(slab, slab_bytes);
     }
     void execute_range(const std::vector<BulkSpan>& spans, const std::vector<BulkMiss>& misses,
@@ -291,13 +292,14 @@ struct Store::Impl {
     worker.join();
     stop_bulk_helpers();
     for (BulkRing& br : bulk_rings) {
+      br.ring.reset();
       if (br.slab) {
         munmap(br.slab, br.slab_bytes);
         br.slab = nullptr;
         br.slab_bytes = 0;
       }
-      br.ring.reset();
     }
+    ring.reset();
     if (bounce) munmap(bounce, bounce_bytes);
     for (int fd : fds) close(fd);
   }
@@ -432,6 +434,7 @@ struct Store::Impl {
     uint64_t lookups = 0, hits = 0, joined = 0;
     while (q_scan != tail) {
       Active& a = q[q_scan % kQ];
+      if (!two_part && n_rings > 1 && a.r.n_pos >= bulk_min_pos && a.p == 0 && a.c == 0 && !a.scanned) break;
       const Request& r = a.r;
       bool blocked = false, yield = false;
       for (; a.p < r.n_pos && !blocked && !yield; a.p++, a.c = 0) {
@@ -759,13 +762,36 @@ struct Store::Impl {
     int created = 0;
     const size_t slab_bytes = size_t(kBulkSlots) * kBulkMaxSpan;
     for (int i = 0; i < want; ++i) {
+      const int have_rings = std::max(1, created);
       std::unique_ptr<Uring> u = Uring::create_optional(512);
-      if (!u) break;
-      u->register_files(fds.data(), unsigned(fds.size()));
-      uint8_t* slab = static_cast<uint8_t*>(big_alloc(slab_bytes));
+      if (!u) {
+        std::fprintf(stderr, "engram: bulk ring %d setup failed: %s; using %d ring(s)\n", i, strerror(errno),
+                     have_rings);
+        break;
+      }
+      if (!u->try_register_files(fds.data(), unsigned(fds.size()))) {
+        const int e = errno;
+        std::fprintf(stderr, "engram: bulk ring %d register files failed: %s; using %d ring(s)\n", i, strerror(e),
+                     have_rings);
+        break;
+      }
+      uint8_t* slab =
+          static_cast<uint8_t*>(mmap(nullptr, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+      if (slab == MAP_FAILED) {
+        const int e = errno;
+        std::fprintf(stderr, "engram: bulk ring %d mmap %zu bytes failed: %s; using %d ring(s)\n", i, slab_bytes,
+                     strerror(e), have_rings);
+        break;
+      }
       std::memset(slab, 0, slab_bytes);
       iovec iov{slab, slab_bytes};
-      u->register_buffers(&iov, 1);
+      if (!u->try_register_buffers(&iov, 1)) {
+        const int e = errno;
+        std::fprintf(stderr, "engram: bulk ring %d register buffers failed: %s; using %d ring(s)\n", i, strerror(e),
+                     have_rings);
+        munmap(slab, slab_bytes);
+        break;
+      }
       BulkRing& br = bulk_rings[i];
       br.ring = std::move(u);
       br.slab = slab;
@@ -779,12 +805,12 @@ struct Store::Impl {
     }
     if (created <= 1) {
       for (int i = 0; i < created; ++i) {
+        bulk_rings[i].ring.reset();
         if (bulk_rings[i].slab) {
           munmap(bulk_rings[i].slab, bulk_rings[i].slab_bytes);
           bulk_rings[i].slab = nullptr;
           bulk_rings[i].slab_bytes = 0;
         }
-        bulk_rings[i].ring.reset();
       }
       n_rings = 1;
       return;
@@ -1036,7 +1062,8 @@ struct Store::Impl {
     }
 
     const int active = std::min<int>(n_rings, std::max<int>(1, int(bulk_spans.size() / 32)));
-    const uint32_t gen = ++bulk_job_gen;
+    if (++bulk_job_gen == 0) bulk_job_gen = 1;  // zero is never a valid bulk_job_gen
+    const uint32_t gen = bulk_job_gen;
     for (int ri = 1; ri < active; ++ri) {
       const size_t lo = (bulk_spans.size() * size_t(ri)) / size_t(active);
       const size_t hi = (bulk_spans.size() * size_t(ri + 1)) / size_t(active);

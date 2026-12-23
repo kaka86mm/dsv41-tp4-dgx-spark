@@ -28,6 +28,7 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
 void prefill_pure_fp8_override(int swz, int tile, int woa, int up, int down);
 void prefill_wide_opt_override(int mode);
 void prefill_mhc_override(int hc_v2);
+void prefill_up_pipe_min_m_override(int min_m);
 }  // namespace dsk
 
 #define CK(x)                                                                                         \
@@ -108,11 +109,40 @@ __global__ void k_fill_scale_cs_realistic(uint8_t* p, size_t n, uint32_t s) {
     p[i] = ((h & 0xFFFu) == 0u) ? (uint8_t)127 : (uint8_t)(124 + (h & 1u));
   }
 }
-// Small finite e2m1 nibbles (0..7) for wave 3A MoE up weight tests.
+// Small finite signed e2m1 nibbles (0..7 and 8..15) for wave 3A MoE up weight tests.
 __global__ void k_fill_e2m1_small(uint8_t* p, size_t n, uint32_t s) {
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
     const uint32_t h = h32(i, s);
-    p[i] = (uint8_t)(h & 0x77u);
+    p[i] = (uint8_t)((h & 0x77u) | ((h >> 8) & 0x88u));
+  }
+}
+// Realistic 1-bit ScaleCode scales with a chosen base: ~99% in {base, base + 1}, ~0.02% outlier
+// base + 3 (forces a raw fallback group). Distinct bases give distinct scale-code tables.
+__global__ void k_fill_scale_cs_pair(uint8_t* p, size_t n, uint32_t s, uint32_t base) {
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const uint32_t h = h32(i, s);
+    p[i] = ((h & 0xFFFu) == 0u) ? (uint8_t)(base + 3u) : (uint8_t)(base + (h & 1u));
+  }
+}
+
+// Edge-case routing for Wave 5B: mode 0 gives expert 0 exactly 96 picks and expert 1 exactly 97
+// picks (the hot/cold c > 96 boundary), all other experts empty and the rest -1; mode 1 routes
+// every pick to -1 (up_nwork == 0).
+__global__ void k_fill_routes_edge(int* idx, float* wts, int M, int E, int mode) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= M) return;
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const long long i = (long long)r * 6 + k;
+    int e = -1;
+    if (mode == 0) {
+      if (i < 96)
+        e = 0;
+      else if (i < 96 + 97)
+        e = 1;
+    }
+    idx[i] = e;
+    wts[i] = e >= 0 ? 0.1f + 0.05f * (float)k : 0.f;
   }
 }
 // Skewed but realistic routing: 75% of rows pick hot experts 0..5 (so some tiles have > 16 rows for
@@ -217,6 +247,7 @@ static size_t diff_u8_mapped(const std::vector<uint8_t>& ref, const std::vector<
   size_t d = 0;
   for (int r = 0; r < P; ++r) {
     const int pr = ref_pos[r], pg = got_pos[r];
+    if (pr < 0 && pg < 0) continue;
     if (pr < 0 || pg < 0 || pr >= P || pg >= P) {
       d += row_bytes;
       continue;
@@ -2031,19 +2062,27 @@ static int test_moe_down_v5_at10(cudaStream_t st) {
   mw.w1 = mw.w3 = mw.w2 = wbuf;
   mw.s1 = mw.s3 = mw.s2 = sbuf;
   {
-    std::vector<uint8_t> wh(w_b), sh(s_b, 124);
+    std::vector<uint8_t> wh(w_b);
     for (size_t i = 0; i < wh.size(); ++i) {
       const uint32_t h = (uint32_t)(i * 2654435761u) ^ 41u;
-      wh[i] = (uint8_t)(((h & 1u) << 4) | ((h >> 1) & 1u));
+      auto nib = [](uint32_t x) { return ((x >> 1) & 1u) | ((x & 1u) << 3); };
+      wh[i] = (uint8_t)(nib(h) | (nib(h >> 8) << 4));  // small signed e2m1 nibbles: 0/1/8/9
     }
     CK(cudaMemcpy(wbuf, wh.data(), w_b, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(sbuf, sh.data(), s_b, cudaMemcpyHostToDevice));
+    k_fill_scale_cs_pair<<<32, 256, 0, st>>>(sbuf, s_b, 44, 124);
   }
   const size_t nc2 = dsk::scale_code_words(E, kDim, kInter / 32);
   uint32_t* code;
   CK(cudaMalloc(&code, nc2 * 4));
   int cbase = 0;
   dsk::scale_code(sbuf, E, kDim, kInter / 32, code, &cbase, st);
+  {
+    const size_t kP2 = (size_t)kInter / 64;
+    uint32_t f0 = 0;
+    CK(cudaMemcpy(&f0, code + kP2, 4, cudaMemcpyDeviceToHost));
+    f0 |= 3u;  // force raw-scale fallback for expert 0, n16=0, steps 0 and 1
+    CK(cudaMemcpy(code + kP2, &f0, 4, cudaMemcpyHostToDevice));
+  }
   CK(cudaStreamSynchronize(st));
   dsk::MoeWeights mw_cs = mw;
   mw_cs.c2.code = code;
@@ -2063,7 +2102,7 @@ static int test_moe_down_v5_at10(cudaStream_t st) {
   k_fill_scale<<<32, 256, 0, st>>>(xs, nxs, 44);
   k_fill_routes<<<(M + 255) / 256, 256, 0, st>>>(idx, wts, M, E);
   CK(cudaMemsetAsync(ws, 0, ws_bytes, st));
-  dsk::prefill_pure_fp8_override(0, 0, 0, 0, 0);
+  dsk::prefill_pure_fp8_override(0, 0, 0, 2, 0);  // build both 64-row and 128-row tile lists
   {
     dsk::MoePCfg p1;
     p1.phases = 1;
@@ -2090,11 +2129,13 @@ static int test_moe_down_v5_at10(cudaStream_t st) {
   CK(cudaMalloc(&y1, (size_t)M * 256 * 4));
   CK(cudaMalloc(&y512, (size_t)M * 512 * 4));
   int fails = 0;
+  dsk::prefill_down_hq_ef_override(0);
   for (bool cs : {false, true}) {
     const dsk::MoeWeights& wcur = cs ? mw_cs : mw;
     for (bool bf16 : {false, true}) {
       const size_t eb = bf16 ? 2 : 4;
       const size_t sbytes = (size_t)M * 256 * eb;
+      dsk::prefill_down_hq_ef_override(0);
       dsk::prefill_pure_fp8_override(0, 0, 0, 0, 3);
       CK(cudaMemsetAsync(y0, 0, sbytes, st));
       dsk::moe_prefill_down_at(ws, M, E, wcur, y0, bf16, 0, 256, st, false);
@@ -2112,17 +2153,79 @@ static int test_moe_down_v5_at10(cudaStream_t st) {
         std::vector<uint8_t> h512((size_t)M * 512 * eb);
         CK(cudaMemcpy(h512.data(), y512, h512.size(), cudaMemcpyDeviceToHost));
         size_t diffs = 0;
-        for (int m = 0; m < M; ++m) {
-          for (int c = 0; c < 512; ++c) {
-            const uint8_t* got = h512.data() + ((size_t)m * 512 + c) * eb;
-            const uint8_t* ref =
-                c < 256 ? h0.data() + ((size_t)m * 256 + c) * eb : h1.data() + ((size_t)m * 256 + (c - 256)) * eb;
-            for (size_t b = 0; b < eb; ++b) diffs += got[b] != ref[b];
+        double maxdiff = 0.0;
+        if (bf16) {
+          // BF16 atomicAdd across 6 concurrent experts is non-associative across CTA layouts (cols=256 vs 512):
+          // check tight BF16 rounding tolerance (FP32 bf16=0 above/below verifies 0-ULP bit-exactness).
+          const uint16_t* a = reinterpret_cast<const uint16_t*>(h0.data());
+          const uint16_t* b2 = reinterpret_cast<const uint16_t*>(h1.data());
+          const uint16_t* b = reinterpret_cast<const uint16_t*>(h512.data());
+          for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < 512; ++c) {
+              const uint16_t got = b[(size_t)m * 512 + c];
+              const uint16_t ref = c < 256 ? a[(size_t)m * 256 + c] : b2[(size_t)m * 256 + (c - 256)];
+              if (got != ref) ++diffs;
+              maxdiff = std::max(maxdiff, (double)fabs(bf16_to_f(ref) - bf16_to_f(got)));
+            }
+          }
+          const bool ok = maxdiff <= 0.02;
+          printf("    cs=%d bf16=%d hq_ef=%d: diffs=%zu max|diff|=%.6g (tol 0.02)  %s\n", (int)cs, (int)bf16, hq_ef,
+                 diffs, maxdiff, ok ? "PASS" : "FAIL");
+          fails += !ok;
+        } else {
+          for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < 512; ++c) {
+              const uint8_t* got = h512.data() + ((size_t)m * 512 + c) * eb;
+              const uint8_t* ref =
+                  c < 256 ? h0.data() + ((size_t)m * 256 + c) * eb : h1.data() + ((size_t)m * 256 + (c - 256)) * eb;
+              for (size_t b = 0; b < eb; ++b) diffs += got[b] != ref[b];
+            }
+          }
+          const bool ok = diffs == 0;
+          printf("    cs=%d bf16=%d hq_ef=%d: diffs=%zu  %s\n", (int)cs, (int)bf16, hq_ef, diffs,
+                 ok ? "PASS" : "FAIL");
+          fails += !ok;
+        }
+      }
+      {
+        // Production UP_V2=8 + DOWN_V2=3 path: 128-row tiles, sub_tiles = 2.
+        dsk::prefill_down_hq_ef_override(0);
+        dsk::prefill_pure_fp8_override(0, 0, 0, 8, 3);
+        CK(cudaMemsetAsync(y512, 0, (size_t)M * 512 * eb, st));
+        dsk::moe_prefill_down_at(ws, M, E, wcur, y512, bf16, 0, 512, st, false);
+        CK(cudaStreamSynchronize(st));
+        std::vector<uint8_t> h512((size_t)M * 512 * eb);
+        CK(cudaMemcpy(h512.data(), y512, h512.size(), cudaMemcpyDeviceToHost));
+        double maxdiff = 0.0;
+        if (bf16) {
+          const uint16_t* a = reinterpret_cast<const uint16_t*>(h0.data());
+          const uint16_t* b2 = reinterpret_cast<const uint16_t*>(h1.data());
+          const uint16_t* b = reinterpret_cast<const uint16_t*>(h512.data());
+          for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < 512; ++c) {
+              const uint16_t got = b[(size_t)m * 512 + c];
+              const double h = c < 256 ? bf16_to_f(a[(size_t)m * 256 + c])
+                                       : bf16_to_f(b2[(size_t)m * 256 + (c - 256)]);
+              maxdiff = std::max(maxdiff, (double)fabs(h - bf16_to_f(got)));
+            }
+          }
+        } else {
+          const float* a = reinterpret_cast<const float*>(h0.data());
+          const float* b2 = reinterpret_cast<const float*>(h1.data());
+          const float* b = reinterpret_cast<const float*>(h512.data());
+          for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < 512; ++c) {
+              const float got = b[(size_t)m * 512 + c];
+              const double h = c < 256 ? (double)a[(size_t)m * 256 + c]
+                                       : (double)b2[(size_t)m * 256 + (c - 256)];
+              maxdiff = std::max(maxdiff, fabs(h - (double)got));
+            }
           }
         }
-        const bool ok = diffs == 0;
-        printf("    cs=%d bf16=%d hq_ef=%d: diffs=%zu  %s\n", (int)cs, (int)bf16, hq_ef, diffs,
-               ok ? "PASS" : "FAIL");
+        const double tol = bf16 ? 2e-2 : 1e-3;
+        const bool ok = maxdiff < tol;
+        printf("    cs=%d bf16=%d t128=1 up_v2=8 down_v2=3: max|diff|=%.4g (tol %.1g)  %s\n", (int)cs,
+               (int)bf16, maxdiff, tol, ok ? "PASS" : "FAIL");
         fails += !ok;
       }
     }
@@ -2146,10 +2249,16 @@ static int test_moe_down_v5_at10(cudaStream_t st) {
 static int test_moe_strip_decoupled(cudaStream_t st) {
   printf("[11b] moe_strip_copy_post + moe_strip_rs_reduce loopback\n");
   struct Cfg {
-    int M, rq;
+    int M, rq, cols;
+    bool use_sh;
+    int rank;
   };
-  const Cfg cfgs[] = {{16384, 4096}, {11534, 2884}, {4096, 1024}};
-  const int cols = 512, ld_out = kDim;
+  const Cfg cfgs[] = {{16384, 4096, 512, true, 0},
+                      {11534, 2884, 512, true, 0},
+                      {11534, 2884, 512, true, 3},
+                      {4096, 1024, 512, true, 0},
+                      {4096, 1024, 384, false, 0}};
+  const int ld_out = kDim;
   const uint32_t cap = 8u << 20;
   const uint32_t piece = (cap / 4) & ~127u;
   comm::DevChannel ch{};
@@ -2184,7 +2293,7 @@ static int test_moe_strip_decoupled(cudaStream_t st) {
   CK(cudaMemset(s_base_dev, 0, sizeof(uint64_t)));
 
   void* y_strip;
-  CK(cudaMalloc(&y_strip, (size_t)16384 * cols * 2));
+  CK(cudaMalloc(&y_strip, (size_t)16384 * 512 * 2));
   __nv_bfloat16* sh_sub;
   __nv_bfloat16* out;
   const size_t max_out = (size_t)4096 * ld_out;
@@ -2192,8 +2301,9 @@ static int test_moe_strip_decoupled(cudaStream_t st) {
   CK(cudaMalloc(&out, max_out * 2));
   int fails = 0;
   for (const Cfg& cfg : cfgs) {
-    const int M = cfg.M, rq = cfg.rq;
+    const int M = cfg.M, rq = cfg.rq, cols = cfg.cols;
     const int col0 = (M == 11534) ? 512 : 0;
+    ch.rank = cfg.rank;
     const size_t qbytes = (size_t)rq * cols * 2;
     const uint32_t npieces = ((uint32_t)qbytes + piece - 1u) / piece;
     // Reset the fake channel to seq=10.
@@ -2208,24 +2318,30 @@ static int test_moe_strip_decoupled(cudaStream_t st) {
     CK(cudaMemset(s_base_dev, 0, sizeof(uint64_t)));
     CK(cudaStreamSynchronize(st));
 
-    // Host inputs: rank 0's strip data and each rank's deterministic contributions.
+    // Host inputs: this rank's strip data and each rank's deterministic contributions.
     std::vector<uint16_t> y_host((size_t)M * cols);
     for (int r = 0; r < M; ++r)
-      for (int c = 0; c < cols; ++c) y_host[(size_t)r * cols + c] = det_bf16_w2(0, r, c);
+      for (int c = 0; c < cols; ++c) y_host[(size_t)r * cols + c] = det_bf16_w2(cfg.rank, r, c);
     std::vector<uint16_t> sh_host((size_t)rq * ld_out, 0);
-    for (int r = 0; r < rq; ++r)
-      for (int c = 0; c < cols; ++c)
-        sh_host[(size_t)r * ld_out + col0 + c] = det_bf16_w2(7, r, c);
-    CK(cudaMemcpy(sh_sub, sh_host.data(), sh_host.size() * 2, cudaMemcpyHostToDevice));
-    // Reference bf16 output (rank order 0,1,2,3 then sh_sub).
+    if (cfg.use_sh) {
+      for (int r = 0; r < rq; ++r)
+        for (int c = 0; c < cols; ++c)
+          sh_host[(size_t)r * ld_out + col0 + c] = det_bf16_w2(7, r, c);
+      CK(cudaMemcpy(sh_sub, sh_host.data(), sh_host.size() * 2, cudaMemcpyHostToDevice));
+    }
+    // Reference bf16 output for this channel rank's quarter (rank order 0,1,2,3 then sh_sub).
     std::vector<uint16_t> ref((size_t)rq * cols);
     for (int r = 0; r < rq; ++r) {
+      const int gr = cfg.rank * rq + r;
       for (int c = 0; c < cols; ++c) {
-        float f = bf16_to_f(det_bf16_w2(0, r, c));
-        f += bf16_to_f(det_bf16_w2(1, r, c));
-        f += bf16_to_f(det_bf16_w2(2, r, c));
-        f += bf16_to_f(det_bf16_w2(3, r, c));
-        f += bf16_to_f(sh_host[(size_t)r * ld_out + col0 + c]);
+        float f = 0.f;
+        if (gr < M) {
+          f += bf16_to_f(det_bf16_w2(0, gr, c));
+          f += bf16_to_f(det_bf16_w2(1, gr, c));
+          f += bf16_to_f(det_bf16_w2(2, gr, c));
+          f += bf16_to_f(det_bf16_w2(3, gr, c));
+        }
+        if (cfg.use_sh) f += bf16_to_f(sh_host[(size_t)r * ld_out + col0 + c]);
         ref[(size_t)r * cols + c] = f32_to_bf16_rn_host(f);
       }
     }
@@ -2259,28 +2375,31 @@ static int test_moe_strip_decoupled(cudaStream_t st) {
         for (uint16_t v : y_chk) nz += v != 0;
         if (nz) printf("    M=%d strip=%d y_strip not zeroed: %zu\n", M, strip_idx, nz);
         fails += nz != 0;
-        if (M < 4 * rq) {
-          // Verify copy_post zero padding for rows >= M in the last quarter's tail (last piece).
-          const uint32_t i_last = npieces - 1;
-          const uint32_t len_last =
-              (uint32_t)(qbytes - (size_t)i_last * piece < piece ? qbytes - (size_t)i_last * piece : piece);
-          const uint32_t pl_last = len_last / 16;
-          const int sl = (int)((s0 + i_last) % comm::kSlots);
-          std::vector<uint16_t> tail((size_t)(4 * rq - M) * cols);
-          const size_t off = (size_t)3 * pl_last * 16 + len_last - tail.size() * 2;
-          CK(cudaMemcpy(tail.data(), ch.src[sl][0] + off, tail.size() * 2, cudaMemcpyDeviceToHost));
-          size_t nz = 0;
-          for (uint16_t v : tail) nz += v != 0;
-          if (nz) printf("    M=%d strip=%d padding not zero: %zu\n", M, strip_idx, nz);
-          fails += nz != 0;
-        }
       }
-      // Simulate ranks 1..3 arrivals for each piece of this strip.
+      if (M < 4 * rq) {
+        // Verify copy_post zero padding for rows >= M in the last quarter's tail (last piece),
+        // including DISCARD=true (the send buffer must stay zero padded).
+        const uint32_t i_last = npieces - 1;
+        const uint32_t len_last =
+            (uint32_t)(qbytes - (size_t)i_last * piece < piece ? qbytes - (size_t)i_last * piece : piece);
+        const uint32_t pl_last = len_last / 16;
+        const int sl = (int)((s0 + i_last) % comm::kSlots);
+        std::vector<uint16_t> tail((size_t)(4 * rq - M) * cols);
+        const size_t off = (size_t)3 * pl_last * 16 + len_last - tail.size() * 2;
+        CK(cudaMemcpy(tail.data(), ch.src[sl][cfg.rank] + off, tail.size() * 2, cudaMemcpyDeviceToHost));
+        size_t nz = 0;
+        for (uint16_t v : tail) nz += v != 0;
+        if (nz) printf("    M=%d cols=%d rank=%d strip=%d padding not zero: %zu\n", M, cols, cfg.rank,
+                        strip_idx, nz);
+        fails += nz != 0;
+      }
+      // Simulate the other ranks' arrivals for each piece of this strip.
       for (uint32_t i = 0; i < npieces; ++i) {
         const uint32_t len_i =
             (uint32_t)(qbytes - (size_t)i * piece < piece ? qbytes - (size_t)i * piece : piece);
         const int sl = (int)((s0 + i) % comm::kSlots);
-        for (int rk = 1; rk < comm::kRanks; ++rk) {
+        for (int rk = 0; rk < comm::kRanks; ++rk) {
+          if (rk == cfg.rank) continue;
           std::vector<uint16_t> buf((size_t)2 * len_i, 0);
           const size_t qelems = len_i / 2;  // bf16 elements in one quarter's piece
           size_t qe = (size_t)i * (piece / 2);
@@ -2304,8 +2423,8 @@ static int test_moe_strip_decoupled(cudaStream_t st) {
       }
       __sync_synchronize();
       CK(cudaMemsetAsync(out, 0, (size_t)rq * ld_out * 2, st));
-      dsk::moe_strip_rs_reduce(ch, sh_sub, M, rq, col0, cols, out, ld_out, strip_idx, s_base_dev, is_last,
-                               st, 8);
+      dsk::moe_strip_rs_reduce(ch, cfg.use_sh ? sh_sub : nullptr, M, rq, col0, cols, out, ld_out, strip_idx,
+                               s_base_dev, is_last, st, 8);
       CK(cudaStreamSynchronize(st));
       uint64_t seq_now = 0;
       CK(cudaMemcpy(&seq_now, ch.seq, sizeof(uint64_t), cudaMemcpyDeviceToHost));
@@ -2322,9 +2441,9 @@ static int test_moe_strip_decoupled(cudaStream_t st) {
         for (int c = 0; c < cols; ++c) diffs += g[c] != e[c];
       }
       const bool ok = diffs == 0;
-      printf("    M=%d rq=%d npieces=%u strip=%d discard=%d is_last=%d: diffs=%zu seq=%llu  %s\n", M, rq,
-             npieces, strip_idx, (int)discard, (int)is_last, diffs, (unsigned long long)seq_now,
-             ok ? "PASS" : "FAIL");
+      printf("    M=%d rq=%d cols=%d rank=%d sh=%d npieces=%u strip=%d discard=%d is_last=%d: diffs=%zu seq=%llu  %s\n",
+             M, rq, cols, cfg.rank, (int)cfg.use_sh, npieces, strip_idx, (int)discard, (int)is_last, diffs,
+             (unsigned long long)seq_now, ok ? "PASS" : "FAIL");
       fails += !ok;
     }
   }
@@ -2343,6 +2462,7 @@ static int test_moe_strip_decoupled(cudaStream_t st) {
 // Wave 3A: persistent warp-specialized MoE up k_moe_up_v8_pipe (96x192x64) + P43A queue + tiles128 order.
 static int test_wave3a_moe_up_v8_pipe(cudaStream_t st) {
   printf("[12] moe_prefill_sliced !fp4_act UP_V2=2 vs UP_V2=8 (96x192x64 P43A, CS, ag_slices) cold-L2 64 MiB\n");
+  dsk::prefill_up_pipe_min_m_override(1024);
   int fails = 0;
   uint8_t* flush = nullptr;
   const size_t flush_bytes = (size_t)64u << 20;
@@ -2361,29 +2481,61 @@ static int test_wave3a_moe_up_v8_pipe(cudaStream_t st) {
     }
     const size_t w_b = (size_t)E * kInter * (kDim / 2);
     const size_t s_b = (size_t)E * kInter * (kDim / 32);
-    uint8_t *wbuf = nullptr, *sbuf = nullptr;
+    // Distinct w1/w3, s1/s3 and c1/c3 on M=1024 and M=4096 so any matrix mix-up cannot hide.
+    const bool split_w = (M == 1024 || M == 4096);
+    uint8_t *wbuf = nullptr, *sbuf = nullptr, *w3buf = nullptr, *sbuf3 = nullptr;
     CK(cudaMalloc(&wbuf, w_b));
     CK(cudaMalloc(&sbuf, s_b));
     k_fill_e2m1_small<<<256, 256, 0, st>>>(wbuf, w_b, 71u + (uint32_t)M);
-    k_fill_scale_cs_realistic<<<32, 256, 0, st>>>(sbuf, s_b, 72u + (uint32_t)M);
+    k_fill_scale_cs_pair<<<32, 256, 0, st>>>(sbuf, s_b, 72u + (uint32_t)M, 124u);
+    if (split_w) {
+      CK(cudaMalloc(&w3buf, w_b));
+      CK(cudaMalloc(&sbuf3, s_b));
+      k_fill_e2m1_small<<<256, 256, 0, st>>>(w3buf, w_b, 171u + (uint32_t)M);
+      k_fill_scale_cs_pair<<<32, 256, 0, st>>>(sbuf3, s_b, 172u + (uint32_t)M, 123u);
+    } else {
+      w3buf = wbuf;
+      sbuf3 = sbuf;
+    }
     dsk::MoeWeights mw{};
-    mw.w1 = mw.w3 = mw.w2 = wbuf;
-    mw.s1 = mw.s3 = mw.s2 = sbuf;
-    // ScaleCode (CS=true) with forced raw-override flags for steps 0 and 1 of expert 0, nq16=0: both
-    // the 1-bit code path and the raw fallback path execute.
+    mw.w1 = mw.w2 = wbuf;
+    mw.w3 = w3buf;
+    mw.s1 = mw.s2 = sbuf;
+    mw.s3 = sbuf3;
+    // ScaleCode (CS=true) with forced raw-override flags: both the 1-bit code path and the raw
+    // fallback path execute; split_w uses distinct tables/bases and distinct raw bit patterns.
     const size_t nc13 = dsk::scale_code_words(E, kInter, kDim / 32);
     uint32_t* code = nullptr;
+    uint32_t* code3 = nullptr;
     CK(cudaMalloc(&code, nc13 * sizeof(uint32_t)));
     int cbase = 0;
     dsk::scale_code(sbuf, E, kInter, kDim / 32, code, &cbase, st);
     const size_t kP1 = (size_t)kDim / 64;
-    uint32_t fw = 0;
-    CK(cudaMemcpy(&fw, code + kP1, 4, cudaMemcpyDeviceToHost));
-    fw |= 3u;
-    CK(cudaMemcpy(code + kP1, &fw, 4, cudaMemcpyHostToDevice));
     dsk::MoeWeights mw_cs = mw;
-    mw_cs.c1 = {code, (uint32_t)cbase * 0x01010101u};
-    mw_cs.c3 = {code, (uint32_t)cbase * 0x01010101u};
+    if (split_w) {
+      CK(cudaMalloc(&code3, nc13 * sizeof(uint32_t)));
+      int cbase3 = 0;
+      dsk::scale_code(sbuf3, E, kInter, kDim / 32, code3, &cbase3, st);
+      const size_t kB1 = (size_t)dsk::code_block_words(kDim / 64);
+      uint32_t fw1 = 0, fw3 = 0;
+      CK(cudaMemcpy(&fw1, code + kP1, 4, cudaMemcpyDeviceToHost));
+      fw1 |= 3u;  // expert 0, nq16 = 0: raw steps 0 and 1
+      CK(cudaMemcpy(code + kP1, &fw1, 4, cudaMemcpyHostToDevice));
+      const size_t fl3 = kB1 + kP1;  // expert 0, nq16 = 1
+      CK(cudaMemcpy(&fw3, code3 + fl3, 4, cudaMemcpyDeviceToHost));
+      fw3 |= 5u;  // raw steps 0 and 2
+      CK(cudaMemcpy(code3 + fl3, &fw3, 4, cudaMemcpyHostToDevice));
+      mw_cs.c1 = {code, (uint32_t)cbase * 0x01010101u};
+      mw_cs.c3 = {code3, (uint32_t)cbase3 * 0x01010101u};
+    } else {
+      code3 = code;
+      uint32_t fw = 0;
+      CK(cudaMemcpy(&fw, code + kP1, 4, cudaMemcpyDeviceToHost));
+      fw |= 3u;
+      CK(cudaMemcpy(code + kP1, &fw, 4, cudaMemcpyHostToDevice));
+      mw_cs.c1 = {code, (uint32_t)cbase * 0x01010101u};
+      mw_cs.c3 = {code, (uint32_t)cbase * 0x01010101u};
+    }
 
     const size_t nxq = (size_t)M * kDim, nxs = (size_t)M * (kDim / 32);
     uint8_t *xq_lin = nullptr, *xs_lin = nullptr, *xq_sl = nullptr, *xs_sl = nullptr;
@@ -2443,11 +2595,17 @@ static int test_wave3a_moe_up_v8_pipe(cudaStream_t st) {
             },
             flush, flush_bytes, st, reps);
       }
+      struct UpCase {
+        int p43a, ord;
+      };
+      std::vector<UpCase> ucases = {{1, 0}, {0, 0}};
+      if (M == 1024) ucases.push_back({1, 1});  // t128_ord = 1 check
       for (int cs = 0; cs < 2; ++cs) {
         const dsk::MoeWeights& wuse = cs ? mw_cs : mw;
-        for (int p43a : {1, 0}) {
+        for (const UpCase& uc : ucases) {
+          const int p43a = uc.p43a, ord128 = uc.ord;
           dsk::prefill_pure_fp8_override(0, 0, 0, 8, 0);
-          dsk::prefill_up_p43a_override(p43a, 0);
+          dsk::prefill_up_p43a_override(p43a, ord128);
           // Rebuild buckets/scatter with UP_V2=8 so up_work reflects p43a (perm may differ -> mapped diff).
           dsk::moe_prefill_sliced(xq_lin, xs_lin, M, idx, wts, E, wuse, ws, nullptr, st, p1, 1, 0);
           CK(cudaStreamSynchronize(st));
@@ -2467,19 +2625,72 @@ static int test_wave3a_moe_up_v8_pipe(cudaStream_t st) {
           float t_v8 = 0.f;
           if (S == 1) {
             dsk::prefill_pure_fp8_override(0, 0, 0, 8, 0);
-            dsk::prefill_up_p43a_override(p43a, 0);
+            dsk::prefill_up_p43a_override(p43a, ord128);
             t_v8 = time_ms_cold(
                 [&] {
                   dsk::moe_prefill_sliced(xq_u, xs_u, M, idx, wts, E, wuse, ws, nullptr, st, p4, S, ag_q);
                 },
                 flush, flush_bytes, st, reps);
           }
-          printf("    M=%5d E=%3d ag_slices=%d CS=%d p43a=%d: hq diffs=%zu hs diffs=%zu  v2_cold %.3f ms  v8_cold %.3f ms  "
-                 "speedup %.2fx %s\n",
-                 M, E, S, cs, p43a, dq, ds, t_v2, t_v8, t_v8 > 0.f ? t_v2 / t_v8 : 0.f, ok ? "PASS" : "FAIL");
+          printf("    M=%5d E=%3d ag_slices=%d CS=%d p43a=%d ord=%d: hq diffs=%zu hs diffs=%zu  v2_cold %.3f ms  "
+                 "v8_cold %.3f ms  speedup %.2fx %s\n",
+                 M, E, S, cs, p43a, ord128, dq, ds, t_v2, t_v8, t_v8 > 0.f ? t_v2 / t_v8 : 0.f,
+                 ok ? "PASS" : "FAIL");
           fails += !ok;
         }
       }
+    }
+    if (M == 1024) {
+      // Edge-case routing: c == 0 empty experts, exact c == 96 / c == 97 hot/cold boundary
+      // (up_nwork = 9 < 48) and an all--1 route (up_nwork == 0).
+      int* eidx = nullptr;
+      float* ewts = nullptr;
+      CK(cudaMalloc(&eidx, (size_t)P * 4));
+      CK(cudaMalloc(&ewts, (size_t)P * 4));
+      for (int emode = 0; emode < 2; ++emode) {
+        k_fill_routes_edge<<<(M + 255) / 256, 256, 0, st>>>(eidx, ewts, M, E, emode);
+        for (int cs = 0; cs < 2; ++cs) {
+          const dsk::MoeWeights& wuse = cs ? mw_cs : mw;
+          dsk::prefill_pure_fp8_override(0, 0, 0, 2, 0);
+          dsk::prefill_up_p43a_override(1, 0);
+          CK(cudaMemset(ws, 0, ws_bytes));
+          dsk::moe_prefill_sliced(xq_lin, xs_lin, M, eidx, ewts, E, wuse, ws, nullptr, st, p1, 1, 0);
+          CK(cudaStreamSynchronize(st));
+          std::vector<int> ref_pos(P);
+          CK(cudaMemcpy(ref_pos.data(), static_cast<uint8_t*>(ws) + off.pos_of, (size_t)P * 4,
+                        cudaMemcpyDeviceToHost));
+          CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hq, 0xA5, hq_bytes, st));
+          CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hs, 0x5A, hs_bytes, st));
+          dsk::moe_prefill_sliced(xq_lin, xs_lin, M, eidx, ewts, E, wuse, ws, nullptr, st, p4, 1, 0);
+          CK(cudaStreamSynchronize(st));
+          std::vector<uint8_t> ref_hq(hq_bytes), ref_hs(hs_bytes);
+          CK(cudaMemcpy(ref_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(ref_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
+          dsk::prefill_pure_fp8_override(0, 0, 0, 8, 0);
+          dsk::prefill_up_p43a_override(1, 0);
+          CK(cudaMemset(ws, 0, ws_bytes));
+          dsk::moe_prefill_sliced(xq_lin, xs_lin, M, eidx, ewts, E, wuse, ws, nullptr, st, p1, 1, 0);
+          CK(cudaStreamSynchronize(st));
+          std::vector<int> got_pos(P);
+          CK(cudaMemcpy(got_pos.data(), static_cast<uint8_t*>(ws) + off.pos_of, (size_t)P * 4,
+                        cudaMemcpyDeviceToHost));
+          CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hq, 0xA5, hq_bytes, st));
+          CK(cudaMemsetAsync(static_cast<uint8_t*>(ws) + off.hs, 0x5A, hs_bytes, st));
+          dsk::moe_prefill_sliced(xq_lin, xs_lin, M, eidx, ewts, E, wuse, ws, nullptr, st, p4, 1, 0);
+          CK(cudaStreamSynchronize(st));
+          std::vector<uint8_t> got_hq(hq_bytes), got_hs(hs_bytes);
+          CK(cudaMemcpy(got_hq.data(), static_cast<uint8_t*>(ws) + off.hq, hq_bytes, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(got_hs.data(), static_cast<uint8_t*>(ws) + off.hs, hs_bytes, cudaMemcpyDeviceToHost));
+          const size_t dq = diff_u8_mapped(ref_hq, got_hq, ref_pos, got_pos, kInter, P);
+          const size_t ds = diff_u8_mapped(ref_hs, got_hs, ref_pos, got_pos, kInter / 32, P);
+          const bool ok = dq == 0 && ds == 0;
+          printf("    M=%5d E=%3d edge_mode=%d CS=%d: hq diffs=%zu hs diffs=%zu  %s\n", M, E, emode, cs, dq,
+                 ds, ok ? "PASS" : "FAIL");
+          fails += !ok;
+        }
+      }
+      CK(cudaFree(eidx));
+      CK(cudaFree(ewts));
     }
     CK(cudaFree(ws));
     CK(cudaFree(xq_lin));
@@ -2488,11 +2699,17 @@ static int test_wave3a_moe_up_v8_pipe(cudaStream_t st) {
     if (xs_sl) CK(cudaFree(xs_sl));
     CK(cudaFree(idx));
     CK(cudaFree(wts));
+    if (split_w) {
+      CK(cudaFree(w3buf));
+      CK(cudaFree(sbuf3));
+      CK(cudaFree(code3));
+    }
     CK(cudaFree(wbuf));
     CK(cudaFree(sbuf));
     CK(cudaFree(code));
   }
   CK(cudaFree(flush));
+  dsk::prefill_up_pipe_min_m_override(-1);
   dsk::prefill_up_p43a_override(-1, -1);
   dsk::prefill_pure_fp8_override(0, 0, 0, 0, 0);
   return fails;

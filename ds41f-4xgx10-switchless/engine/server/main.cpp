@@ -638,7 +638,9 @@ uint64_t run_id(const Args& a) {
       "DSGB10_RELAX",         "DSGB10_RELAX_P",       "DSGB10_RELAX_BATCH",
       "DSGB10_ENGRAM_RINGS",  "DSGB10_ENGRAM_COAL_GAP", "DSGB10_ENGRAM_BULK_MIN",
       "DSGB10_PF_IDX_PERSIST_SB", "DSGB10_PF_IDX_STRIDED", "DSGB10_PF_IDX_STRIDED_MIN",
-      "DSGB10_PF_IDX_NTHRESH", "DSGB10_PF_MHC_PARTS"};
+      "DSGB10_PF_IDX_NTHRESH", "DSGB10_PF_MHC_PARTS",
+      "DSGB10_PF_MOE_AT", "DSGB10_PF_MOE_AT_AUTO", "DSGB10_PF_IDX_PRUNE", "DSGB10_PF_IDX_MODE",
+      "DSGB10_PF_ZERO_ON_CONSUME", "DSGB10_PF_REPLAY_FP4"};
   for (const char* name : kRunEnv) {
     h = keepfile::fnv(name, std::strlen(name), h);
     const char* v = std::getenv(name);
