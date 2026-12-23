@@ -34,7 +34,7 @@ wait_workers() {
 tune_nodes() {
   local rc=0
   for h in local "${WORKERS[@]}"; do
-    local cmd="sudo -n nvme set-feature /dev/nvme0 -f 0x0c -v 0 >/dev/null 2>&1 || true; sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null"
+    local cmd="timeout 5 sudo -n nvme set-feature /dev/nvme0 -f 0x0c -v 0 </dev/null >/dev/null 2>&1 || true; sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null"
     if [ "$h" = local ]; then
       bash -c "$cmd" || { echo "WARNING: tune_nodes failed on $h" >&2; rc=1; }
     else
@@ -79,16 +79,9 @@ case "$ACTION" in
     "$PROD_DIR/serve-prod.sh" start
     ;;
   restart)
-    if "$PROD_DIR/serve-prod.sh" status >/dev/null 2>&1; then
-      _rc=0
-    else
-      _rc=$?
-    fi
-    if [ "$_rc" != 3 ]; then
-      if ! "$PROD_DIR/serve-prod.sh" stop; then
-        echo "ERROR: failed to stop service; not starting" >&2
-        exit 1
-      fi
+    if ! "$PROD_DIR/serve-prod.sh" stop; then
+      echo "ERROR: failed to stop service; not starting" >&2
+      exit 1
     fi
     sleep 2
     wait_workers
@@ -99,13 +92,18 @@ case "$ACTION" in
   switch)
     TARGET="${2:-}"
     FORCE="${3:-}"
-    if [ "$TARGET" != "lossless" ] && [ "$TARGET" != "speed" ]; then
-      echo "Usage: $0 switch {lossless|speed} [--force]" >&2
+    if [ "$TARGET" != "lossless" ] && [ "$TARGET" != "speed" ] && [ "$TARGET" != "balanced" ]; then
+      echo "Usage: $0 switch {lossless|balanced|speed} [--force]" >&2
+      exit 2
+    fi
+    if [ -n "$FORCE" ] && [ "$FORCE" != "--force" ]; then
+      echo "ERROR: unrecognized switch argument '$FORCE'" >&2
+      echo "Usage: $0 switch {lossless|balanced|speed} [--force]" >&2
       exit 2
     fi
     CUR="$(tr -d '[:space:]' < "$PROD_DIR/mode.conf" 2>/dev/null || true)"
     CUR="${CUR:-lossless}"
-    if [ "$CUR" = "$TARGET" ] && [ "$FORCE" != "--force" ] && "$PROD_DIR/serve-prod.sh" status >/dev/null 2>&1; then
+    if [ "$CUR" = "$TARGET" ] && [ -z "$FORCE" ] && "$PROD_DIR/serve-prod.sh" status >/dev/null 2>&1; then
       echo "Already in mode ${TARGET} (pass --force to restart & drop kept sessions)"
       exit 0
     fi
@@ -124,15 +122,15 @@ case "$ACTION" in
     tune_nodes || echo "WARNING: tune_nodes had failures; continuing" >&2
     printf '%s\n' "$TARGET" > "$PROD_DIR/mode.conf.tmp"
     mv -f "$PROD_DIR/mode.conf.tmp" "$PROD_DIR/mode.conf"
-    if ! "$PROD_DIR/serve-prod.sh" start; then
+    if ! DSGB10_MODE="$TARGET" "$PROD_DIR/serve-prod.sh" start; then
       echo "ERROR: failed to start service in mode ${TARGET}; restoring mode ${CUR}" >&2
       printf '%s\n' "$CUR" > "$PROD_DIR/mode.conf.tmp"
       mv -f "$PROD_DIR/mode.conf.tmp" "$PROD_DIR/mode.conf"
       if ! "$PROD_DIR/serve-prod.sh" stop; then
-        echo "ERROR: failed to stop partial ${TARGET} service; rollback start of ${CUR} also failed" >&2
+        echo "ERROR: failed to stop partial ${TARGET} service during rollback; mode.conf restored to ${CUR}, rollback start not attempted" >&2
         exit 1
       fi
-      if "$PROD_DIR/serve-prod.sh" start; then
+      if DSGB10_MODE="$CUR" "$PROD_DIR/serve-prod.sh" start; then
         echo "ERROR: failed to start service in mode ${TARGET}; rolled back to ${CUR} and restarted it" >&2
       else
         echo "ERROR: failed to start service in mode ${TARGET}; rollback start of ${CUR} also failed" >&2
@@ -155,7 +153,7 @@ case "$ACTION" in
     "$PROD_DIR/serve-prod.sh" status
     ;;
   *)
-    echo "Usage: $0 {start|stop|restart|status|mode|forget|switch <lossless|speed> [--force]}" >&2
+    echo "Usage: $0 {start|stop|restart|status|mode|forget|switch <lossless|balanced|speed> [--force]}" >&2
     exit 2
     ;;
 esac

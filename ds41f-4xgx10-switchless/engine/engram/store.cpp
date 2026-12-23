@@ -123,6 +123,7 @@ struct Store::Impl {
   std::vector<Miss> misses;
   std::vector<uint32_t> free_misses;
   uint32_t pend_head = kNone, pend_tail = kNone;
+  uint32_t pend_cnt = 0;  // demand misses waiting in pend (not yet issued)
   uint32_t pf_pend_head = kNone, pf_pend_tail = kNone;
   uint32_t pf_pend_cnt = 0, pf_promoted = 0;
   SlotTable inflight;  // key -> miss
@@ -136,6 +137,7 @@ struct Store::Impl {
     if (pend_tail == kNone) pend_head = mi;
     else misses[pend_tail].next = mi;
     pend_tail = mi;
+    ++pend_cnt;
   }
   void unlink_pf_pend(uint32_t mi) {
     Miss& m = misses[mi];
@@ -336,6 +338,7 @@ struct Store::Impl {
   // Yields after a batch of qd new misses (and at request boundaries) so issue()/submit() start
   // NVMe reads immediately instead of waiting for every layer's request to be scanned.
   bool scan() {
+    if (pend_cnt >= uint32_t(qd) * 2) return false;
     bool did = false;
     const uint32_t tail = q_tail.load(std::memory_order_acquire);
     const uint32_t batch = uint32_t(qd);
@@ -405,7 +408,7 @@ struct Store::Impl {
           lookups++;
           a.k++;
           did = true;
-          if (queued >= batch) {
+          if (queued >= batch || pend_cnt >= uint32_t(qd) * 2) {
             ++a.c;
             yield = true;
             break;
@@ -502,6 +505,7 @@ struct Store::Impl {
         mi = pend_head;
         pend_head = misses[mi].next;
         if (pend_head == kNone) pend_tail = kNone;
+        --pend_cnt;
         misses[mi].next = kNone;
         if (misses[mi].is_demand) ++n_demand_inflight;
       } else if (pf_pend_head != kNone && free_slots.size() > reserve) {
@@ -663,16 +667,18 @@ struct Store::Impl {
     uint64_t last = now_ns();
     last_io = last;
     for (;;) {
-      bool did = reap();
-      did |= scan();
-      if (!did && clear_state.load(std::memory_order_acquire) != 1) did = scan_prefetch();
+      bool did = false;
+      if (reap()) did = true;
+      if (pend_cnt < uint32_t(qd)) did |= scan();
       const bool retried = issue_retries();
       const bool issued = issue();
       if (issued || retried) did = true;
       if (issued || retried || ring->sq_pending()) {
         if (ring->submit() > 0) did = true;
       }
-      did |= reap();
+      if (reap()) did = true;
+      if (!did && pend_cnt < uint32_t(qd) * 2) did |= scan();  // pre-fill pend while NVMe is busy
+      if (!did && clear_state.load(std::memory_order_acquire) != 1) did = scan_prefetch();
       if (!did && ring->sq_pending()) {
         ring->poll();
         did = reap();
@@ -732,11 +738,11 @@ const Split& Store::split() const { return impl_->sp; }
 std::string Store::debug_str() const {
   char buf[384];
   std::snprintf(buf, sizeof(buf),
-                "engram: q=%u/%u/%u pf_q=%u/%u inflight=%u pend=%d pf_pend=%u pf_prom=%u free_slots=%zu free_miss=%zu sleep=%d",
+                "engram: q=%u/%u/%u pf_q=%u/%u inflight=%u pend=%u pf_pend=%u pf_prom=%u free_slots=%zu free_miss=%zu sleep=%d",
                 impl_->q_head.load(std::memory_order_relaxed), impl_->q_scan,
                 impl_->q_tail.load(std::memory_order_relaxed),
                 impl_->pf_head.load(std::memory_order_relaxed), impl_->pf_tail.load(std::memory_order_relaxed),
-                impl_->n_inflight_reads, impl_->pend_head != kNone ? 1 : 0, impl_->pf_pend_cnt, impl_->pf_promoted,
+                impl_->n_inflight_reads, impl_->pend_cnt, impl_->pf_pend_cnt, impl_->pf_promoted,
                 impl_->free_slots.size(), impl_->free_misses.size(), impl_->sleeping.load(std::memory_order_relaxed) ? 1 : 0);
   return std::string(buf);
 }

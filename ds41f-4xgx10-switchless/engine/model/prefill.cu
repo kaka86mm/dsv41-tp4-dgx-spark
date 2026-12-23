@@ -73,6 +73,23 @@ static bool pf_ag_kvq_on() {
   static const bool v = pf_env_flag("DSGB10_PF_AG_KVQ");
   return v;
 }
+// DSGB10_PF_DP_MIN_M: small-M gate for the 4x replicated DP attention weights (default 256).
+static int pf_dp_min_m() {
+  static const int v = [] {
+    const char* e = std::getenv("DSGB10_PF_DP_MIN_M");
+    return e ? std::max(0, std::atoi(e)) : 256;
+  }();
+  return v;
+}
+// Single source of truth for the DP=4 encoder attention path (all sites in a chunk must agree).
+static bool pf_dp_active(const Prefill& p, int L, int M) {
+  return p.dp_attn && L < 20 && M >= pf_dp_min_m();
+}
+// DSGB10_PF_WOB_RS: small-M local wo_b + BF16 reduce-scatter (default on).
+static bool pf_wob_rs_on() {
+  static const bool v = !std::getenv("DSGB10_PF_WOB_RS") || std::atoi(std::getenv("DSGB10_PF_WOB_RS")) != 0;
+  return v;
+}
 
 void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (pf) return;
@@ -634,7 +651,7 @@ void Model::Impl::index_p(int L, int a, int M) {
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
   const int ratio = ratio_of(L), slot = idx_slot(L);
-  const bool dp = p.dp_attn && L < 20;
+  const bool dp = pf_dp_active(p, L, M);
   if (n > 0) {
     const dsk::Fp8Seg qs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
     const size_t qoff = dp ? 0 : (size_t)r0 * kQLora;
@@ -770,7 +787,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     }
   }
   if (pr) prof_rec(p, Prefill::kPrAgAttn, st);
-  if (p.dp_attn && L < 20) {
+  if (pf_dp_active(p, L, M)) {
     cs_after(p, st, 0);
     comm::AgSeg ag[comm::kMaxAgSegs + 2];
     int nag = 0;
@@ -973,6 +990,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     }
     return;
   }
+  // TP=4 sequence-parallel fallback: never inherit a stale sliced-FFN ag_slices from an earlier DP chunk.
+  p.ag_slices = 1;
   comm::AgSeg ag[comm::kMaxAgSegs + 2];
   int nag = 0;
   ag[nag++] = {p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2};
@@ -1028,7 +1047,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     }
     dsk::quant_mxf4_perm_p(p.qr, M, kQLora, p.qq, p.qs, st);
     dsk::gemm_mxf4_k64_p(p.qq, p.qs, M, w.wqb_4, w.sqb_4, kQ, kQLora, p.q, st);
-  } else if (qnorm_fuse && !g.wqb_4 && !ll) {
+  } else if (qnorm_fuse && !ll) {
     attn::q_norm_act_quant(U(p.qa), U(w.q_norm), p.qq, p.qs, M, st);
     const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
     dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
@@ -1086,9 +1105,10 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
     }
-  } else if (([&]{ static const bool on = !std::getenv("DSGB10_PF_WOB_RS") || std::atoi(std::getenv("DSGB10_PF_WOB_RS")) != 0; return on; })() && M <= 256) {
-    // Wave 3A: for small M <= 256 (CED replay & short turns), run 1x local wo_b(M) (10.5 MB) + rank-order BF16
-    // reduce-scatter instead of 4x gathered wo_b(n) (41.9 MB) + sum4_bf16_p. Bit-identical!
+  } else if (!g.wob || (pf_wob_rs_on() && M <= 256)) {
+    // Wave 3A: for small M <= 256 (CED replay & short turns), or whenever the DP path did not allocate
+    // g.wob (p.dp_attn && L < 20), run 1x local w.wob(M) (10.5 MB) + rank-order BF16 reduce-scatter
+    // instead of 4x gathered wo_b(n) (41.9 MB) + sum4_bf16_p. Bit-identical!
     dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
     if (pr) prof_rec(p, Prefill::kPrWob, st);
     const dsk::Fp8Seg wob_seg{w.wob, w.sob, p.part, kDim};
@@ -1197,7 +1217,8 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool dp_sh = p.dp_sh && L < 20 && !fuses;
   const bool moe_fp4 = p.moe_fp4 && L < 20 && !fuses && p.moe_at > 0;
   const PLayer& g = p.pl[L];
-  const bool had_fp4 = moe_fp4 && p.dp_attn && L < 20;
+  const bool dp_act = pf_dp_active(p, L, M);
+  const bool had_fp4 = moe_fp4 && dp_act;
   static const bool ag_split = [] {
     const char* e = std::getenv("DSGB10_PF_AG_SPLIT");
     return !e || std::atoi(e) != 0;
@@ -1209,7 +1230,7 @@ void Model::Impl::ffn_p(int L, int M) {
   const bool rep_moe_opt = rep_moe_env && fuses && !moe_fp4 && M <= 256;
   const int ag_s = p.ag_slices;
   p.ag_slices = 1;
-  const bool early_ag = (ag_s == 1) && (((dp_sh && p.dp_attn) || (!dp_sh && rep_moe_opt)) && ag_split);
+  const bool early_ag = (ag_s == 1) && (((dp_sh && dp_act) || (!dp_sh && rep_moe_opt)) && ag_split);
   const comm::AgSeg ag[4] = {
       moe_fp4 ? comm::AgSeg{p.yq4 + (size_t)r0 * (kDim / 2), p.yq4, (size_t)Q * (kDim / 2)}
               : comm::AgSeg{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
@@ -2018,7 +2039,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
                             kk.compressed(), kk.keys(), nullptr, 0, st);
     }
   };
-  if (p.dp_attn && L < 20) {
+  if (pf_dp_active(p, L, M)) {
     cs_after(p, st, 0);
     const comm::AgSeg ag[3] = {{p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
                                {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
@@ -2125,6 +2146,8 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
     }
     return;
   }
+  // TP=4 sequence-parallel fallback: never inherit a stale sliced-FFN ag_slices from an earlier DP chunk.
+  p.ag_slices = 1;
   const comm::AgSeg ag[4] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
                              {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
                              {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
@@ -2204,6 +2227,18 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
     dsk::gemm_woa_fp8_p(o8q, o8s, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, p.oq, p.os, st, true);
     dsk::gemm_mxf4_k64_p(p.oq, p.os, M, w.wob_4, w.sob_4, kDim, kOPart, p.part, st);
     comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, pf_rsb()[2]);
+    if (n > 0) {
+      if (p.glp_on && gs.has_layer(L))
+        glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
+  } else if (!g.wob || (pf_wob_rs_on() && M <= 256)) {
+    // Same local w.wob(M) + rank-order BF16 reduce-scatter path as attention_p: works when the DP
+    // encoder path left g.wob/g.sob null (p.dp_attn && L < 20) and reads wo_b only once per rank.
+    dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+    const dsk::Fp8Seg wob_seg{w.wob, w.sob, p.part, kDim};
+    dsk::gemm_fp8_p(p.oq, p.os, M, &wob_seg, 1, kOPart, st);
+    comm::reduce_scatter_rows_bf16(ch, p.part, kDim, p.sub, kDim, Q, kDim, st, kRsBlocks);
     if (n > 0) {
       if (p.glp_on && gs.has_layer(L))
         glp_project_1copy(p.sub, n, gs.dir(L), gs.alpha, nullptr, st);
@@ -2425,19 +2460,90 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
       for (const auto& e : f)
         CUDA_CHECK(cudaMemcpy2DAsync(e.buf, e.row, rec + e.off, kCedRow, e.row, cnt, cudaMemcpyDeviceToDevice, st));
     };
-    for (int k = 0; k < N; ++k) {
-      const int g0 = off[k] + lens[k] - kReplay;
-      const int lo_g = std::max(g0, r0), hi_g = std::min(g0 + kReplay, r0 + n);
-      if (lo_g < hi_g) ced_copy(p, p.ced_rows + (size_t)(lo_g - g0) * kCedRow, lo_g - r0, hi_g - lo_g, true, st);
-      comm::allgather(pf_ag_ch(ch), p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
-      const int d0 = std::max(k * kReplay, r0_rep), d1 = std::min((k + 1) * kReplay, r0_rep + n_rep);
-      for (int d = d0; d < d1;) {
-        const int j = d - k * kReplay;
-        const int src = (g0 + j) / Q;
-        int cnt = 1;
-        while (d + cnt < d1 && (g0 + j + cnt) / Q == src) ++cnt;
-        unpack_stg(p.ced_gath + ((size_t)src * kReplay + j) * kCedRow, d - r0_rep, cnt);
-        d += cnt;
+    static const bool batch_ced_a2a =
+        !std::getenv("DSGB10_PF_BATCH_CED_A2A") || std::atoi(std::getenv("DSGB10_PF_BATCH_CED_A2A")) != 0;
+    // M_rep = N * kReplay with kReplay = 128 divisible by 4 * 8: Q_rep = N * kReplay / 4 exactly.
+    const bool ced_batch_ok = batch_ced_a2a && Q_rep == N * (kReplay / kRanks);
+    const size_t per_blk = 2ull * kRanks * kCedRow;
+    const size_t o_bytes = (size_t)4 * p.Q * kQ * 2;
+    if (ced_batch_ok) {
+      // Batched all-to-all: pack each replay row from its encoder owner to its replay destination rank.
+      // p.o is dead after the encoder layers (only p.q is reused below as staging) and much larger than
+      // the legacy 28.97 MB gather buffer; fall back to p.ced_gath (max_blk = 64) if it is ever smaller.
+      uint8_t* buf = nullptr;
+      int max_blk = 0;
+      if (o_bytes >= 2ull * kRanks * 32 * kCedRow) {
+        buf = reinterpret_cast<uint8_t*>(p.o);
+        max_blk = (int)(o_bytes / per_blk);
+      } else {
+        buf = p.ced_gath;
+        max_blk = (int)(((size_t)kRanks * kReplay * kCedRow) / per_blk);
+      }
+      const int blk = std::max(1, std::min(Q_rep, max_blk));
+      for (int c0 = 0; c0 < Q_rep; c0 += blk) {
+        const int cnt_blk = std::min(blk, Q_rep - c0);
+        uint8_t* send_buf = buf;
+        uint8_t* recv_buf = buf + (size_t)kRanks * cnt_blk * kCedRow;
+        for (int dest = 0; dest < kRanks; ++dest) {
+          int idx = 0;
+          while (idx < cnt_blk) {
+            const int d = dest * Q_rep + c0 + idx;
+            if (d >= M_rep) { ++idx; continue; }
+            const int k = d / kReplay, j = d - k * kReplay;
+            const int g0 = off[k] + lens[k] - kReplay;
+            const int enc_row = g0 + j;
+            if (enc_row < r0 || enc_row >= r0 + n) { ++idx; continue; }
+            int run = 1;
+            while (idx + run < cnt_blk) {
+              const int d2 = d + run;
+              if (d2 >= M_rep) break;
+              const int k2 = d2 / kReplay;
+              if (k2 != k) break;
+              const int enc2 = enc_row + run;
+              if (enc2 >= r0 + n) break;
+              ++run;
+            }
+            ced_copy(p, send_buf + ((size_t)dest * cnt_blk + idx) * kCedRow, enc_row - r0, run, true, st);
+            idx += run;
+          }
+        }
+        const comm::A2aSeg seg{send_buf, kCedRow, recv_buf, kCedRow, kCedRow};
+        comm::alltoall_rows(ch, &seg, 1, cnt_blk, st, kRsBlocks);
+        int idx = 0;
+        while (idx < cnt_blk) {
+          const int local_d = c0 + idx;
+          if (local_d >= n_rep) break;
+          const int d = r0_rep + local_d;
+          const int k = d / kReplay, j = d - k * kReplay;
+          const int g0 = off[k] + lens[k] - kReplay;
+          const int src = (g0 + j) / Q;
+          int run = 1;
+          while (idx + run < cnt_blk && local_d + run < n_rep) {
+            const int d2 = d + run;
+            const int k2 = d2 / kReplay;
+            if (k2 != k) break;
+            if ((g0 + j + run) / Q != src) break;
+            ++run;
+          }
+          unpack_stg(recv_buf + ((size_t)src * cnt_blk + idx) * kCedRow, local_d, run);
+          idx += run;
+        }
+      }
+    } else {
+      for (int k = 0; k < N; ++k) {
+        const int g0 = off[k] + lens[k] - kReplay;
+        const int lo_g = std::max(g0, r0), hi_g = std::min(g0 + kReplay, r0 + n);
+        if (lo_g < hi_g) ced_copy(p, p.ced_rows + (size_t)(lo_g - g0) * kCedRow, lo_g - r0, hi_g - lo_g, true, st);
+        comm::allgather(pf_ag_ch(ch), p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
+        const int d0 = std::max(k * kReplay, r0_rep), d1 = std::min((k + 1) * kReplay, r0_rep + n_rep);
+        for (int d = d0; d < d1;) {
+          const int j = d - k * kReplay;
+          const int src = (g0 + j) / Q;
+          int cnt = 1;
+          while (d + cnt < d1 && (g0 + j + cnt) / Q == src) ++cnt;
+          unpack_stg(p.ced_gath + ((size_t)src * kReplay + j) * kCedRow, d - r0_rep, cnt);
+          d += cnt;
+        }
       }
     }
     if (n_rep > 0) {

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ACTION="${1:-status}"
 PROD_DIR="${PROD_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 REPO_ROOT="${REPO_ROOT:-$(cd "$PROD_DIR/../.." && pwd)}"
 ENGINE_DIR="${ENGINE_DIR:-$REPO_ROOT/ds41f-4xgx10-switchless/engine}"
@@ -79,24 +78,27 @@ if [ -n "$CF_MLP_FILE" ] && [ "$CF_MLP_FILE" != "none" ] && [ -f "$CF_MLP_FILE" 
   CF_MLP_ARGS="--setenv DSGB10_CF_MLP=${CF_MLP_FILE} --setenv DSGB10_CF_ALPHA=1.0 --setenv DSGB10_CF_MLP_BATCH=1 --setenv DSGB10_GCOUPLE_CF=0.835,-0.044 --setenv DSGB10_GCOUPLE_CFB=1.0,0.0 --setenv DSGB10_CF_TAIL=0.355,0.473"
 fi
 
+# DSGB10_DRAFT_WIDE_OPT=0: Target 1 validated WIDE_OPT=29 on target decode_wide=true, while DSpark (E=128)
+# stays on DRAFT_WIDE_OPT=0 (k_moe_up_p<16>+down_p16).
 COMMON_ENGINE_ARGS="--max-ctx 1048576 --slots ${SLOTS} --big-slots ${BIG_SLOTS} --disk-gib ${DISK_GIB} --keep-days 14 --prefill-rows 16384 ${GLP_ENGINE_ARG} \
   --setenv DSGB10_BUDGET=1 --setenv DSGB10_END_EARLY=1 \
-  --setenv DSGB10_SPILL_URING=1 --setenv DSGB10_PARTIAL_UNSPILL=1 \
+  --setenv DSGB10_SPILL_URING=1 --setenv DSGB10_PARTIAL_UNSPILL=1 --setenv DSGB10_SPILL_STAGING_MIB=1024 \
+  --setenv DSGB10_SNAP_COW=1 --setenv DSGB10_IDLE_PRESAVE=1 \
   --setenv DSGB10_RING_CUT=8192 --setenv DSGB10_RING_RQP=2 --setenv DSGB10_RING_RO=1 --setenv DSGB10_RING_NSLICE_AX=16 --setenv DSGB10_RING_NSLICE_RS=4 --setenv DSGB10_RING_RSLACK=2 --setenv DSGB10_RING_PIPE=1 --setenv DSGB10_RING_DIRECT=${DSGB10_RING_DIRECT} --setenv DSGB10_RING_RSBAL=1 \
   --setenv DSGB10_SPEC_FUSE_AG=1 --setenv DSGB10_SPEC_FUSE_HC=1 \
   --setenv DSGB10_DRAFT_SC=1 --setenv DSGB10_PLD=12 \
   --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_MAXB=7 \
-  --setenv DSGB10_DRAFT_WIDE_ND=64:5,176:4,224:3 --setenv DSGB10_DRAFT_AR_BULK=16 --setenv DSGB10_DRAFT_WIDE_SH_SIDE=1 \
+  --setenv DSGB10_DRAFT_WIDE_ND=64:4,224:3 --setenv DSGB10_DRAFT_WIDE_OPT=0 --setenv DSGB10_DRAFT_AR_BULK=16 --setenv DSGB10_DRAFT_WIDE_SH_SIDE=1 \
   --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1 \
   ${CF_MLP_ARGS} \
   --setenv DSGB10_CERT=2 --setenv DSGB10_WIDE_CERT=1 --setenv DSGB10_BATCH_CERT=4 --setenv DSGB10_CERT_2T_128=1 \
-  --setenv DSGB10_ATTN_SPLITS_AUTO=1 \
+  --setenv DSGB10_ATTN_SPLITS_AUTO=1 --setenv DSGB10_ENGRAM_QD=512 --setenv DSGB10_GEMV_FP8_P2=3 --setenv DSGB10_FUSE_MIX_AR=1 --setenv DSGB10_SPEC_DEPTH_MS=4.0 \
   --setenv DSGB10_WIDE=896 --setenv DSGB10_WIDE_THRESH=0.08 \
   --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 --setenv DSGB10_WIDE_BF16RS=1 \
   --setenv DSGB10_WIDE_PIPE=4 --setenv DSGB10_WIDE_ATTN_PIPE=0 --setenv DSGB10_WIDE_PIPE_BLOCKS=12 --setenv DSGB10_WIDE_WOA_FP8=1 --setenv DSGB10_WIDE_PIPE_MIN=32 --setenv DSGB10_WIDE_ATTN_PIPE_MIN=64 \
   --setenv DSGB10_BATCH_PREFILL=1024,2 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=14,8,45 --setenv DSGB10_BATCH_PREFILL_MINTOK=128 \
   --setenv DSGB10_PF_TUNE=hc,small,down --setenv DSGB10_PF_DP=1 --setenv DSGB10_PF_SH=1 --setenv DSGB10_PF_WOA_FP8=1 \
-  --setenv DSGB10_PF_LEAN_MEM=1 --setenv DSGB10_PF_MISC_V2=1 --setenv DSGB10_PF_QNORM_FUSE=1 --setenv DSGB10_PF_AG_COMP=2 \
+  --setenv DSGB10_PF_LEAN_MEM=1 --setenv DSGB10_PF_MISC_V2=1 --setenv DSGB10_PF_QNORM_FUSE=1 --setenv DSGB10_PF_AG_COMP=2 --setenv DSGB10_PF_BATCH_CED_A2A=1 \
   --setenv DSGB10_PF_ATTN_V32=5 \
   --setenv DSGB10_PF_MHC_PARTS=1 \
   --setenv DSGB10_PF_MOE_AT_BF16=1 --setenv DSGB10_PF_MOE_BF16RS=1 \
@@ -109,19 +111,35 @@ COMMON_ENGINE_ARGS="--max-ctx 1048576 --slots ${SLOTS} --big-slots ${BIG_SLOTS} 
 
 case "$MODE" in
   lossless)
-    # Pure-FP8 Weights/Activations + BF16 TP/L2 Reduction (vLLM/SGLang standard; Wave A/B + Decode Wave 1/2 + CX-7 HW Hairpin + CUDA 13.5.1 Full-LTO + 224 slots + GLP-40)
+    # Pure-FP8 Weights/Activations + BF16 TP/L2 Reduction (100% lossless; Wave A/B + Decode Wave 1/2 + DSpark auto16/skip-dup + FUSED_MOE_R8=8 + PF_HC_V2=6 + PF_PACK_V2=7 + CX-7 HW Hairpin + CUDA 13.5 Full-LTO + GLP-40)
+    # DSGB10_WIDE_COST keeps the intentional flat linear c3=c4=0.55 hardware fit from Target 1; 7-arg format supplies cs=0.025.
     export DSGB10_ENGINE_ARGS="${COMMON_ENGINE_ARGS} \
       --setenv DSGB10_DEC_FP4=0 --setenv DSGB10_DEC_GATE=0 --setenv DSGB10_WIDE_FP4=0 --setenv DSGB10_DRAFT_FP4=127 \
       --setenv DSGB10_MOE_UP_OPT=1 --setenv DSGB10_MOE_UP16_OPT=1 --setenv DSGB10_MOE_DN_OPT=1 --setenv DSGB10_MOE_DN_M=8 \
-      --setenv DSGB10_FUSED_MOE=9 --setenv DSGB10_FUSED_MOE_OPT=1 --setenv DSGB10_FUSED_MOE_R8=0 --setenv DSGB10_DRAFT1_RG=1 --setenv DSGB10_DRAFT_OEA=0 \
-      --setenv DSGB10_WIDE_MOE_BM=auto --setenv DSGB10_WIDE_OPT=5 --setenv DSGB10_WIDE_DENSE_RG=87 --setenv DSGB10_WIDE_DENSE_RG_HI=117 --setenv DSGB10_WIDE_DENSE_RG_MAXR=64 \
+      --setenv DSGB10_FUSED_MOE=9 --setenv DSGB10_FUSED_MOE_OPT=1 --setenv DSGB10_FUSED_MOE_R8=8 --setenv DSGB10_DRAFT1_RG=1 --setenv DSGB10_DRAFT_OEA=0 \
+      --setenv DSGB10_WIDE_MOE_BM=auto16 --setenv DSGB10_WIDE_OPT=29 --setenv DSGB10_WIDE_DENSE_RG=87 --setenv DSGB10_WIDE_DENSE_RG_HI=117 --setenv DSGB10_WIDE_DENSE_RG_MAXR=64 \
       --setenv DSGB10_DRAFT1=3 --setenv DSGB10_DRAFT_DYN=4 \
       --spec-gate ratio --spec-row-ms 18.40,21.25,24.15,26.80,29.70,32.90,36.80,40.50 \
-      --setenv DSGB10_WIDE_COST=16.0,2.8,54.0,0.65,224,0.45,0.040 --setenv DSGB10_AR_BULK=6,12 \
+      --setenv DSGB10_WIDE_COST=16.0,2.8,92.0,0.55,128,0.55,0.025 --setenv DSGB10_AR_BULK=6,12 \
       --setenv DSGB10_L2PF=pace=225/d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=64,w1=45+0.9,w2=20+0.4,w3=30,w3i=55,w4=35+0.75 \
       --setenv DSGB10_PF_ATTN32=2 --setenv DSGB10_PF_DENSE_FP4=0 --setenv DSGB10_PF_MOE_FP4=0 \
-      --setenv DSGB10_PF_MOE_AT=20 --setenv DSGB10_PF_ZERO_ON_CONSUME=1 --setenv DSGB10_PF_PACK_V2=0 --setenv DSGB10_PF_L2_PIN=1 \
+      --setenv DSGB10_PF_MOE_AT=20 --setenv DSGB10_PF_ZERO_ON_CONSUME=1 --setenv DSGB10_PF_PACK_V2=7 --setenv DSGB10_PF_HC_V2=6 --setenv DSGB10_PF_L2_PIN=1 \
       --setenv DSGB10_PF_FP8_SWZ=1 --setenv DSGB10_PF_FP8_TILE=9 --setenv DSGB10_PF_WOA_VAR=11 --setenv DSGB10_PF_UP_V2=2 --setenv DSGB10_PF_DOWN_V2=3"
+    ;;
+  balanced)
+    # Balanced Pure-MXFP4 Mode: Runtime MXFP4 (dec+wide+prefill dense/MoE, L0/L1/L39 FP8) + Lossless DP32 Attention + NO target OEA re-routing
+    export DSGB10_ENGINE_ARGS="${COMMON_ENGINE_ARGS} \
+      --setenv DSGB10_DEC_FP4=15 --setenv DSGB10_DEC_FP4_SKIP=2 --setenv DSGB10_DEC_GATE=1 --setenv DSGB10_WIDE_FP4=14 --setenv DSGB10_DRAFT_FP4=127 \
+      --setenv DSGB10_MOE_UP_OPT=1 --setenv DSGB10_MOE_UP16_OPT=1 --setenv DSGB10_MOE_DN_OPT=1 --setenv DSGB10_MOE_DN_M=8 \
+      --setenv DSGB10_FUSED_MOE=9 --setenv DSGB10_FUSED_MOE_OPT=1 --setenv DSGB10_FUSED_MOE_R8=1 --setenv DSGB10_DRAFT1_RG=0 --setenv DSGB10_DRAFT_OEA=0 \
+      --setenv DSGB10_WIDE_MOE_BM=auto16 --setenv DSGB10_WIDE_OPT=29 --setenv DSGB10_WIDE_DENSE_RG=0 --setenv DSGB10_WIDE_DENSE_RG_HI=0 \
+      --setenv DSGB10_DRAFT1=6 --setenv DSGB10_DRAFT_DYN=2 \
+      --spec-gate ratio --spec-row-ms 14.75,17.85,21.20,23.95,27.05,29.75,32.65,35.60 \
+      --setenv DSGB10_WIDE_COST=16.0,2.50,44.0,0.48,224,0.28,0.028 --setenv DSGB10_AR_BULK=6,12 \
+      --setenv DSGB10_L2PF=pace=225/d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35/c3:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=64,w1=35+0.7,w2=15+0.3,w3=25,w3i=45,w4=30+0.6 \
+      --setenv DSGB10_PF_ATTN32=2 --setenv DSGB10_PF_DENSE_FP4=12 --setenv DSGB10_PF_MOE_FP4=1 \
+      --setenv DSGB10_PF_MOE_AT=20 --setenv DSGB10_PF_ZERO_ON_CONSUME=1 --setenv DSGB10_PF_PACK_V2=7 --setenv DSGB10_PF_HC_V2=6 --setenv DSGB10_PF_L2_PIN=1 \
+      --setenv DSGB10_PF_FP8_SWZ=1 --setenv DSGB10_PF_FP8_TILE=9 --setenv DSGB10_PF_WOA_VAR=11 --setenv DSGB10_PF_UP_V2=0 --setenv DSGB10_PF_DOWN_V2=0"
     ;;
   speed)
     # Wave 4 + Wave A/B + Decode Wave 1/2 + CX-7 HW Hairpin Speed Mode: Runtime MXFP4 (dec+wide+sh4 MoE) + FUSED_MOE_R8=1 + OEA=2,24,9 + PF_ATTN32=3 + L2_PIN=1 + 224 slots + GLP-40
@@ -136,15 +154,17 @@ case "$MODE" in
       --setenv DSGB10_WIDE_OPT=1 --setenv DSGB10_AR_BULK=6,12 \
       --setenv DSGB10_L2PF=pace=225/d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35/c3:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=64,w1=35+0.7,w2=15+0.3,w3=25,w3i=45,w4=30+0.6 \
       --setenv DSGB10_PF_ATTN32=3 --setenv DSGB10_PF_DENSE_FP4=12 --setenv DSGB10_PF_MOE_FP4=1 \
-      --setenv DSGB10_PF_MOE_AT=20 --setenv DSGB10_PF_ZERO_ON_CONSUME=1 --setenv DSGB10_PF_PACK_V2=0 --setenv DSGB10_PF_L2_PIN=1 \
+      --setenv DSGB10_PF_MOE_AT=20 --setenv DSGB10_PF_ZERO_ON_CONSUME=1 --setenv DSGB10_PF_PACK_V2=7 --setenv DSGB10_PF_HC_V2=6 --setenv DSGB10_PF_L2_PIN=1 \
       --setenv DSGB10_PF_FP8_SWZ=1 --setenv DSGB10_PF_FP8_TILE=9 --setenv DSGB10_PF_WOA_VAR=11 --setenv DSGB10_PF_UP_V2=0 --setenv DSGB10_PF_DOWN_V2=0 \
       --setenv DSGB10_OEA=2,24,9"
     ;;
   *)
-    echo "ERROR: unknown mode '$MODE' (expected lossless or speed)" >&2
+    echo "ERROR: unknown mode '$MODE' (expected lossless, balanced, or speed)" >&2
     exit 2
     ;;
 esac
+
+export DSGB10_ENGINE_ARGS="${DSGB10_ENGINE_ARGS}${EXTRA_ENGINE_ARGS:+ ${EXTRA_ENGINE_ARGS}}"
 
 export DSGB10_FRONT_ARGS="--tokenizer ${CKPT}/tokenizer.json --encoding ${DSGB10_ENCODING} --max-tokens ${MAX_TOKENS} --default-max-tokens ${DEFAULT_MAX_TOKENS} --model-name ${MODEL_NAME} ${GLP_FRONT_ARG} --max-body-mb 32 --table-days 14 --prediction --thinking"
 

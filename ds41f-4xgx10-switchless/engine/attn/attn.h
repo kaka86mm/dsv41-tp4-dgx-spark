@@ -228,6 +228,8 @@ inline constexpr int kDecodeGroup = 8;
 // only columns [k0, k1) as [24][fn_ld] (a rank's slice in the weight files: fn_ld = 5120).
 void hc_project(const uint16_t* x, int rows, const float* fn, int k0, int k1, float* chunks, bool pdl,
                 cudaStream_t s, int fn_ld = 0);
+// Test-only override of DSGB10_HC_PROJ_WIDE (-1: read env/default, 0: legacy, >=1: persistent wide).
+void hc_project_wide_override(int v);
 // mHC, kernel 2: the sum of nchunks partials (hc_partial's order; 1 when summed already, e.g. all-reduced),
 // hc_finish, hc_pre with the norm into y [rows][5120], and when q is given its act_quant: q [rows][5120]
 // e4m3, qs [rows][160] ue8m0 (the FP8 GEMVs' input). pre_in: the pre-mix y collapses the stream with.

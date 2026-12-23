@@ -15,6 +15,7 @@
 //   fused_tests
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -152,6 +153,32 @@ void test_mhc(int rows) {
   attn::hc_mix(x.p, chunks2.p, nch, rows, scale.p, base.p, nw.p, pre2.p, po2.p, cb2.p, yn2.p, q2.p, qs2.p, true, g_s);
   same("layer-0 chunks", chunks, chunks2);
   check_mix("layer-0");
+  end();
+}
+
+// ---- hc_project wide path (DSGB10_HC_PROJ_WIDE): wide vs legacy, bit for bit -------------------------
+
+void test_hc_project_wide(int rows) {
+  begin("hc_project wide rows=" + std::to_string(rows));
+  const int nch5 = attn::hc_chunks(0, kDim), nch20 = attn::hc_chunks(0, kHcDim);
+  Dev<uint16_t> x((size_t)rows * kHcDim);
+  Dev<float> fn5((size_t)attn::kMix * kDim), fn20((size_t)attn::kMix * kHcDim);
+  fill::bf16_range(x, -1.f, 1.f);
+  fill::f32_range(fn5, -0.1f, 0.1f);
+  fill::f32_range(fn20, -0.1f, 0.1f);
+  Dev<float> l5((size_t)nch5 * rows * 25), w5((size_t)nch5 * rows * 25);
+  Dev<float> l20((size_t)nch20 * rows * 25), w20((size_t)nch20 * rows * 25);
+  sync();
+  attn::hc_project_wide_override(0);  // legacy one-CTA-per-row-group kernel
+  attn::hc_project(x.p, rows, fn5.p, 0, kDim, l5.p, true, g_s, kDim);
+  attn::hc_project(x.p, rows, fn20.p, 0, kHcDim, l20.p, true, g_s, 0);
+  sync();
+  attn::hc_project_wide_override(1);  // persistent wide kernel
+  attn::hc_project(x.p, rows, fn5.p, 0, kDim, w5.p, true, g_s, kDim);
+  attn::hc_project(x.p, rows, fn20.p, 0, kHcDim, w20.p, true, g_s, 0);
+  same("ld=5120", l5, w5);
+  same("ld=0", l20, w20);
+  attn::hc_project_wide_override(-1);
   end();
 }
 
@@ -895,6 +922,7 @@ int main() {
       test_chain(rows, 1, 41000);
     }
   }
+  for (int rows : {17, 64, 192, 224, 320}) test_hc_project_wide(rows);
   std::printf("%d checks, %d differ: %s\n", g_checks, g_fail, g_fail ? "FAILED" : "PASSED");
   return g_fail ? 1 : 0;
 }

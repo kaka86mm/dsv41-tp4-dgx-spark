@@ -923,7 +923,8 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
                                 const __grid_constant__ IfHandles hif, cudaGraphConditionalHandle hpass,
                                 const __grid_constant__ IfHandles hchk, int ndb, const __grid_constant__ WideNd wn,
-                                int xmask, int xbase, int cgm, int wide_acc) {
+                                int xmask, int xbase, int cgm, int wide_acc, int use_acc_any,
+                                cudaGraphConditionalHandle h_acc_any) {
   __shared__ int s_R, s_B, s_S, s_ndb_s;
   const uint32_t slot = *counter % ops::kInSlots;
   const ops::StepIn* src = ring + slot;
@@ -989,7 +990,10 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
     }
     cudaGraphSetConditional(hsw, (unsigned)body);
     const bool skip_if = wide_acc && !cgm && d->rows > kDecodeRows && body < xbase;
-    for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], (!skip_if && d->sess_on[k]) ? 1u : 0u);
+    if (use_acc_any) cudaGraphSetConditional(h_acc_any, skip_if ? 0u : 1u);
+    if (!skip_if || !use_acc_any) {
+      for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], (!skip_if && d->sess_on[k]) ? 1u : 0u);
+    }
     cudaGraphSetConditional(hpass, (unsigned)(S - 1));
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
   }
@@ -2109,6 +2113,10 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   if (wide_acc && rank == 0 && gmap.empty())
     std::printf("spec: DSGB10_WIDE_ACCEPT=1 (one-pass wide DSpark accept for R > %d)\n", kDecodeRows);
   const int nbents = cg ? 1 : sp.bents;  // copy step graph (DSGB10_EXACT_SOLO) runs S==1 solo steps only
+  const bool use_acc_any = !noif && wide_acc && nbents > 1 &&
+                           (!getenv("DSGB10_SKIP_WIDE_IF") || atoi(getenv("DSGB10_SKIP_WIDE_IF")) != 0);
+  cudaGraphConditionalHandle h_acc_any{};
+  if (use_acc_any) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_acc_any, g, 0, 0));
   IfHandles hif{}, hchk{};
   hif.n = noif ? 0 : nbents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
   for (int k = 0; k < hif.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hif.h[k], g, 0, 0));
@@ -2123,7 +2131,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     std::fprintf(stderr, "\n");
   }
   k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, hif, hpass,
-                                     hchk, dspark::draft_rows_batch(), wn, xmask, pb, cg ? 1 : 0, wide_acc ? 1 : 0);
+                                     hchk, dspark::draft_rows_batch(), wn, xmask, pb, cg ? 1 : 0, wide_acc ? 1 : 0,
+                                     use_acc_any ? 1 : 0, h_acc_any);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -2192,8 +2201,23 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
   // the entries' accepts, each under its if: entry k's final rows from its row0 into its slot's windows,
-  // its anchor into the draft module's batch_start()[k] (what the pass reads)
+  // its anchor into the draft module's batch_start()[k] (what the pass reads).
+  // When DSGB10_SKIP_WIDE_IF=1 (default) and wide_acc=1, guard the 192-node if chain with one outer If so
+  // wide steps (R > 16) skip all 192 serial conditional evaluations in a single ~8 us node.
   std::vector<cudaGraph_t> ifbody;
+  cudaGraph_t if_parent = g;
+  cudaGraphNode_t outer_acc = nullptr;
+  std::vector<cudaGraphNode_t> inner_tail;
+  if (use_acc_any) {
+    cudaGraphNodeParams ap{};
+    ap.type = cudaGraphNodeTypeConditional;
+    ap.conditional.handle = h_acc_any;
+    ap.conditional.type = cudaGraphCondTypeIf;
+    ap.conditional.size = 1;
+    CUDA_CHECK(cudaGraphAddNode(&outer_acc, g, tail.data(), nullptr, tail.size(), &ap));
+    if_parent = ap.conditional.phGraph_out[0];
+  }
+  auto& cur_tail = use_acc_any ? inner_tail : tail;
   for (int k = 0; k < nbents; ++k) {
     cudaGraph_t body = nullptr;
     cudaGraphNode_t node = nullptr;
@@ -2203,7 +2227,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       ip.conditional.handle = hif.h[k];
       ip.conditional.type = cudaGraphCondTypeIf;
       ip.conditional.size = 1;
-      CUDA_CHECK(cudaGraphAddNode(&node, g, tail.data(), nullptr, tail.size(), &ip));
+      CUDA_CHECK(cudaGraphAddNode(&node, if_parent, cur_tail.empty() ? nullptr : cur_tail.data(), nullptr,
+                                  cur_tail.size(), &ip));
       body = ip.conditional.phGraph_out[0];
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
     } else {
@@ -2221,13 +2246,14 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       CUDA_CHECK(cudaGraphGetNodes(body, nullptr, &kn));
       nodes += kn;
       ifbody.push_back(body);
-      tail.assign(1, node);
+      cur_tail.assign(1, node);
     } else {
       CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
       tail.assign(deps, deps + nd);
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     }
   }
+  if (use_acc_any) tail.assign(1, outer_acc);
   // copy drafts: the loop over the final rows before the entries' last kMaxAcc, a chunk an iteration
   if (copyt) {
     cudaGraphNodeParams wp{};

@@ -66,6 +66,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iterator>
@@ -484,7 +485,29 @@ struct Session {
   // WARM (DSGB10_REUSE_EXACT): positions [0, pf) of the history hold what the prefill path computed (a cold
   // prefill's bits); from pf on they are the decode step's (generated tokens, a step of prompt rows)
   int pf = 0;
+  int presave_stuck_saved = -1;    // idle pre-save made no progress at this saved value (skip until clock_ moves)
+  uint64_t presave_stuck_clock = 0;  // the store clock when it was marked stuck
 };
+
+// Chunked idle pre-save of big slots (DSGB10_IDLE_PRESAVE, default on): between requests, bring a big slot's
+// store state (its compressed cache pages, then its end snapshot) up to date in chunks instead of one
+// long synchronous persist when the slot is needed next. A short grace period first keeps a warm follow-up
+// arriving within ~12 ms from waiting behind a chunk.
+struct IdlePresaveOpts {
+  bool on = true;
+  int min_tok = 32768;
+  int chunk_tok = 65536;
+};
+const IdlePresaveOpts& idle_presave_opts() {
+  static const IdlePresaveOpts o = [] {
+    IdlePresaveOpts x;
+    if (const char* e = getenv("DSGB10_IDLE_PRESAVE")) x.on = atoi(e) != 0;
+    if (const char* e = getenv("DSGB10_IDLE_PRESAVE_MIN")) x.min_tok = std::max(0, atoi(e));
+    if (const char* e = getenv("DSGB10_IDLE_PRESAVE_CHUNK")) x.chunk_tok = std::max(4096, std::min(262144, atoi(e)));
+    return x;
+  }();
+  return o;
+}
 
 // WARM: DSGB10_REUSE_EXACT=L (default 0: as before).
 //   1: a prompt's short remainder (at most --small-rows positions after the restart point) runs through the prefill
@@ -736,25 +759,36 @@ class Server {
         Request rq = std::move(*wit);
         wait_.erase(wit);
         admit(std::move(rq));
-      } else if (io_.pop(e, rot_.empty() ? 250 : 0)) {
-        if (e.release) {
-          if (flying_.count(e.session)) later_.insert(e.session);
-          else release(e.session);
-        } else if (!e.rq.conn->dead) {  // a gone front-end's requests need no answer
-          if (bp.max_tok > 0) {
-            ready_.push_back(std::move(e.rq));
-            drain_io();
-            coalesce_ready(bp, coalesced_req);
-            if ((int)ready_.size() >= bp.min_n && try_batch_start(bp.max_tok, bp.min_n)) continue;
-            Request rq = std::move(ready_.front());
-            ready_.pop_front();
-            admit(std::move(rq));
-          } else {
-            admit(std::move(e.rq));
+      } else {
+        const IdlePresaveOpts& ip = idle_presave_opts();
+        const bool idle_work = rot_.empty() && ip.on && has_idle_presave_work(ip.min_tok);
+        const bool got = io_.pop(e, idle_work ? 15 : (rot_.empty() ? 250 : 0));
+        if (!got && idle_work && !g_stop) {
+          if (rot_.empty() && ready_.empty() && wait_.empty()) {
+            idle_presave_step(ip.min_tok, ip.chunk_tok);
+            continue;
           }
         }
-      } else if (!rot_.empty()) {
-        run();
+        if (got) {
+          if (e.release) {
+            if (flying_.count(e.session)) later_.insert(e.session);
+            else release(e.session);
+          } else if (!e.rq.conn->dead) {  // a gone front-end's requests need no answer
+            if (bp.max_tok > 0) {
+              ready_.push_back(std::move(e.rq));
+              drain_io();
+              coalesce_ready(bp, coalesced_req);
+              if ((int)ready_.size() >= bp.min_n && try_batch_start(bp.max_tok, bp.min_n)) continue;
+              Request rq = std::move(ready_.front());
+              ready_.pop_front();
+              admit(std::move(rq));
+            } else {
+              admit(std::move(e.rq));
+            }
+          }
+        } else if (!rot_.empty()) {
+          run();
+        }
       }
     }
     // the stop ends what is paused or held with an error (Io::stopping): "the server is stopping"
@@ -979,6 +1013,103 @@ class Server {
     std::copy(v.begin(), v.end(), c.ops);
     issue(c);
   }
+  // A live, idle, non-loop big slot whose store state is behind its history.
+  bool has_idle_presave_work(int min_tok) const {
+    if (!rot_.empty() || !ready_.empty() || !wait_.empty()) return false;
+    if (m_.state_disk_capacity() == 0 && m_.state_bytes() >= budget_) return false;
+    for (size_t s = 0; s < slot_.size(); ++s) {
+      const uint64_t id = slot_[s];
+      if (!id || flying_.count(id)) continue;
+      const auto it = sess_.find(id);
+      if (it == sess_.end()) continue;
+      const Session& x = it->second;
+      if (x.mode_flags & fe::kFlagLoop) continue;
+      const int E = (int)x.hist.size();
+      if (E <= min_tok) continue;
+      const model::Model::StateInfo info = m_.state_info(x.h);
+      if (info.on_disk) continue;
+      if (!(info.saved < E || info.end_pos != E)) continue;
+      if (x.presave_stuck_clock == clock_ && x.presave_stuck_saved == info.saved) continue;
+      return true;
+    }
+    return false;
+  }
+  // One chunk of idle pre-save on the oldest/least-recently-used big slot; keeps the session live in its
+  // slot. Marks the session stuck at its current saved if the store made no progress (no busy spin).
+  void idle_presave_step(int min_tok, int chunk_tok) {
+    if (!rot_.empty() || !ready_.empty() || !wait_.empty()) return;
+    Session* best = nullptr;
+    uint64_t best_id = 0;
+    int best_slot = -1;
+    bool best_big = false;
+    for (size_t s = 0; s < slot_.size(); ++s) {
+      const uint64_t id = slot_[s];
+      if (!id || flying_.count(id)) continue;
+      const auto it = sess_.find(id);
+      if (it == sess_.end()) continue;
+      Session& x = it->second;
+      if (x.mode_flags & fe::kFlagLoop) continue;
+      const int E = (int)x.hist.size();
+      if (E <= min_tok) continue;
+      const model::Model::StateInfo info = m_.state_info(x.h);
+      if (info.on_disk) continue;
+      if (!(info.saved < E || info.end_pos != E)) continue;
+      if (x.presave_stuck_clock == clock_ && x.presave_stuck_saved == info.saved) continue;
+      const bool big = is_big_slot((int)s);
+      if (!best || (big && !best_big) || (big == best_big && x.used < best->used)) {
+        best = &x, best_id = id, best_slot = (int)s, best_big = big;
+      }
+    }
+    if (!best) return;
+    if (m_.state_disk_capacity() == 0) {
+      if (m_.state_bytes() >= budget_) {
+        best->presave_stuck_clock = clock_;
+        best->presave_stuck_saved = m_.state_info(best->h).saved;
+        return;
+      }
+    } else if (m_.state_bytes() > budget_) {
+      evict(best_id, /*keep_live_slots=*/true);  // keep *best and live slots, evict others for store headroom first
+      Session* xp = find(best_id);
+      if (!xp || xp->slot != best_slot || m_.state_info(xp->h).on_disk) return;
+      if (m_.state_bytes() >= budget_) {
+        const model::Model::StateInfo cur = m_.state_info(xp->h);
+        xp->presave_stuck_clock = clock_;
+        xp->presave_stuck_saved = cur.saved;
+        return;
+      }
+    }
+    Session* xp = find(best_id);
+    if (!xp || xp->slot != best_slot || m_.state_info(xp->h).on_disk) return;
+    Session& x = *xp;
+    const int E = (int)x.hist.size();
+    const model::Model::StateInfo info = m_.state_info(x.h);
+    const int saved0 = info.saved;
+    std::vector<StateOp> v;
+    bool snap_end = false;
+    if (info.saved < E) {
+      v.push_back({kStSave, x.h, info.saved, std::min(E, info.saved + chunk_tok)});
+    } else if (E > 0 && info.end_pos != E) {
+      snap_end = true;
+      v.push_back({kStSnapEnd, x.h, E, 0});
+    }
+    if (v.empty()) return;
+    Cmd c{};
+    c.op = kCmdState;
+    c.slot = best_slot;
+    c.n_ops = (int)v.size();
+    std::copy(v.begin(), v.end(), c.ops);
+    issue(c);
+    forget_evicted();
+    const model::Model::StateInfo after = m_.state_info(x.h);
+    if (snap_end && after.end_pos == E)
+      x.end_lo = x.lo, x.end_clo = x.clo, x.end_w = x.w, x.end_dec_lo = x.dec_lo;
+    const bool saved_ok = info.saved >= E || after.saved > saved0;
+    const bool end_ok = !snap_end || after.end_pos == E;
+    if (!saved_ok || !end_ok) {
+      x.presave_stuck_clock = clock_;
+      x.presave_stuck_saved = after.saved;
+    }
+  }
   void release(uint64_t id) {
     const auto it = sess_.find(id);
     if (it == sess_.end()) return;
@@ -1104,8 +1235,9 @@ class Server {
   // spilled to the disk tier (one live in a slot saved first, and the slot let go), or freed without one.
   // Sessions in flight stay. Host MemAvailable pressure trims host memory / spill page cache instead of
   // shrinking the static store pool budget (spilling frees no OS memory inside the pool arena).
-  void evict(uint64_t keep) {
+  void evict(uint64_t keep, bool keep_live_slots = false) {
     check_headroom(false);
+    const size_t bytes_before = m_.state_bytes();
     const bool disk = m_.state_disk_capacity() > 0;
     const bool under_pressure = o_.min_avail_bytes > 0 && cluster_min_avail_ < o_.min_avail_bytes;
     const size_t eff_budget = budget_;
@@ -1117,8 +1249,9 @@ class Server {
       for (auto it = sess_.begin(); it != sess_.end(); ++it) {
         const model::Model::StateInfo si = m_.state_info(it->second.h);
         if (it->first == keep || flying_.count(it->first) || picked.count(it->first) ||
-            si.bytes == 0 || (disk && si.on_disk))
+            si.bytes == 0 || si.exclusive_bytes == 0 || (disk && si.on_disk))
           continue;
+        if (keep_live_slots && it->second.slot >= 0) continue;
         const bool better =
             victim == sess_.end() ||
             (((it->second.slot < 0) != (victim->second.slot < 0))
@@ -1145,12 +1278,16 @@ class Server {
       v.push_back({kStFree, vh, 0, 0});
       if (vs >= 0) slot_[vs] = 0;
       sess_.erase(vid);
-      bytes -= std::min(bytes, b);
+      state(v);  // free now, then re-read the exact store bytes (shared CoW snapshots may survive)
+      v.clear();
+      bytes = m_.state_bytes();
     }
     if (disk && under_pressure) v.push_back({kStDropCache, 0, 0, 0});
     if (!v.empty()) state(v);
     forget_evicted();  // dropped from the disk tier to make room
     trim_hist(keep);
+    if (m_.state_bytes() < bytes_before)
+      for (auto& kv : sess_) kv.second.presave_stuck_saved = -1, kv.second.presave_stuck_clock = 0;  // retry idle pre-save
   }
   // A request's session (or a fork's base) that was spilled comes back to the store before its plan
   // sees it. The slots' sessions stay where they are (every command pins them). MFlashKV-inspired
@@ -1539,7 +1676,9 @@ class Server {
                 } else {
                   const int new_len = n - fpl.q;
                   const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
-                  if (bp_warm && n <= kBatchWarmMaxCtx && !flying_.count(h.base_session_id) && fpl.q > 0 &&
+                  const bool fly_base = flying_.count(h.base_session_id) != 0;
+                  const bool base_ok = !fly_base || (fpl.how == kSnap && m_.state_info(src->h).saved >= fpl.q);
+                  if (bp_warm && n <= kBatchWarmMaxCtx && base_ok && fpl.q > 0 &&
                       new_len >= 1 && new_len <= max_tok && (plan_dec_ok(*src, fpl) || ced_ok)) {
                     pl = fpl;
                     src_id = h.base_session_id;
@@ -3036,7 +3175,14 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   hi.eos_id = 1;
   // between requests the store keeps at most its pool less room for one long request (a 64k-position
   // one holds ~0.25 GiB); a request that needs more evicts in the store (model.h state_reserve)
-  const size_t cap = std::min(o.budget, m.state_capacity()), room = std::max<size_t>(256ull << 20, cap / 16);
+  const size_t cap = std::min(o.budget, m.state_capacity());
+  size_t room = std::max<size_t>(256ull << 20, cap / 8);
+  if (const char* e = std::getenv("DSGB10_STORE_ROOM_MIB")) {
+    const long long mb = std::atoll(e);
+    const uint64_t max_mb = (cap / 2) >> 20;
+    if (mb > 0) room = (size_t)std::min<uint64_t>((uint64_t)mb, max_mb) << 20;
+  }
+  if (room > cap / 2) room = cap / 2;
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();

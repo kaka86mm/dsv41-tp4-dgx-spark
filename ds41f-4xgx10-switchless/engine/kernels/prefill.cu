@@ -21,6 +21,7 @@
 #include "kernels/prefill_attn.h"
 
 #include <sys/stat.h>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2287,7 +2288,8 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
 
 // 512-thread WN=4, WK=4, KU=4 wide16 (exact k_moe_up_v2 layout that hits 255 GB/s!):
 // 1 CTA/SM (48 CTAs), 18 tasks/expert (jb=0..17, 32 cols of w1 + 32 cols of w3).
-template <bool H, bool CS>
+// TR is the bucketing width (64 with the big-tile fallback, 16 with tr=16 so every tile fits).
+template <bool H, bool CS, int TR = kTileRows>
 __global__ void __launch_bounds__(512, 1) k_moe_up_wide16_512(MoePArgs a) {
   constexpr int WK = 4, WN = 4, KU = 4, kSteps = kP1P / WK;  // 20
   __shared__ int stok[16];
@@ -2307,7 +2309,7 @@ __global__ void __launch_bounds__(512, 1) k_moe_up_wide16_512(MoePArgs a) {
     const int4 te = a.tiles[tile];
     if (te.z > 16) continue;
     const int e = te.x, base = te.y, rows = te.z;
-    const uint64_t pol_w = l2_policy((a.l2 & 1) && te.w <= kTileRows);
+    const uint64_t pol_w = l2_policy((a.l2 & 1) && te.w <= TR);
 
     if (tid < 16) {
       stok[tid] = tid < rows ? a.perm_tok[base + tid] : 0;
@@ -2363,9 +2365,9 @@ __global__ void __launch_bounds__(512, 1) k_moe_up_wide16_512(MoePArgs a) {
     auto comp_w = [&](const uint4 (&b)[KU], int p) {
 #pragma unroll
       for (int q = 0; q < KU; ++q) {
-        const int sidx = p + q - p0;
         uint32_t sw;
         if constexpr (CS) {
+          const int sidx = p + q - p0;
           if (__builtin_expect((fl >> sidx) & 1u, 0)) {
             const int r = __popc(fl & ((1u << sidx) - 1u));
             sw = r < 4 ? __shfl_sync(~0u, my_raw, r * 8 + g) : ldg32<H>(sp + (size_t)(p + q) * 32, pol_w);
@@ -2386,8 +2388,13 @@ __global__ void __launch_bounds__(512, 1) k_moe_up_wide16_512(MoePArgs a) {
           for (int h = 0; h < 2; ++h) {
             const uint32_t word = (&b[q].x)[2 * h + blk];
             const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
-            const uint32_t sfb = (sw >> (8 * (2 * h + blk))) & 0xFFu;
-            mma_e4m3_e2m1(c[h], af0, af1, af2, af3, b0, b1, sfa, sfb);
+            if (h == 0) {
+              if (blk == 0) mma_e4m3_e2m1_b<0>(c[0], af0, af1, af2, af3, b0, b1, sfa, sw);
+              else mma_e4m3_e2m1_b<1>(c[0], af0, af1, af2, af3, b0, b1, sfa, sw);
+            } else {
+              if (blk == 0) mma_e4m3_e2m1_b<2>(c[1], af0, af1, af2, af3, b0, b1, sfa, sw);
+              else mma_e4m3_e2m1_b<3>(c[1], af0, af1, af2, af3, b0, b1, sfa, sw);
+            }
           }
         }
       }
@@ -2424,6 +2431,167 @@ __global__ void __launch_bounds__(512, 1) k_moe_up_wide16_512(MoePArgs a) {
       if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + jb] = (uint8_t)ex;
     }
     __syncthreads();
+  }
+}
+
+// 256-thread WN=4, WK=2, KU=4 wide16 variant (2 CTAs/SM: grid 96, block 256, __launch_bounds__(256, 2)):
+// 8 warps = 4 n16 groups x 2 K-halves. Each K-half (40 steps) is processed as two 20-step sub-chunks
+// accumulated independently into red[4][16][64] and folded in the same order as k_moe_up_wide16_512, so
+// outputs are 0-ULP bit-identical to the 512-thread kernel while two CTAs/SM hide barriers and DRAM fills.
+template <bool H, bool CS, int TR = kTileRows>
+__global__ void __launch_bounds__(256, 2) k_moe_up_wide16_256(MoePArgs a) {
+  constexpr int WK = 2, WN = 4, KU = 4, kSteps = kP1P / WK;  // 40
+  constexpr int kSub = kP1P / 4;  // 20-step reduction chunks, like 512T's WK=4 slices
+  static_assert(kSteps == 2 * kSub, "256T geometry");
+  __shared__ int stok[2][16];
+  __shared__ float srw[2][16];
+  __shared__ float red[4][16][64];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int wi_n = warp % WN, wi_k = warp / WN;  // wi_k in 0..1
+  const int p0 = kSteps * wi_k;
+  const bool odd = (lane & 1) != 0;
+  pdl_wait();
+  const int nt = *a.ntiles;
+  const int total = nt * (kInterP / 32);  // 18 tasks/expert
+  int buf = 0;
+
+#pragma unroll 1
+  for (int task = (int)blockIdx.x; task < total; task += (int)gridDim.x) {
+    const int tile = task / (kInterP / 32), jb = task % (kInterP / 32);
+    const int4 te = a.tiles[tile];
+    if (te.z > 16) continue;
+    const int e = te.x, base = te.y, rows = te.z;
+    const uint64_t pol_w = l2_policy((a.l2 & 1) && te.w <= TR);
+
+    if (tid < 16) {
+      stok[buf][tid] = tid < rows ? a.perm_tok[base + tid] : 0;
+      srw[buf][tid] = tid < rows ? a.perm_w[base + tid] : 0.f;
+    }
+
+    const int nq = 2 * jb + (wi_n & 1);
+    const bool is_w3 = wi_n >= 2;
+    const uint8_t* wp = (is_w3 ? a.w.w3 : a.w.w1) + (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + lane) * 16;
+    const uint8_t* sp = (is_w3 ? a.w.s3 : a.w.s1) + (size_t)e * kS13P + ((size_t)nq * kP1P * 8 + g) * 4;
+    const ScaleCode& scode = is_w3 ? a.w.c3 : a.w.c1;
+    const uint32_t b4 = CS ? scode.base4 : 0u;
+    const uint32_t* cwp = nullptr;
+    if constexpr (CS) cwp = scode.code + ((size_t)e * kT13P + nq) * kB13P;
+    const uint8_t* sr_base = (is_w3 ? a.w.s3 : a.w.s1) + (size_t)e * kS13P + (size_t)nq * (kP1P * 32);
+    uint32_t my_fl = 0u;
+    if constexpr (CS) {
+      if (lane < 3) my_fl = __ldg(cwp + kP1P + lane);
+    }
+    __syncthreads();  // stok/srw ready; previous task's epilogue finished reading red and its buffer
+
+    const bool live = g < rows, live2 = (g + 8) < rows, slive = odd ? live2 : live;
+    const uint8_t* arow1 = a.xq + (size_t)(live ? stok[buf][g] : 0) * kDimP + 8 * t;
+    const uint8_t* arow2 = a.xq + (size_t)(live2 ? stok[buf][g + 8] : 0) * kDimP + 8 * t;
+    const uint8_t* srowm = a.xs + (size_t)(slive ? stok[buf][g + 8 * (lane & 1)] : 0) * kKB1P;
+
+    const int rcol0 = 16 * wi_n + 2 * t;
+#pragma unroll 1
+    for (int sub = 0; sub < 2; ++sub) {
+      const int ps0 = p0 + sub * kSub, ps1 = ps0 + kSub;
+      const int rs = 2 * wi_k + sub;
+      uint32_t my_cw = 0u, my_raw = 0u, fl = 0u;
+      if constexpr (CS) {
+        if (lane < kSub) my_cw = ldg32<H>(cwp + ps0 + lane, pol_w);
+        const int f0 = ps0 >> 5;
+        const uint32_t fw0 = __shfl_sync(~0u, my_fl, f0);
+        const uint32_t fw1 = __shfl_sync(~0u, my_fl, f0 + 1);
+        fl = __funnelshift_r(fw0, fw1, ps0 & 31) & ((1u << kSub) - 1u);
+        if (__builtin_expect(fl != 0u, 0)) {
+          uint32_t fm = fl;
+          const int rgrp = lane >> 3, rword = lane & 7;
+          if (rgrp > 0) fm &= fm - 1u;
+          if (rgrp > 1) fm &= fm - 1u;
+          if (rgrp > 2) fm &= fm - 1u;
+          if (fm) my_raw = ldg32<H>(sr_base + (size_t)(ps0 + __ffs(fm) - 1) * 32 + rword * 4, pol_w);
+        }
+      }
+      uint4 ba[KU], bb[KU];
+      auto load_w = [&](uint4 (&b)[KU], int p) {
+#pragma unroll
+        for (int q = 0; q < KU; ++q) b[q] = ldg128<H>(wp + (size_t)(p + q) * 512, pol_w);
+      };
+      load_w(ba, ps0);
+      load_w(bb, ps0 + KU);
+      float c[2][4] = {};
+      auto comp_w = [&](auto has_hi_tag, const uint4 (&b)[KU], int p) {
+        constexpr bool HAS_HI = decltype(has_hi_tag)::value;
+#pragma unroll
+        for (int q = 0; q < KU; ++q) {
+          uint32_t sw;
+          if constexpr (CS) {
+            const int sidx = p + q - ps0;
+            if (__builtin_expect((fl >> sidx) & 1u, 0)) {
+              const int r = __popc(fl & ((1u << sidx) - 1u));
+              sw = r < 4 ? __shfl_sync(~0u, my_raw, r * 8 + g) : ldg32<H>(sp + (size_t)(p + q) * 32, pol_w);
+            } else {
+              sw = ((__shfl_sync(~0u, my_cw, sidx) >> g) & 0x01010101u) + b4;
+            }
+          } else {
+            sw = ldg32<H>(sp + (size_t)(p + q) * 32, pol_w);
+          }
+#pragma unroll
+          for (int blk = 0; blk < 2; ++blk) {
+            const int kb = 2 * (p + q) + blk;
+            const uint2 lo = live ? __ldg(reinterpret_cast<const uint2*>(arow1 + kb * 32)) : make_uint2(0, 0);
+            uint2 hi = make_uint2(0, 0);
+            if constexpr (HAS_HI) hi = live2 ? __ldg(reinterpret_cast<const uint2*>(arow2 + kb * 32)) : make_uint2(0, 0);
+            const uint32_t sfa = slive ? __ldg(srowm + kb) : 0u;
+            const uint32_t af0 = lo.x, af1 = hi.x, af2 = lo.y, af3 = hi.y;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              const uint32_t word = (&b[q].x)[2 * h + blk];
+              const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
+              if (h == 0) {
+                if (blk == 0) mma_e4m3_e2m1_b<0>(c[0], af0, af1, af2, af3, b0, b1, sfa, sw);
+                else mma_e4m3_e2m1_b<1>(c[0], af0, af1, af2, af3, b0, b1, sfa, sw);
+              } else {
+                if (blk == 0) mma_e4m3_e2m1_b<2>(c[1], af0, af1, af2, af3, b0, b1, sfa, sw);
+                else mma_e4m3_e2m1_b<3>(c[1], af0, af1, af2, af3, b0, b1, sfa, sw);
+              }
+            }
+          }
+        }
+      };
+      auto run_steps = [&](auto has_hi_tag) {
+        for (int p = ps0; p < ps1; p += 2 * KU) {
+          comp_w(has_hi_tag, ba, p);
+          if (p + KU >= ps1) break;
+          if (p + 2 * KU < ps1) load_w(ba, p + 2 * KU);
+          comp_w(has_hi_tag, bb, p + KU);
+          if (p + 3 * KU < ps1) load_w(bb, p + 3 * KU);
+        }
+        if (live) {
+          red[rs][g][rcol0] = c[0][0]; red[rs][g][rcol0 + 1] = c[0][1];
+          red[rs][g][rcol0 + 8] = c[1][0]; red[rs][g][rcol0 + 9] = c[1][1];
+        }
+        if constexpr (decltype(has_hi_tag)::value) {
+          if (live2) {
+            red[rs][g + 8][rcol0] = c[0][2]; red[rs][g + 8][rcol0 + 1] = c[0][3];
+            red[rs][g + 8][rcol0 + 8] = c[1][2]; red[rs][g + 8][rcol0 + 9] = c[1][3];
+          }
+        }
+      };
+      if (rows <= 8) run_steps(std::false_type{});
+      else run_steps(std::true_type{});
+    }
+
+    __syncthreads();
+    for (int r = warp; r < rows; r += 8) {
+      float gs = 0.f, us = 0.f;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) gs += red[k][r][lane], us += red[k][r][32 + lane];
+      const float gt = __bfloat162float(__float2bfloat16_rn(gs));
+      const float up = __bfloat162float(__float2bfloat16_rn(us));
+      const float h = __bfloat162float(__float2bfloat16_rn(srw[buf][r] * swiglu(gt, up)));
+      const uint32_t ex = act_scale_byte(warp_max(fabsf(h)));
+      a.hq[(size_t)(base + r) * kInterP + 32 * jb + lane] = (uint8_t)quant_e4m3(h, ex);
+      if (lane == 0) a.hs[(size_t)(base + r) * kKB2P + jb] = (uint8_t)ex;
+    }
+    buf ^= 1;
   }
 }
 
@@ -4051,6 +4219,202 @@ __global__ void __launch_bounds__(128, 4) k_moe_down_wide16_sA(MoePArgs a) {
 }
 
 
+// k_moe_down_p16_v2: k_moe_down_p16's winning 4-CTA/SM SMEM sA + stg128 + combine_group + L2 discard
+// architecture with four hardware wastes fixed:
+//  1) warp-coalesced 1-bit ScaleCode loader (2 loads + up to 4 raw fallback words instead of 18
+//     uncoalesced ldg32_sel loads per warp),
+//  2) copy only rows via cp.async/sS and guard lo/hi/sfa/sO upper half on live2 (rows <= 8 fast path),
+//  3) skip the s2 raw-scale L2 prefetch when CS reads c2.code from registers,
+//  4) one CTA-wide __threadfence + warp-aggregated done counter updates (one atomic per row group
+//     per CTA) in the fused epilogue.
+// TR=16 geometry: 100% bit-for-bit identical to k_moe_down_p16<true, H, CS>.
+template <bool H, bool CS>
+__global__ void __launch_bounds__(128, 4) k_moe_down_p16_v2(MoePArgs a) {
+  constexpr int KU = 3, LDA = kInterP, LDO = 128 + 8;
+  __shared__ __align__(16) uint8_t sA[16 * LDA];  // also the bf16 output staging
+  __shared__ uint8_t sS[16 * kKB2P];
+  __shared__ int sgrp[16], nsgrp;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  pdl_launch_dependents();
+  pdl_wait();
+  const int tile = (int)blockIdx.x;
+  const int ng = a.cb0 + (int)blockIdx.y;  // output columns ng*128 .. +127
+  if (tile >= *a.ntiles) return;
+  const int4 te = a.tiles[tile];
+  const int e = te.x, base = te.y, rows = te.z;
+  const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= 16);
+  const uint64_t pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
+  const uint64_t pol_o = l2_policy(a.l2 & 4 ? 2 : 0);
+  const int nq0 = ng * 8 + 2 * warp;
+
+  const uint32_t sA0 = smem_addr(sA);
+  const int n16 = rows * (LDA / 16);
+  for (int i = tid; i < n16; i += 128) {
+    const int r = i / (LDA / 16), c16 = i % (LDA / 16);
+    cp_async16<H>(sA0 + r * LDA + 32 * ((c16 >> 1) ^ ((r >> 1) & 1)) + 16 * (c16 & 1),
+                  a.hq + (size_t)(base + r) * kInterP + 16 * c16, true, pol_h);
+  }
+  cp_async_commit();
+  for (int i = tid; i < rows * kKB2P; i += 128) {
+    const int r = i / kKB2P;
+    sS[i] = a.hs[(size_t)(base + r) * kKB2P + i % kKB2P];
+  }
+  const uint8_t* wp[2];
+  const uint8_t* sp[2];
+  uint32_t fl[2] = {0u, 0u}, x[2] = {0u, 0u}, y[2] = {0u, 0u};
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    wp[i] = a.w.w2 + (size_t)e * kW2P + ((size_t)(nq0 + i) * kP2P * 32 + lane) * 16;
+    sp[i] = a.w.s2 + (size_t)e * kS2P + ((size_t)(nq0 + i) * kP2P * 8 + g) * 4;
+    if constexpr (CS) {
+      const uint32_t* cpi = a.w.c2.code + ((size_t)e * kT2P + nq0 + i) * kB2P;
+      fl[i] = __ldg(cpi + kP2P);
+      x[i] = ldg32<H>(cpi + min(lane, kP2P - 1), pol_w);
+      if (__builtin_expect(fl[i] != 0u, 0)) {
+        uint32_t f = fl[i];
+        const int rgrp = lane >> 3, rword = lane & 7;
+        if (rgrp > 0) f &= f - 1u;
+        if (rgrp > 1) f &= f - 1u;
+        if (rgrp > 2) f &= f - 1u;
+        if (f) {
+          const uint8_t* sr_base = a.w.s2 + (size_t)e * kS2P + (size_t)(nq0 + i) * (kP2P * 32);
+          y[i] = ldg32<H>(sr_base + (size_t)(__ffs(f) - 1) * 32 + (size_t)rword * 4, pol_w);
+        }
+      }
+    }
+  }
+  uint4 wa[KU][2], wb[KU][2];
+  uint32_t sa[KU][2], sb[KU][2];
+  auto load_w = [&](uint4 (&w)[KU][2], uint32_t (&s)[KU][2], int p0) {
+#pragma unroll
+    for (int u = 0; u < KU; ++u)
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        w[u][i] = ldg128<H>(wp[i] + (size_t)(p0 + u) * 512, pol_w);
+        if constexpr (!CS) s[u][i] = ldg32<H>(sp[i] + (size_t)(p0 + u) * 32, pol_w);
+      }
+  };
+  float acc[4][4];  // [group 0 lo/hi, group 1 lo/hi][c]
+#pragma unroll
+  for (int j = 0; j < 4; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+  const bool live = g < rows, live2 = (g + 8) < rows;
+  const bool slive = (lane & 1) ? live2 : live;
+  auto compute = [&](auto has_hi_tag, const uint4 (&w)[KU][2], const uint32_t (&s)[KU][2], int p0) {
+    constexpr bool HAS_HI = decltype(has_hi_tag)::value;
+    uint32_t sw[KU][2];
+#pragma unroll
+    for (int u = 0; u < KU; ++u)
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        if constexpr (CS) {
+          const int p = p0 + u;
+          if (__builtin_expect((fl[i] >> p) & 1u, 0)) {
+            const int r = __popc(fl[i] & ((1u << p) - 1u));
+            sw[u][i] = r < 4 ? __shfl_sync(~0u, y[i], r * 8 + g) : ldg32<H>(sp[i] + (size_t)p * 32, pol_w);
+          } else {
+            sw[u][i] = ((__shfl_sync(~0u, x[i], p) >> g) & 0x01010101u) + a.w.c2.base4;
+          }
+        } else {
+          sw[u][i] = s[u][i];
+        }
+      }
+#pragma unroll
+    for (int u = 0; u < KU; ++u)
+#pragma unroll
+      for (int blk = 0; blk < 2; ++blk) {
+        const int unit = 2 * (p0 + u) + blk;
+        const int off = 32 * (unit ^ ((g >> 1) & 1)) + 8 * t;
+        const uint2 lo = live ? *reinterpret_cast<const uint2*>(sA + g * LDA + off) : make_uint2(0, 0);
+        uint2 hi = make_uint2(0, 0);
+        if constexpr (HAS_HI) hi = live2 ? *reinterpret_cast<const uint2*>(sA + (g + 8) * LDA + off) : make_uint2(0, 0);
+        const uint32_t sfa = slive ? sS[(g + 8 * (lane & 1)) * kKB2P + unit] : 127u;
+        const uint32_t af0 = lo.x, af1 = hi.x, af2 = lo.y, af3 = hi.y;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const uint32_t word = (&w[u][i].x)[2 * h + blk];
+            const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
+            if (h == 0) {
+              if (blk == 0) mma_e4m3_e2m1_b<0>(acc[2 * i + h], af0, af1, af2, af3, b0, b1, sfa, sw[u][i]);
+              else mma_e4m3_e2m1_b<1>(acc[2 * i + h], af0, af1, af2, af3, b0, b1, sfa, sw[u][i]);
+            } else {
+              if (blk == 0) mma_e4m3_e2m1_b<2>(acc[2 * i + h], af0, af1, af2, af3, b0, b1, sfa, sw[u][i]);
+              else mma_e4m3_e2m1_b<3>(acc[2 * i + h], af0, af1, af2, af3, b0, b1, sfa, sw[u][i]);
+            }
+          }
+      }
+  };
+  load_w(wa, sa, 0);
+  load_w(wb, sb, KU);
+  // L2 prefetch final w2 batch (and raw s2 only when scales are not read from c2.code)
+  if (lane < 24) {
+    const int pi = lane >> 3, li = lane & 7;  // 3 steps x 8 cache lines (1024B = 2 tiles of 512B)
+    prefetch_l2(a.w.w2 + (size_t)e * kW2P + (size_t)(nq0 + (li >> 2)) * kP2P * 512 + (size_t)(2 * KU + pi) * 512 +
+                (li & 3) * 128);
+  }
+  if constexpr (!CS)
+    if (lane < 2) prefetch_l2(a.w.s2 + (size_t)e * kS2P + (size_t)(nq0 + lane) * kP2P * 32 + (size_t)(2 * KU) * 32);
+  cp_async_wait<0>();
+  __syncthreads();
+  if (rows <= 8) {
+    compute(std::false_type{}, wa, sa, 0);
+    load_w(wa, sa, 2 * KU);
+    compute(std::false_type{}, wb, sb, KU);
+    compute(std::false_type{}, wa, sa, 2 * KU);
+  } else {
+    compute(std::true_type{}, wa, sa, 0);
+    load_w(wa, sa, 2 * KU);
+    compute(std::true_type{}, wb, sb, KU);
+    compute(std::true_type{}, wa, sa, 2 * KU);
+  }
+  __syncthreads();
+
+  // bf16 outputs through shared memory (over sA), then 16-byte stores of whole 256-byte row pieces
+  __nv_bfloat16* sO = reinterpret_cast<__nv_bfloat16*>(sA);
+  if (rows <= 8) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int c = 32 * warp + 8 * j + 2 * t;
+      if (live) *reinterpret_cast<uint32_t*>(&sO[g * LDO + c]) = pack_bf16x2(acc[j][0], acc[j][1]);
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int c = 32 * warp + 8 * j + 2 * t;
+      *reinterpret_cast<uint32_t*>(&sO[g * LDO + c]) = pack_bf16x2(acc[j][0], acc[j][1]);
+      if (live2) *reinterpret_cast<uint32_t*>(&sO[(g + 8) * LDO + c]) = pack_bf16x2(acc[j][2], acc[j][3]);
+    }
+  }
+  __syncthreads();
+  for (int i = tid; i < rows * 16; i += 128) {
+    const int r = i >> 4, c8 = i & 15;
+    stg128<H>(a.dout + (size_t)(base + r) * kDimP + ng * 128 + 8 * c8,
+              *reinterpret_cast<const uint4*>(&sO[r * LDO + 8 * c8]), pol_o);
+  }
+  // Release: every thread fences its own dout stores before the CTA barrier, so all are globally visible
+  // before warp 0 publishes the done increments (CTA-scoped __syncthreads alone does not order them).
+  __threadfence();
+  if (tid == 0) nsgrp = 0;
+  __syncthreads();
+  const int ngroups = (a.M + kGroupRows - 1) / kGroupRows;
+  if (tid < rows) {  // rows <= 16: all within warp 0
+    const int m = a.perm_tok[base + tid], grp = m / kGroupRows;
+    const unsigned mask = __activemask();
+    const unsigned peers = __match_any_sync(mask, grp);
+    if (tid == __ffs(peers) - 1) {
+      const int cnt = __popc(peers);
+      const int target = kTopK * (min(a.M, (grp + 1) * kGroupRows) - grp * kGroupRows);
+      if (atomicAdd(&a.done[ng * ngroups + grp], cnt) + cnt == target) {
+        __threadfence();
+        sgrp[atomicAdd(&nsgrp, 1)] = grp;
+      }
+    }
+  }
+  __syncthreads();
+  for (int i = 0; i < nsgrp; ++i) combine_group<H>(a, ng, sgrp[i]);
+}
+
 // Persistent fallback for any tile with rows > 16 when M <= 64. Exits in <1.5 us if tiles[0].z <= 16.
 template <bool FUSED, bool H, bool CS>
 __global__ void __launch_bounds__(128) k_moe_down_p_big(MoePArgs a) {
@@ -4516,14 +4880,6 @@ __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, Com
 __device__ __forceinline__ void red_add_v2_f32(float* p, float v0, float v1) {
   asm volatile("red.global.add.v2.f32 [%0], {%1, %2};" ::"l"(p), "f"(v0), "f"(v1) : "memory");
 }
-__device__ __forceinline__ uint2 ldg64_h(const void* p, uint64_t pol) {
-  uint2 r;
-  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-               : "=r"(r.x), "=r"(r.y)
-               : "l"(p), "l"(pol));
-  return r;
-}
-
 struct L2DownArgs {
   const uint8_t *hq, *hs;
   const int4* tiles;
@@ -4795,7 +5151,6 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v4(L2DownArgs a) {
 
   // Exact DOWN_V2=1 L2 policy: evict_first for 1-tile experts, normal for multi-tile (NEVER evict_last!)
   const uint64_t pol_w = l2_policy(te.w <= kTileRows ? 1 : 0);
-  const uint64_t pol_ef = l2_policy(1);
 
   // 3-group plain cp.async: 256 threads x 16B = 4096B = 1 full [64][64] slab (0 div/mod, 0 bank conflicts!)
   const int r_ld = tid >> 2, c_ld = tid & 3;
@@ -4855,16 +5210,19 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v4(L2DownArgs a) {
   }
 
   // Coalesced u16 hs load (replaces 5x scalar LDG.U8 loop!) + sTok load
+  {
+    const uint64_t pol_ef = l2_policy(1);  // scoped: only needed by the hs/sTok loads below
 #pragma unroll
-  for (int j = 0; j < 3; ++j) {
-    const int i = tid + j * 256;
-    if (i < 64 * 9) {
-      const int r = i / 9, k2 = i % 9;
-      const uint16_t v = (r < rows) ? ldg16_ef(a.hs + (size_t)(base + r) * kKB2P + 2 * k2, pol_ef) : 0x7F7Fu;
-      *reinterpret_cast<uint16_t*>(&sS[r * 20 + 2 * k2]) = v;
+    for (int j = 0; j < 3; ++j) {
+      const int i = tid + j * 256;
+      if (i < 64 * 9) {
+        const int r = i / 9, k2 = i % 9;
+        const uint16_t v = (r < rows) ? ldg16_ef(a.hs + (size_t)(base + r) * kKB2P + 2 * k2, pol_ef) : 0x7F7Fu;
+        *reinterpret_cast<uint16_t*>(&sS[r * 20 + 2 * k2]) = v;
+      }
     }
+    if (tid < kTileRows) sTok[tid] = (tid < rows) ? (int)ldg32<true>(a.perm_tok + base + tid, pol_ef) : -1;
   }
-  if (tid < kTileRows) sTok[tid] = (tid < rows) ? (int)ldg32<true>(a.perm_tok + base + tid, pol_ef) : -1;
 
   cp_async_wait<2>();  // Only wait for slabs 0, 1 (8 KB)!
   __syncthreads();
@@ -4909,7 +5267,7 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v4(L2DownArgs a) {
       const uint8_t* slab = sA + p * 4096;
 #pragma unroll
       for (int blk = 0; blk < 2; ++blk) {
-        uint32_t b0[4], b1[4], sfb[4];
+        uint32_t b0[4], b1[4];
 #pragma unroll
         for (int i = 0; i < 2; ++i)
 #pragma unroll
@@ -4918,7 +5276,6 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v4(L2DownArgs a) {
                                            : (blk == 0 ? w_cur[i].z : w_cur[i].w);
             b0[2 * i + h] = e2m1x4_expand(word);
             b1[2 * i + h] = e2m1x4_expand_hi(word);
-            sfb[2 * i + h] = (sw[i] >> (8 * (2 * h + blk))) & 0xFFu;
           }
         // Early in-place p+2 prefetch right after blk==1 unpack (hidden under blk==1 QMMAs!)
         if (blk == 1) {
@@ -4938,8 +5295,19 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_l2_v4(L2DownArgs a) {
           const uint2 hi = *reinterpret_cast<const uint2*>(slab + (r + 8) * 64 + off_swz);
           const uint32_t sfa = sS[(mi * 16 + s_row_base) * 20 + 2 * p + blk];
 #pragma unroll
-          for (int jj = 0; jj < 4; ++jj)
-            mma_e4m3_e2m1(acc[mi][jj], lo.x, hi.x, lo.y, hi.y, b0[jj], b1[jj], sfa, sfb[jj]);
+          for (int jj = 0; jj < 4; ++jj) {
+            if ((jj & 1) == 0) {
+              if (blk == 0)
+                mma_e4m3_e2m1_b<0>(acc[mi][jj], lo.x, hi.x, lo.y, hi.y, b0[jj], b1[jj], sfa, sw[jj >> 1]);
+              else
+                mma_e4m3_e2m1_b<1>(acc[mi][jj], lo.x, hi.x, lo.y, hi.y, b0[jj], b1[jj], sfa, sw[jj >> 1]);
+            } else {
+              if (blk == 0)
+                mma_e4m3_e2m1_b<2>(acc[mi][jj], lo.x, hi.x, lo.y, hi.y, b0[jj], b1[jj], sfa, sw[jj >> 1]);
+              else
+                mma_e4m3_e2m1_b<3>(acc[mi][jj], lo.x, hi.x, lo.y, hi.y, b0[jj], b1[jj], sfa, sw[jj >> 1]);
+            }
+          }
         }
       }
     }
@@ -5835,7 +6203,8 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs(comm::DevChannel ch, Strip
   const uint64_t s0 = comm::next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   constexpr size_t kElemB = kBf16Wire ? 2 : 4;
-  const size_t qbytes = (size_t)a.rq * a.cols * kElemB, npieces = (qbytes + piece - 1) / piece;
+  const size_t qbytes = (size_t)a.rq * a.cols * kElemB;
+  const uint32_t npieces = ((uint32_t)qbytes + piece - 1u) / piece;  // 32-bit div: no 64-bit ABI stack
   auto len = [&](size_t i) { return (uint32_t)(qbytes - i * piece < piece ? qbytes - i * piece : piece); };
   auto copy = [&](size_t i, uint64_t s) {
     const uint32_t pl = len(i) / 16;
@@ -5880,8 +6249,10 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs(comm::DevChannel ch, Strip
     for (int k = 0; k < 4; ++k) {
       uint4* dst = sb + (size_t)k * pl;
       for (uint32_t j = t0; j < pl; j += stride) {
-        const size_t e = (i * piece + (size_t)j * 16) / kElemB;
-        const int r = (int)(e / a.cols), lc = (int)(e % a.cols), col = a.c0 + lc;
+        const uint32_t e = (uint32_t)((i * piece + (size_t)j * 16) / kElemB);
+        const uint32_t cols32 = (uint32_t)a.cols;
+        const uint32_t r32 = e / cols32;
+        const int r = (int)r32, lc = (int)(e - r32 * cols32), col = a.c0 + lc;
         const int m = k * a.rq + r;
         uint4 outv = make_uint4(0, 0, 0, 0);
         if (m < a.M) {
@@ -5950,8 +6321,10 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs(comm::DevChannel ch, Strip
     const uint32_t pl = len(i) / 16;
     const size_t qoff = (size_t)ch.rank * pl * 16;
     for (uint32_t j = t0; j < pl; j += stride) {
-      const size_t e = (i * piece + (size_t)j * 16) / kElemB;
-      const int r = (int)(e / a.cols), col = a.c0 + (int)(e % a.cols);
+      const uint32_t e = (uint32_t)((i * piece + (size_t)j * 16) / kElemB);
+      const uint32_t cols32 = (uint32_t)a.cols;
+      const uint32_t r32 = e / cols32;
+      const int r = (int)r32, col = a.c0 + (int)(e - r32 * cols32);
       if constexpr (!kBf16Wire) {
         float4 v = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
         if (a.sh_sub) {
@@ -6019,7 +6392,8 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs_v2(comm::DevChannel ch, St
   const int colsG = a.cols / kGroup;
   const int cshift = __ffs(colsG) - 1;
   const int cmask = colsG - 1;
-  const size_t qbytes = (size_t)a.rq * a.cols * kElemB, npieces = (qbytes + piece - 1) / piece;
+  const size_t qbytes = (size_t)a.rq * a.cols * kElemB;
+  const uint32_t npieces = ((uint32_t)qbytes + piece - 1u) / piece;  // 32-bit div: no 64-bit ABI stack
   const size_t pl_full = piece / 16;
   auto len = [&](size_t i) { return (uint32_t)(qbytes - i * piece < piece ? qbytes - i * piece : piece); };
   auto copy = [&](size_t i, uint64_t s) {
@@ -6074,8 +6448,10 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs_v2(comm::DevChannel ch, St
             r = (int)(uu >> cshift);
             cg = (int)(uu & cmask);
           } else {
-            r = (int)(uu / colsG);
-            cg = (int)(uu % colsG);
+            const uint32_t u32 = (uint32_t)uu;
+            const uint32_t cg32 = (uint32_t)colsG;
+            r = (int)(u32 / cg32);
+            cg = (int)(u32 - (uint32_t)r * cg32);
           }
           const int m = k * a.rq + r;
           const int col = a.c0 + cg * kGroup;
@@ -6161,8 +6537,10 @@ __global__ void __launch_bounds__(256) k_moe_strip_rs_v2(comm::DevChannel ch, St
         r = (int)(uu >> cshift);
         cg = (int)(uu & cmask);
       } else {
-        r = (int)(uu / colsG);
-        cg = (int)(uu % colsG);
+        const uint32_t u32 = (uint32_t)uu;
+        const uint32_t cg32 = (uint32_t)colsG;
+        r = (int)(u32 / cg32);
+        cg = (int)(u32 - (uint32_t)r * cg32);
       }
       const int col = a.c0 + cg * kGroup;
       if constexpr (!kBf16Wire) {
@@ -6401,10 +6779,15 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
         const int ctas64x64 = nt64 * ((M + 63) / 64);
         const float eff64x64 = wave_eff(ctas64x64, 144);
         const bool starved = ctas128 < 48 && M < 1024;
-        if ((M >= 17 && starved) || (M >= 64 && eff128 < 0.78f)) {
-          if (tile_cfg >= 7 && eff64x64 > (starved ? eff128 + 0.04f : eff64x128 + 0.12f))
+        const float m_util128 = (float)M / (float)(((M + 127) / 128) * 128);
+        const float m_util64 = (float)M / (float)(((M + 63) / 64) * 64);
+        const float eff128_m = (M < 512) ? (eff128 * m_util128) : eff128;
+        const float eff64x128_m = (M < 512) ? (eff64x128 * m_util64) : eff64x128;
+        const float eff64x64_m = (M < 512) ? (eff64x64 * m_util64) : eff64x64;
+        if ((M >= 17 && starved) || (M >= 64 && eff128_m < 0.78f)) {
+          if (tile_cfg >= 7 && eff64x64_m > (starved ? eff128_m + 0.04f : eff64x128_m + 0.12f))
             return launch_gemm_fp8_opt<64, 64, 32, 32, 4, kEpiSwiglu, 3>(a, nt64, swz_cfg, st);
-          if (eff64x128 > eff128 + 0.08f) {
+          if (eff64x128_m > eff128_m + 0.08f) {
             if (tile_cfg >= 8) return launch_gemm_fp8_opt<64, 128, 32, 32, 4, kEpiSwiglu, 2>(a, nt128, swz_cfg, st);
             return launch_gemm_fp8_opt<64, 128, 32, 64, 4, kEpiSwiglu, 2>(a, nt128, swz_cfg, st);
           }
@@ -6488,13 +6871,18 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
       const int ctas64x64 = nt64 * ((M + 63) / 64);
       const float eff64x64 = wave_eff(ctas64x64, 144);
       const bool starved = ctas128 < 48 && M < 1024;
-      if ((M >= 17 && starved) || (M >= 64 && eff128 < 0.78f)) {
-        if (tile_cfg >= 7 && eff64x64 > (starved ? eff128 + 0.04f : eff64x128 + 0.12f)) {
+      const float m_util128 = (float)M / (float)(((M + 127) / 128) * 128);
+      const float m_util64 = (float)M / (float)(((M + 63) / 64) * 64);
+      const float eff128_m = (M < 512) ? (eff128 * m_util128) : eff128;
+      const float eff64x128_m = (M < 512) ? (eff64x128 * m_util64) : eff64x128;
+      const float eff64x64_m = (M < 512) ? (eff64x64 * m_util64) : eff64x64;
+      if ((M >= 17 && starved) || (M >= 64 && eff128_m < 0.78f)) {
+        if (tile_cfg >= 7 && eff64x64_m > (starved ? eff128_m + 0.04f : eff64x128_m + 0.12f)) {
           a.tile0[0] = 0;
           for (int i = 0; i < nseg; ++i) a.tile0[i + 1] = a.tile0[i] + segs[i].N / 64;
           return launch_gemm_fp8_opt<64, 64, 32, 32, 4, kEpiBf16, 3>(a, nt64, swz_cfg, st);
         }
-        if (eff64x128 > eff128 + 0.08f) {
+        if (eff64x128_m > eff128_m + 0.08f) {
           a.tile0[0] = 0;
           for (int i = 0; i < nseg; ++i) a.tile0[i + 1] = a.tile0[i] + segs[i].N / 128;
           if (tile_cfg >= 8) return launch_gemm_fp8_opt<64, 128, 32, 32, 4, kEpiBf16, 2>(a, nt128, swz_cfg, st);
@@ -6909,6 +7297,8 @@ void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, boo
   StripRsArgs a{y_strip, add_ws_shout ? b.shout : nullptr, sh_sub, M, rq, col0, cols, out, ld_out};
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   const uint32_t piece = (ch.cap / 4) & ~127u;
+  if ((size_t)rq * cols * (bf16_wire ? 2 : 4) + piece - 1 > UINT32_MAX)
+    die("moe_strip_rs: qbytes overflow 32-bit div");
   static const bool zero_on_consume = [] {
     const char* e = std::getenv("DSGB10_PF_ZERO_ON_CONSUME");
     return e && std::atoi(e) != 0;
@@ -7026,8 +7416,16 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
   const int ag_s = (ag_slices > 1 && ag_q > 0 && (ag_q % ag_slices == 0)) ? ag_slices : 1;
   const int ag_qs = ag_s > 1 ? (ag_q / ag_s) : 0;
   const int wopt = moe_wide_opt_mode();
-  const bool wopt_up = (wopt & 1) && M <= ((wopt & 4) ? 160 : 64) && fused && cfg.decode_wide && !cfg.fp4_act && ag_s == 1;
-  const bool wopt_dn = (wopt & 2) && M >= 22 && M <= 30 && fused && cfg.decode_wide && !cfg.fp4_act;
+  // DSGB10_WIDE_OPT bit 3 + bit 0: decouple wide16 up from the 64-row bucket for R = 17..384 (tile_rows=16):
+  // every tile has <= 16 rows, so k_moe_up_wide16_512 covers all of them and k_moe_up_p_big is not needed.
+  const bool wopt_up16_tr16 =
+      (wopt & 8) && (wopt & 1) && cfg.tile_rows == 16 && M <= 512 && fused && cfg.decode_wide && !cfg.fp4_act &&
+      ag_s == 1 && G == 0;
+  const bool wopt_up =
+      !wopt_up16_tr16 && (wopt & 1) && M <= ((wopt & 4) ? 160 : 64) && fused && cfg.decode_wide && !cfg.fp4_act &&
+      ag_s == 1;
+  const bool wopt_dn =
+      !wopt_up16_tr16 && (wopt & 2) && M >= 22 && M <= 30 && fused && cfg.decode_wide && !cfg.fp4_act;
   const bool force_tr64 = (wopt_up || wopt_dn);
   const int tr = !force_tr64 && (cfg.tile_rows == 16 || cfg.tile_rows == 32) && !cfg.fp4_act && G == 0 ? cfg.tile_rows : kTileRows;
   const int P = M * kTopK, maxt = E + P / tr + 1;
@@ -7121,9 +7519,21 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
         launch_pdl(k, dim3(kInterP / 64, maxt128), dim3(256), kUpV2Smem, st, true, a128);
       }
     } else if (tr == 16) {
-      launch_pdl(cs13 ? (h ? k_moe_up_p<4, true, true, 16> : k_moe_up_p<4, false, true, 16>)
-                      : (h ? k_moe_up_p<4, true, false, 16> : k_moe_up_p<4, false, false, 16>),
-                 dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+      if (wopt_up16_tr16) {
+        if (wopt & 32) {
+          launch_pdl(cs13 ? (h ? k_moe_up_wide16_256<true, true, 16> : k_moe_up_wide16_256<false, true, 16>)
+                          : (h ? k_moe_up_wide16_256<true, false, 16> : k_moe_up_wide16_256<false, false, 16>),
+                     dim3(96), dim3(256), 0, st, true, a);
+        } else {
+          launch_pdl(cs13 ? (h ? k_moe_up_wide16_512<true, true, 16> : k_moe_up_wide16_512<false, true, 16>)
+                          : (h ? k_moe_up_wide16_512<true, false, 16> : k_moe_up_wide16_512<false, false, 16>),
+                     dim3(48), dim3(512), 0, st, true, a);
+        }
+      } else {
+        launch_pdl(cs13 ? (h ? k_moe_up_p<4, true, true, 16> : k_moe_up_p<4, false, true, 16>)
+                        : (h ? k_moe_up_p<4, true, false, 16> : k_moe_up_p<4, false, false, 16>),
+                   dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+      }
     } else if (tr == 32) {
       launch_pdl(cs13 ? (h ? k_moe_up_p<4, true, true, 32> : k_moe_up_p<4, false, true, 32>)
                       : (h ? k_moe_up_p<4, true, false, 32> : k_moe_up_p<4, false, false, 32>),
@@ -7152,11 +7562,16 @@ void moe_prefill_sliced(const uint8_t* xq, const uint8_t* xs, int M, const int* 
     if (G > 0)
       launch_down_g(a, G, maxt, fused, h, st);
     else if (fused) {
-      if (tr == 16)
-        launch_pdl(cs2 ? (h ? k_moe_down_p16<true, true, true> : k_moe_down_p16<true, false, true>)
-                       : (h ? k_moe_down_p16<true, true, false> : k_moe_down_p16<true, false, false>),
-                   dim3(maxt, ncb), dim3(128), 0, st, true, a);
-      else if (tr == 32)
+      if (tr == 16) {
+        if ((wopt & 16) && cfg.decode_wide && !cfg.fp4_act && G == 0)
+          launch_pdl(cs2 ? (h ? k_moe_down_p16_v2<true, true> : k_moe_down_p16_v2<false, true>)
+                         : (h ? k_moe_down_p16_v2<true, false> : k_moe_down_p16_v2<false, false>),
+                     dim3(maxt, ncb), dim3(128), 0, st, true, a);
+        else
+          launch_pdl(cs2 ? (h ? k_moe_down_p16<true, true, true> : k_moe_down_p16<true, false, true>)
+                         : (h ? k_moe_down_p16<true, true, false> : k_moe_down_p16<true, false, false>),
+                     dim3(maxt, ncb), dim3(128), 0, st, true, a);
+      } else if (tr == 32)
         launch_pdl(cs2 ? (h ? k_moe_down_p<true, true, true, 32> : k_moe_down_p<true, false, true, 32>)
                        : (h ? k_moe_down_p<true, true, false, 32> : k_moe_down_p<true, false, false, 32>),
                    dim3(maxt, ncb), dim3(128), 0, st, true, a);

@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(kDim / 8) draft_prep_batch_kernel(const int* e
 // entry, block q's warps rows kDraft q .., the same arithmetic per row.
 template <bool BATCH>
 __global__ void __launch_bounds__(32 * kDraft) router3_kernel(const float* logits, const float* bias, int* idx,
-                                                              float* wts, bool zdup) {
+                                                              float* wts, int zdup) {
   pdl_trigger();
   const int r = (BATCH ? blockIdx.x * g_ndb : 0) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   float b[4];
@@ -193,9 +193,17 @@ __global__ void __launch_bounds__(32 * kDraft) router3_kernel(const float* logit
   const float sum = __fadd_rn(__fadd_rn(__fadd_rn(picked[0], picked[2]), picked[1]), 1e-20f);
   if (lane < kTopKPad) {
     const int k = lane % kTopK;
-    idx[r * kTopKPad + lane] = ids[k];
-    // zdup (the wide pass's moe_prefill counts every pick): the repeats weigh 0, adding +0 to each row's sum
-    wts[r * kTopKPad + lane] = zdup && lane >= kTopK ? 0.f : __fmul_rn(__fdiv_rn(picked[k], sum), kRouteScale);
+    // zdup: 0 = duplicate the picks with the same weight (dsk::moe, which dedups per row);
+    // 1 = duplicate with weight 0 (legacy wide moe_prefill); 2 = idx = -1, wts = 0 (wide moe_prefill skips it).
+    if (zdup >= 2 && lane >= kTopK) {
+      idx[r * kTopKPad + lane] = -1;
+      wts[r * kTopKPad + lane] = 0.f;
+    } else {
+      idx[r * kTopKPad + lane] = ids[k];
+      // zdup (the wide pass's moe_prefill counts every pick): the repeats weigh 0, adding +0 to each row's sum
+      wts[r * kTopKPad + lane] =
+          zdup == 1 && lane >= kTopK ? 0.f : __fmul_rn(__fdiv_rn(picked[k], sum), kRouteScale);
+    }
   }
 }
 
@@ -205,7 +213,7 @@ __global__ void __launch_bounds__(32 * kDraft) router3_kernel(const float* logit
 // only). MINR (default 3): only runs OEA for passes of at least MINR rows, so solo passes (R=5..7) can stay exact.
 __global__ void __launch_bounds__(512) router3_oea_kernel(int R, int oea_k0, int oea_kp, int oea_minr,
                                                           const float* logits, const float* bias, int* idx,
-                                                          float* wts, bool zdup) {
+                                                          float* wts, int zdup) {
   __shared__ uint32_t cmask[4];
   __shared__ int s_cand_id[16][12];
   __shared__ float s_cand_sc[16][12];
@@ -339,9 +347,14 @@ __global__ void __launch_bounds__(512) router3_oea_kernel(int R, int oea_k0, int
     const float sum = __fadd_rn(__fadd_rn(__fadd_rn(s_picked[warp][0], s_picked[warp][2]), s_picked[warp][1]), 1e-20f);
     if (lane < kTopKPad) {
       const int k = lane % kTopK;
-      idx[(size_t)r * kTopKPad + lane] = s_ids[warp][k];
-      wts[(size_t)r * kTopKPad + lane] =
-          zdup && lane >= kTopK ? 0.f : __fmul_rn(__fdiv_rn(s_picked[warp][k], sum), kRouteScale);
+      if (zdup >= 2 && lane >= kTopK) {
+        idx[(size_t)r * kTopKPad + lane] = -1;
+        wts[(size_t)r * kTopKPad + lane] = 0.f;
+      } else {
+        idx[(size_t)r * kTopKPad + lane] = s_ids[warp][k];
+        wts[(size_t)r * kTopKPad + lane] =
+            zdup == 1 && lane >= kTopK ? 0.f : __fmul_rn(__fdiv_rn(s_picked[warp][k], sum), kRouteScale);
+      }
     }
   }
 }
@@ -359,6 +372,16 @@ DraftOea draft_oea_cfg() {
         c.k0 = k0, c.kp = kp, c.min_rows = minr;
     }
     return c;
+  }();
+  return cfg;
+}
+
+// Wide-pass duplicate-pick handling: DSGB10_DRAFT_SKIP_DUP=0 reverts to the legacy zero-weight duplicate picks
+// (zdup = 1) for A/B; default ON writes idx = -1, wts = 0 for picks 3..5 (zdup = 2) so moe_prefill skips them.
+int draft_skip_dup_cfg() {
+  static const int cfg = [] {
+    const char* e = getenv("DSGB10_DRAFT_SKIP_DUP");
+    return (!e || !*e || std::atoi(e) != 0) ? 2 : 1;
   }();
   return cfg;
 }
@@ -1753,6 +1776,11 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
       std::fprintf(stderr, "dspark: block rows %d (one session, DSGB10_DRAFT_MAX), %d (batch passes, DSGB10_DRAFT_MAXB; %d entries a narrow pass)\n",
                    got[0], got[1], batch_ents());
   }
+  if (rank == 0) {
+    const int skip_dup = draft_skip_dup_cfg();
+    std::fprintf(stderr, "dspark: rank 0: DSGB10_DRAFT_SKIP_DUP=%d (%s)\n", skip_dup >= 2 ? 1 : 0,
+                 skip_dup >= 2 ? "wide pass picks 3..5: idx=-1, wts=0" : "wide pass picks 3..5: legacy zero-weight duplicates");
+  }
   if (const char* e = getenv("DSGB10_DRAFT_WIDE_SH_SIDE"); e && *e && atoi(e) != 0) {
     // Created here, never lazily in draft_batch_wide: the stream must exist before any CUDA graph capture of the pass.
     CUDA_CHECK(cudaStreamCreateWithFlags(&b.sh_side, cudaStreamNonBlocking));
@@ -2017,10 +2045,10 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
     const DraftOea doea = draft_oea_cfg();
     if (doea.k0 > 0 && nd >= doea.min_rows)
       launch(router3_oea_kernel, dim3(1), dim3(512), 0, s, true, nd, doea.k0, doea.kp, doea.min_rows,
-             (const float*)b.lg, w.gate_bias, b.idx, b.wts, false);
+             (const float*)b.lg, w.gate_bias, b.idx, b.wts, 0);
     else
       launch(router3_kernel<false>, dim3(1), dim3(32 * nd), 0, s, true, (const float*)b.lg, w.gate_bias, b.idx,
-             b.wts, false);
+             b.wts, 0);
     tap(taps.route_idx[i], b.idx, nd * kTopKPad * 4, s);
     tap(taps.route_w[i], b.wts, nd * kTopKPad * 4, s);
     dsk::moe(b.xq, b.xs, nd, b.idx, b.wts, w.moe, b.moe_ws, b.ymoe, mc, s);
@@ -2266,10 +2294,10 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     const DraftOea doea = draft_oea_cfg();
     if (doea.k0 > 0 && R >= doea.min_rows)
       launch(router3_oea_kernel, dim3(1), dim3(512), 0, s, true, R, doea.k0, doea.kp, doea.min_rows,
-             (const float*)b.blg, w.gate_bias, b.bidx, b.bwts, false);
+             (const float*)b.blg, w.gate_bias, b.bidx, b.bwts, 0);
     else
       launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
-             b.bwts, false);
+             b.bwts, 0);
     dsk::moe(b.bxq, b.bxs, R, b.bidx, b.bwts, w.moe, b.bmoe_ws, b.bymoe, mc, s);
     if (!comm_->all_reduce_hc(b.bymoe, true, R, b.bxb, b.bpost, b.bcomb, b.bxa, s)) {
       comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
@@ -2473,22 +2501,28 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                        b.blg + (size_t)r0 * kExperts, nullptr, cg, false, s);
     }
     const DraftOea doea = draft_oea_cfg();
+    const int wide_zdup = draft_skip_dup_cfg();
     if (doea.k0 > 0 && R >= doea.min_rows)
       launch(router3_oea_kernel, dim3(1), dim3(512), 0, s, true, R, doea.k0, doea.kp, doea.min_rows,
-             (const float*)b.blg, w.gate_bias, b.bidx, b.bwts, true);
+             (const float*)b.blg, w.gate_bias, b.bidx, b.bwts, wide_zdup);
     else
       launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
-             b.bwts, true);
+             b.bwts, wide_zdup);
     static const int wide_moe_bm_cfg = [] {
       const char* e = std::getenv("DSGB10_WIDE_MOE_BM");
       if (!e || !*e) return 64;
       if (std::strcmp(e, "auto") == 0 || std::strcmp(e, "auto32") == 0) return -1;
+      if (std::strcmp(e, "auto16") == 0) return -3;  // <=384 16 (pairs with DRAFT_WIDE_OPT=1 + WIDE_OPT=13 wide16 up)
+      if (std::strcmp(e, "auto32w") == 0) return -1;  // legacy alias of auto (identical schedule)
       int v = std::atoi(e);
-      return (v == 16 || v == 32 || v == -1) ? v : 64;
+      return (v == 16 || v == 32 || v == 64 || v == -1) ? v : 64;
     }();
     dsk::MoePCfg dsh;
     // DSpark has E=128, topK=3: at R=480 avg rows/expert = 11.25 (99.99% <= 32), so tile_rows=32 up to R<=640 avoids 2x wasted MMA padding.
-    dsh.tile_rows = wide_moe_bm_cfg < 0 ? (R <= 160 ? 16 : R <= 640 ? 32 : 64) : wide_moe_bm_cfg;
+    // auto16 keeps R<=384 on 16-row tiles so WIDE_OPT=13's k_moe_up_wide16_512<H,CS,16> covers every tile (and down_p16).
+    dsh.tile_rows = wide_moe_bm_cfg == -1   ? (R <= 160 ? 16 : R <= 640 ? 32 : 64)
+                    : wide_moe_bm_cfg == -3 ? (R <= 384 ? 16 : R <= 640 ? 32 : 64)
+                                            : wide_moe_bm_cfg;
     // DSGB10_DRAFT_WIDE_SH_SIDE=1: the shared expert runs on its own stream beside the routed experts (fork-join
     // events inside moe_prefill, legal in graph capture because sh_side was created in the constructor).
     if (b.sh_side) dsh.side = b.sh_side;

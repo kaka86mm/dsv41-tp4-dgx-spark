@@ -13,6 +13,7 @@
 
 use crate::pyjson::{dumps as to_json, py_str, truthy};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 
 pub const BOS: &str = "<｜begin▁of▁sentence｜>";
 pub const EOS: &str = "<｜end▁of▁sentence｜>";
@@ -239,11 +240,11 @@ fn role(m: &Value) -> Option<&str> {
 }
 
 /// Python `x or ""` followed by formatting into a template.
-fn or_empty(v: Option<&Value>) -> String {
-    if truthy(v) {
-        py_str(v.unwrap())
-    } else {
-        String::new()
+fn or_empty<'a>(v: Option<&'a Value>) -> Cow<'a, str> {
+    match v {
+        Some(Value::String(s)) if !s.is_empty() => Cow::Borrowed(s.as_str()),
+        Some(v) if truthy(Some(v)) => Cow::Owned(py_str(v)),
+        _ => Cow::Borrowed(""),
     }
 }
 
@@ -503,19 +504,18 @@ fn decode_dsml_to_arguments_lenient(args: &[(String, String, String)]) -> String
 pub fn merge_tool_messages(messages: &[Value], enc: Encoding) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::new();
     for msg in messages {
-        let mut msg = msg.clone();
-        match role(&msg) {
+        match role(msg) {
             Some("tool") => {
-                let mut content = get(&msg, "content").cloned().unwrap_or(json!(""));
+                let mut content = get(msg, "content").cloned().unwrap_or(json!(""));
                 if enc.is_1017_plus()
-                    && truthy(get(&msg, "content_blocks"))
-                    && !matches!(get(&msg, "content"), Some(Value::String(_)))
+                    && truthy(get(msg, "content_blocks"))
+                    && !matches!(get(msg, "content"), Some(Value::String(_)))
                 {
-                    content = get(&msg, "content_blocks").unwrap().clone();
+                    content = get(msg, "content_blocks").unwrap().clone();
                 }
                 let block = json!({
                     "type": "tool_result",
-                    "tool_use_id": get(&msg, "tool_call_id").cloned().unwrap_or(json!("")),
+                    "tool_use_id": get(msg, "tool_call_id").cloned().unwrap_or(json!("")),
                     "content": content,
                 });
                 let last_is_merged_user = merged
@@ -530,28 +530,35 @@ pub fn merge_tool_messages(messages: &[Value], enc: Encoding) -> Vec<Value> {
                 }
             }
             Some("user") => {
-                let blocks = match get(&msg, "content_blocks") {
-                    None | Some(Value::Null) => match get(&msg, "content").cloned().unwrap_or(json!("")) {
-                        c @ Value::Array(_) if enc.is_1017_plus() => c,
-                        c => json!([{"type": "text", "text": c}]),
-                    },
-                    Some(b) => b.clone(),
-                };
                 let extend = merged.last().map_or(false, |m| {
                     role(m) == Some("user") && get(m, "content_blocks").is_some() && !is_task_set(m)
                 });
                 if extend {
+                    let blocks = match get(msg, "content_blocks") {
+                        None | Some(Value::Null) => match get(msg, "content") {
+                            Some(Value::Array(_)) if enc.is_1017_plus() => get(msg, "content").unwrap().clone(),
+                            c => json!([{"type": "text", "text": c.cloned().unwrap_or(json!(""))}]),
+                        },
+                        Some(b) => b.clone(),
+                    };
                     if let (Some(Value::Array(dst)), Value::Array(src)) =
                         (obj_mut(merged.last_mut().unwrap()).get_mut("content_blocks"), blocks)
                     {
                         dst.extend(src);
                     }
+                } else if matches!(get(msg, "content_blocks"), Some(b) if !b.is_null()) {
+                    merged.push(msg.clone());
                 } else {
-                    obj_mut(&mut msg).insert("content_blocks".into(), blocks);
-                    merged.push(msg);
+                    let blocks = match get(msg, "content") {
+                        Some(Value::Array(_)) if enc.is_1017_plus() => get(msg, "content").unwrap().clone(),
+                        c => json!([{"type": "text", "text": c.cloned().unwrap_or(json!(""))}]),
+                    };
+                    let mut m = msg.clone();
+                    obj_mut(&mut m).insert("content_blocks".into(), blocks);
+                    merged.push(m);
                 }
             }
-            _ => merged.push(msg),
+            _ => merged.push(msg.clone()),
         }
     }
     merged
@@ -585,13 +592,15 @@ pub fn sort_tool_results_by_call_order(messages: &mut [Value]) {
                 }
             }
         } else if r.as_deref() == Some("user") && truthy(get(msg, "content_blocks")) {
-            let blocks = match get(msg, "content_blocks").and_then(Value::as_array) {
-                Some(b) => b.clone(),
+            let blocks_ref = match get(msg, "content_blocks").and_then(Value::as_array) {
+                Some(b) => b,
                 None => continue,
             };
             let is_tr = |b: &Value| get_str(b, "type") == Some("tool_result");
-            let mut tool_blocks: Vec<Value> = blocks.iter().filter(|b| is_tr(b)).cloned().collect();
-            if tool_blocks.len() > 1 && !order.is_empty() {
+            let n_tool = blocks_ref.iter().filter(|b| is_tr(b)).count();
+            if n_tool > 1 && !order.is_empty() {
+                let blocks = blocks_ref.clone();
+                let mut tool_blocks: Vec<Value> = blocks.iter().filter(|b| is_tr(b)).cloned().collect();
                 let key_of = |b: &Value| {
                     let id = to_json(get(b, "tool_use_id").unwrap_or(&json!("")));
                     order.iter().find(|(k, _)| *k == id).map_or(0, |(_, i)| *i)
@@ -610,20 +619,23 @@ fn is_image_block(b: &Value) -> bool {
     matches!(get_str(b, "type"), Some("image") | Some("image_url"))
 }
 
-fn extract_image(b: &Value) -> Result<Value, EncodeError> {
+fn extract_image_owned(mut b: Value) -> Result<Value, EncodeError> {
     let mut rec = Map::new();
     rec.insert("type".into(), json!("image"));
-    if get_str(b, "type") == Some("image_url") {
-        let url = match get(b, "image_url") {
-            Some(Value::String(s)) => json!(s),
-            Some(v) if truthy(Some(v)) => get(v, "url").cloned().unwrap_or(json!("")),
+    if get_str(&b, "type") == Some("image_url") {
+        let url = match b.as_object_mut().and_then(|o| o.shift_remove("image_url")) {
+            Some(Value::String(s)) => Value::String(s),
+            Some(v) if truthy(Some(&v)) => match v {
+                Value::Object(mut o) => o.shift_remove("url").unwrap_or_else(|| json!("")),
+                _ => json!(""),
+            },
             _ => json!(""),
         };
         rec.insert("url".into(), url);
-    } else {
+    } else if let Some(o) = b.as_object_mut() {
         for k in ["source", "url", "data"] {
-            if let Some(v) = get(b, k) {
-                rec.insert(k.into(), v.clone());
+            if let Some(v) = o.shift_remove(k) {
+                rec.insert(k.into(), v);
             }
         }
     }
@@ -633,36 +645,39 @@ fn extract_image(b: &Value) -> Result<Value, EncodeError> {
     Ok(Value::Object(rec))
 }
 
-fn process_image_blocks(blocks: &[Value]) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
-    let mut new_blocks = Vec::new();
+fn process_image_blocks_owned(blocks: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
+    let mut new_blocks = Vec::with_capacity(blocks.len());
     let mut images = Vec::new();
-    for block in blocks {
+    for mut block in blocks {
         if !block.is_object() {
-            new_blocks.push(block.clone());
+            new_blocks.push(block);
             continue;
         }
-        if is_image_block(block) {
+        if is_image_block(&block) {
             new_blocks.push(json!({"type": "text", "text": IMAGE_PLACEHOLDER, "_special_image": true}));
-            images.push(extract_image(block)?);
-        } else if get_str(block, "type") == Some("tool_result") && get(block, "content").map_or(false, Value::is_array) {
-            let mut b = block.clone();
-            let inner = get(block, "content").unwrap().as_array().unwrap().clone();
-            let (nb, nested) = process_image_blocks(&inner)?;
-            obj_mut(&mut b).insert("content".into(), Value::Array(nb));
-            new_blocks.push(b);
+            images.push(extract_image_owned(block)?);
+        } else if get_str(&block, "type") == Some("tool_result") && get(&block, "content").map_or(false, Value::is_array) {
+            let inner = match block.as_object_mut().unwrap().get_mut("content").map(std::mem::take) {
+                Some(Value::Array(a)) => a,
+                _ => unreachable!(),
+            };
+            let (nb, nested) = process_image_blocks_owned(inner)?;
+            if let Some(slot) = block.as_object_mut().and_then(|o| o.get_mut("content")) {
+                *slot = Value::Array(nb);
+            }
+            new_blocks.push(block);
             images.extend(nested);
-        } else if get_str(block, "type") == Some("text") {
-            let text = or_empty(get(block, "text"));
+        } else if get_str(&block, "type") == Some("text") {
+            let text = or_empty(get(&block, "text"));
             if text.contains(IMAGE_PLACEHOLDER) {
                 return Err(err("Text block contains the image placeholder. Images should be separate content blocks."));
             }
-            let mut b = block.clone();
-            if let Some(o) = b.as_object_mut() {
+            if let Some(o) = block.as_object_mut() {
                 o.shift_remove("_special_image");
             }
-            new_blocks.push(b);
+            new_blocks.push(block);
         } else {
-            new_blocks.push(block.clone());
+            new_blocks.push(block);
         }
     }
     Ok((new_blocks, images))
@@ -699,12 +714,10 @@ fn validate_no_image_sp_tokens(msg: &Value) -> Result<(), EncodeError> {
     Ok(())
 }
 
-/// encoding.py process_image_messages: list content becomes content_blocks, images become placeholders.
-pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
-    let mut processed = Vec::new();
+fn process_image_messages_owned(messages: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
+    let mut processed = Vec::with_capacity(messages.len());
     let mut images = Vec::new();
-    for msg in messages {
-        let mut msg = msg.clone();
+    for mut msg in messages {
         if !msg.is_object() {
             return Err(err("message must be an object"));
         }
@@ -714,28 +727,45 @@ pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Val
             obj_mut(&mut msg).insert("content_blocks".into(), c);
         }
         if truthy(get(&msg, "content_blocks")) {
-            let blocks = get(&msg, "content_blocks").unwrap().as_array().cloned().ok_or_else(|| err("content_blocks must be a list"))?;
-            let (nb, imgs) = process_image_blocks(&blocks)?;
+            let blocks = match obj_mut(&mut msg).get_mut("content_blocks").map(std::mem::take) {
+                Some(Value::Array(a)) => a,
+                _ => return Err(err("content_blocks must be a list")),
+            };
+            let (nb, imgs) = process_image_blocks_owned(blocks)?;
             images.extend(imgs);
             let needs_content = !matches!(get(&msg, "content"), Some(Value::String(_)));
             if needs_content {
-                let mut texts = Vec::new();
+                let mut joined = String::new();
+                let mut first = true;
                 for b in &nb {
                     if b.is_object() && get_str(b, "type") == Some("text") {
+                        if !first {
+                            joined.push_str("\n\n");
+                        }
                         match get(b, "text") {
-                            None => texts.push(String::new()),
-                            Some(Value::String(s)) => texts.push(s.clone()),
+                            None => {}
+                            Some(Value::String(s)) => joined.push_str(s),
                             Some(_) => return Err(err("TypeError: text block text must be a string")),
                         }
+                        first = false;
                     }
                 }
-                obj_mut(&mut msg).insert("content".into(), json!(texts.join("\n\n")));
+                obj_mut(&mut msg).insert("content".into(), Value::String(joined));
             }
-            obj_mut(&mut msg).insert("content_blocks".into(), Value::Array(nb));
+            if let Some(slot) = obj_mut(&mut msg).get_mut("content_blocks") {
+                *slot = Value::Array(nb);
+            } else {
+                obj_mut(&mut msg).insert("content_blocks".into(), Value::Array(nb));
+            }
         }
         processed.push(msg);
     }
     Ok((processed, images))
+}
+
+/// encoding.py process_image_messages: list content becomes content_blocks, images become placeholders.
+pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
+    process_image_messages_owned(messages.to_vec())
 }
 
 // ------------------------------------------------------------------ rendering
@@ -768,7 +798,6 @@ fn render_reasoning_effort(index: usize, mode: ThinkingMode, effort: Option<&Val
 }
 
 fn render_tools_buf(tools: &[Value]) -> PromptBuf {
-    let schemas: Vec<String> = tools.iter().map(to_json).collect();
     let b = TOOL_CALLS_BLOCK;
     let c = TOOL_CALL_TAG;
     let p = TOOL_PARAM_TAG;
@@ -809,7 +838,12 @@ fn render_tools_buf(tools: &[Value]) -> PromptBuf {
     out.push_plain(" BEFORE any tool calls or final response.\n\nOtherwise, output directly after ");
     out.push_special(THINK_END);
     out.push_plain(" with tool calls or final response.\n\n### Available Tool Schemas\n\n");
-    out.push_plain(&schemas.join("\n"));
+    for (i, tool) in tools.iter().enumerate() {
+        if i > 0 {
+            out.push_plain("\n");
+        }
+        out.push_plain(&to_json(tool));
+    }
     out.push_plain("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
     out
 }
@@ -994,10 +1028,10 @@ fn render_message(
                             }
                         }
                         Some("tool_result") => {
-                            let tc = get(b, "content").cloned().unwrap_or(json!(""));
                             prompt.push_plain("<tool_result>");
-                            match &tc {
-                                Value::Array(items) => {
+                            match get(b, "content") {
+                                None => {}
+                                Some(Value::Array(items)) => {
                                     for (ii, it) in items.iter().enumerate() {
                                         if !it.is_object() {
                                             return Err(err("AttributeError: tool result block is not an object"));
@@ -1021,7 +1055,8 @@ fn render_message(
                                         }
                                     }
                                 }
-                                other => prompt.push_plain(&py_str(other)),
+                                Some(Value::String(s)) => prompt.push_plain(s),
+                                Some(other) => prompt.push_plain(&py_str(other)),
                             }
                             prompt.push_plain("</tool_result>");
                         }
@@ -1039,7 +1074,10 @@ fn render_message(
         }
         Some("latest_reminder") => {
             prompt.push_special(LATEST_REMINDER_SP);
-            prompt.push_plain(&py_str(content.unwrap_or(&Value::Null)));
+            match content {
+                Some(Value::String(s)) => prompt.push_plain(s),
+                other => prompt.push_plain(&py_str(other.unwrap_or(&Value::Null))),
+            }
         }
         Some("tool") => {
             return Err(err("deepseek_v41 merges tool messages into user; please preprocess with merge_tool_messages()"))
@@ -1128,20 +1166,37 @@ fn drop_thinking_messages(messages: &[Value], enc: Encoding) -> Result<Vec<Value
 /// results, and collected images.
 fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]) -> Result<EncodedPrompt, EncodeError> {
     let enc = o.encoding;
-    let mut full: Vec<Value> = context.iter().cloned().chain(messages.iter().cloned()).collect();
+    let has_tools = context.iter().chain(messages).any(|m| truthy(get(m, "tools")));
+    let effective_drop = o.drop_thinking && !has_tools;
 
     let mut prompt = PromptBuf::new(enc == Encoding::V41_1214);
     if o.add_default_bos_token && context.is_empty() {
         prompt.push_special(BOS);
     }
-    let effective_drop = o.drop_thinking && !full.iter().any(|m| truthy(get(m, "tools")));
     // Signed, as in Python: with odd roles in the context the count can come out negative (nothing
-    // is rendered then).
+    // is rendered then). Borrow the messages directly when no context/drop copy is needed.
+    let combined: Vec<Value>;
+    let dropped: Vec<Value>;
+    let full: &[Value];
     let (num_to_render, context_len): (isize, isize) = if o.thinking_mode == ThinkingMode::Thinking && effective_drop {
-        full = drop_thinking_messages(&full, enc)?;
-        let n = full.len() as isize - drop_thinking_messages(&context, enc)?.len() as isize;
-        (n, full.len() as isize - n)
+        if context.is_empty() {
+            dropped = drop_thinking_messages(messages, enc)?;
+            let n = dropped.len() as isize;
+            full = &dropped;
+            (n, 0)
+        } else {
+            combined = context.iter().cloned().chain(messages.iter().cloned()).collect();
+            dropped = drop_thinking_messages(&combined, enc)?;
+            let n = dropped.len() as isize - drop_thinking_messages(context, enc)?.len() as isize;
+            full = &dropped;
+            (n, dropped.len() as isize - n)
+        }
+    } else if context.is_empty() {
+        full = messages;
+        (messages.len() as isize, 0)
     } else {
+        combined = context.iter().cloned().chain(messages.iter().cloned()).collect();
+        full = &combined;
         (messages.len() as isize, context.len() as isize)
     };
     for idx in 0..num_to_render.max(0) {
@@ -1149,7 +1204,7 @@ fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]
         if i < 0 || i as usize >= full.len() {
             return Err(err("IndexError: message index out of range"));
         }
-        prompt.push_buf(&render_message(i as usize, &full, o.thinking_mode, effective_drop, o.reasoning_effort, enc)?);
+        prompt.push_buf(&render_message(i as usize, full, o.thinking_mode, effective_drop, o.reasoning_effort, enc)?);
     }
     Ok(EncodedPrompt {
         text: prompt.text,
@@ -1166,12 +1221,13 @@ pub fn encode_messages_prompt(messages: &[Value], o: &EncodeOptions) -> Result<(
         for m in ctx.iter().chain(messages) {
             validate_no_image_sp_tokens(m)?;
         }
-        let context = merge_tool_messages(ctx, o.encoding);
-        let mut all: Vec<Value> = context.iter().cloned().chain(merge_tool_messages(messages, o.encoding)).collect();
+        let mut all = merge_tool_messages(ctx, o.encoding);
+        let context_len = all.len();
+        all.extend(merge_tool_messages(messages, o.encoding));
         sort_tool_results_by_call_order(&mut all); // in place, so the context comes out sorted too
-        let merged = all.split_off(context.len());
-        let context = if all.is_empty() { Vec::new() } else { process_image_messages(&all)?.0 };
-        let (processed, images) = process_image_messages(&merged)?;
+        let merged = all.split_off(context_len);
+        let context = if all.is_empty() { Vec::new() } else { process_image_messages_owned(all)?.0 };
+        let (processed, images) = process_image_messages_owned(merged)?;
         let prompt = encode_messages_text(&processed, o, &context)?;
         return Ok((prompt, images));
     }
@@ -1181,22 +1237,42 @@ pub fn encode_messages_prompt(messages: &[Value], o: &EncodeOptions) -> Result<(
     for m in ctx.iter().chain(messages) {
         validate_no_image_sp_tokens(m)?;
     }
-    let mut ctx_owned = ctx.to_vec();
-    let mut messages_owned = messages.to_vec();
-    for m in ctx_owned.iter_mut().chain(messages_owned.iter_mut()) {
-        if get(m, "content").map_or(false, Value::is_array) && get(m, "content_blocks").is_none() {
-            let content = get(m, "content").unwrap().clone();
-            if let Some(obj) = m.as_object_mut() {
-                obj.insert("content_blocks".into(), content);
+    let needs_blocks = |list: &[Value]| {
+        list.iter().any(|m| get(m, "content").map_or(false, Value::is_array) && get(m, "content_blocks").is_none())
+    };
+    let with_blocks = |list: &[Value]| -> Vec<Value> {
+        let mut out = list.to_vec();
+        for m in out.iter_mut() {
+            if get(m, "content").map_or(false, Value::is_array) && get(m, "content_blocks").is_none() {
+                let content = get(m, "content").unwrap().clone();
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert("content_blocks".into(), content);
+                }
             }
         }
-    }
-    let context = merge_tool_messages(&ctx_owned, o.encoding);
-    let mut all: Vec<Value> = context.iter().cloned().chain(merge_tool_messages(&messages_owned, o.encoding)).collect();
+        out
+    };
+    let ctx_owned: Vec<Value>;
+    let ctx_src: &[Value] = if needs_blocks(ctx) {
+        ctx_owned = with_blocks(ctx);
+        &ctx_owned
+    } else {
+        ctx
+    };
+    let messages_owned: Vec<Value>;
+    let messages_src: &[Value] = if needs_blocks(messages) {
+        messages_owned = with_blocks(messages);
+        &messages_owned
+    } else {
+        messages
+    };
+    let mut all = merge_tool_messages(ctx_src, o.encoding);
+    let context_len = all.len();
+    all.extend(merge_tool_messages(messages_src, o.encoding));
     sort_tool_results_by_call_order(&mut all);
-    let merged = all.split_off(context.len());
-    let context = if all.is_empty() { Vec::new() } else { process_image_messages(&all)?.0 };
-    let (processed, images) = process_image_messages(&merged)?;
+    let merged = all.split_off(context_len);
+    let context = if all.is_empty() { Vec::new() } else { process_image_messages_owned(all)?.0 };
+    let (processed, images) = process_image_messages_owned(merged)?;
     let prompt = encode_messages_text(&processed, o, &context)?;
     Ok((prompt, images))
 }

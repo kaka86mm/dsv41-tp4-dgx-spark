@@ -17,6 +17,10 @@
 
 #include "kernels/dsk.h"
 
+namespace dsk {
+void gemv_fp8_p2_override(int mode);
+}
+
 #define CK(x)                                                                                         \
   do {                                                                                                \
     cudaError_t _e = (x);                                                                             \
@@ -75,9 +79,214 @@ static float frnd(uint32_t& r) {
   return (float)(r >> 8) / (float)(1u << 24);
 }
 
+__global__ void k_fill_bf16(__nv_bfloat16* p, size_t n, uint32_t s) {
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const uint32_t h = h32(i, s);
+    const float v = (float)(h & 0xFFFFu) / 32768.0f - 1.0f;
+    p[i] = __float2bfloat16_rn(v);
+  }
+}
+
+// Target 2-A: persistent cross-tile FP8 GEMV (k_gemv_fp8_norm_p<RB, NORM>) 0-ULP check and timing
+// on all 3 C1 solo decode shapes, M = 1, 2, 4, 6, 8: baseline mode=0 vs new kernel mode=3.
+static int test_gemv_fp8_p2() {
+  int fails = 0;
+  cudaStream_t st;
+  CK(cudaStreamCreate(&st));
+  constexpr int Mmax = 16;
+  const size_t flush_bytes = 64ull << 20;
+  uint8_t* flush;
+  CK(cudaMalloc(&flush, flush_bytes));
+
+  auto cmp_buf = [&](int M, const char* label, size_t bytes, const void* a, const void* b) {
+    std::vector<uint8_t> ha(bytes), hb(bytes);
+    CK(cudaMemcpy(ha.data(), a, bytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hb.data(), b, bytes, cudaMemcpyDeviceToHost));
+    size_t diff = 0;
+    for (size_t i = 0; i < bytes; ++i)
+      if (ha[i] != hb[i]) ++diff;
+    const bool ok = diff == 0;
+    fails += !ok;
+    printf("    M=%2d %-20s bytes=%6zu diff=%zu %s\n", M, label, bytes, diff, ok ? "PASS" : "FAIL");
+  };
+
+  auto bench = [&](int mode, auto&& call) -> float {
+    dsk::gemv_fp8_p2_override(mode);
+    std::vector<float> ts;
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    for (int i = 0; i < 10; ++i) {
+      CK(cudaMemsetAsync(flush, 0x5A, flush_bytes, st));
+      CK(cudaEventRecord(e0, st));
+      call();
+      CK(cudaEventRecord(e1, st));
+      CK(cudaEventSynchronize(e1));
+      float ms = 0.f;
+      CK(cudaEventElapsedTime(&ms, e0, e1));
+      ts.push_back(ms);
+    }
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+    std::sort(ts.begin(), ts.end());
+    return 0.5f * (ts[4] + ts[5]);
+  };
+
+  auto alloc_tiled = [&](int N, int K, uint32_t seed, uint8_t*& W, uint8_t*& S) {
+    uint8_t* src;
+    CK(cudaMalloc(&src, (size_t)N * K));
+    CK(cudaMalloc(&W, (size_t)N * K));
+    CK(cudaMalloc(&S, (size_t)(N / 32) * (K / 32)));
+    k_fill_e4m3<<<256, 256, 0, st>>>(src, (size_t)N * K, seed);
+    dsk::tile_fp8(src, W, N, K, st);
+    k_fill_scale<<<64, 256, 0, st>>>(S, (size_t)(N / 32) * (K / 32), seed + 7);
+    CK(cudaGetLastError());
+    CK(cudaStreamSynchronize(st));
+    CK(cudaFree(src));
+  };
+
+  printf("[P2] Target 2-A persistent cross-tile FP8 GEMV: mode 0 vs mode 3, M=1,2,4,6,8\n");
+  // ---- wo_b: !NORM, 1 segment, N=5120 K=2048 wk=16 ----
+  {
+    const int N = 5120, K = 2048, WK = 16;
+    uint8_t *W, *S, *xq, *xs;
+    __nv_bfloat16 *y0, *y3;
+    alloc_tiled(N, K, 1001, W, S);
+    CK(cudaMalloc(&xq, (size_t)Mmax * K));
+    CK(cudaMalloc(&xs, (size_t)Mmax * (K / 32)));
+    k_fill_e4m3<<<256, 256, 0, st>>>(xq, (size_t)Mmax * K, 1011);
+    k_fill_scale<<<16, 256, 0, st>>>(xs, (size_t)Mmax * (K / 32), 1012);
+    CK(cudaMalloc(&y0, (size_t)Mmax * N * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&y3, (size_t)Mmax * N * sizeof(__nv_bfloat16)));
+    dsk::GemvCfg cfg{1, 1, WK};
+    cfg.tiled = true;
+    printf("  wo_b (!NORM, 1 seg: N=%d K=%d wk=%d)\n", N, K, WK);
+    for (int M : {1, 2, 4, 6, 8}) {
+      dsk::gemv_fp8_p2_override(0);
+      CK(cudaMemsetAsync(y0, 0xCC, (size_t)M * N * 2, st));
+      dsk::gemv_fp8(xq, xs, M, W, S, N, K, y0, cfg, st);
+      dsk::gemv_fp8_p2_override(3);
+      CK(cudaMemsetAsync(y3, 0xCC, (size_t)M * N * 2, st));
+      dsk::gemv_fp8(xq, xs, M, W, S, N, K, y3, cfg, st);
+      CK(cudaStreamSynchronize(st));
+      cmp_buf(M, "wo_b !NORM", (size_t)M * N * 2, y0, y3);
+    }
+    const double bytes = (double)N * K;
+    const float t0 = bench(0, [&]() { dsk::gemv_fp8(xq, xs, 1, W, S, N, K, y3, cfg, st); });
+    const float t3 = bench(3, [&]() { dsk::gemv_fp8(xq, xs, 1, W, S, N, K, y3, cfg, st); });
+    printf("    timing wo_b M=1: mode0=%.4f ms (%.1f GB/s)  mode3=%.4f ms (%.1f GB/s)\n", t0,
+           bytes / (t0 * 1e6), t3, bytes / (t3 * 1e6));
+    CK(cudaFree(W)); CK(cudaFree(S)); CK(cudaFree(xq)); CK(cudaFree(xs));
+    CK(cudaFree(y0)); CK(cudaFree(y3));
+  }
+
+  // ---- L = p1 - p0 == 1 (K=1024) and == 4 (K=4096), !NORM, N=5120, wk=16: single-step + wr_nxt2 and
+  //      even nch=2 (nxt_in_bb == false) paths, M=1,8 ----
+  for (int K : {1024, 4096}) {
+    const int N = 5120, WK = 16;
+    uint8_t *W, *S, *xq, *xs;
+    __nv_bfloat16 *y0, *y3;
+    alloc_tiled(N, K, 1100 + K, W, S);
+    CK(cudaMalloc(&xq, (size_t)Mmax * K));
+    CK(cudaMalloc(&xs, (size_t)Mmax * (K / 32)));
+    k_fill_e4m3<<<256, 256, 0, st>>>(xq, (size_t)Mmax * K, 1111 + K);
+    k_fill_scale<<<64, 256, 0, st>>>(xs, (size_t)Mmax * (K / 32), 1112 + K);
+    CK(cudaMalloc(&y0, (size_t)Mmax * N * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&y3, (size_t)Mmax * N * sizeof(__nv_bfloat16)));
+    dsk::GemvCfg cfg{1, 1, WK};
+    cfg.tiled = true;
+    printf("  wo_b (!NORM, 1 seg, L=%d: N=%d K=%d wk=%d)\n", K / 1024, N, K, WK);
+    for (int M : {1, 8}) {
+      dsk::gemv_fp8_p2_override(0);
+      CK(cudaMemsetAsync(y0, 0xCC, (size_t)M * N * 2, st));
+      dsk::gemv_fp8(xq, xs, M, W, S, N, K, y0, cfg, st);
+      dsk::gemv_fp8_p2_override(3);
+      CK(cudaMemsetAsync(y3, 0xCC, (size_t)M * N * 2, st));
+      dsk::gemv_fp8(xq, xs, M, W, S, N, K, y3, cfg, st);
+      CK(cudaStreamSynchronize(st));
+      cmp_buf(M, "wo_b L", (size_t)M * N * 2, y0, y3);
+    }
+    CK(cudaFree(W)); CK(cudaFree(S)); CK(cudaFree(xq)); CK(cudaFree(xs));
+    CK(cudaFree(y0)); CK(cudaFree(y3));
+  }
+
+  // ---- wq_b + ix_wqb and wqa + wkv: NORM, 2 segments ----
+  struct NormShape { int N0, N1, K, wk; const char* name; };
+  const NormShape nshapes[2] = {{4096, 128, 1280, 8, "wq_b+ix_wqb"}, {320, 128, 5120, 16, "wqa+wkv"}};
+  for (const NormShape& sh : nshapes) {
+    const int N0 = sh.N0, N1 = sh.N1, K = sh.K;
+    uint8_t *W0, *S0, *W1, *S1;
+    alloc_tiled(N0, K, 2000 + (uint32_t)N0, W0, S0);
+    alloc_tiled(N1, K, 3000 + (uint32_t)N1, W1, S1);
+    __nv_bfloat16 *x, *nw, *y0a, *y0b, *y3a, *y3b, *yo0, *yo3;
+    uint8_t *q0, *q3, *qs0, *qs3;
+    CK(cudaMalloc(&x, (size_t)Mmax * K * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&nw, (size_t)K * sizeof(__nv_bfloat16)));
+    k_fill_bf16<<<64, 256, 0, st>>>(x, (size_t)Mmax * K, 4001);
+    k_fill_bf16<<<8, 256, 0, st>>>(nw, (size_t)K, 4002);
+    CK(cudaMalloc(&y0a, (size_t)Mmax * N0 * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&y0b, (size_t)Mmax * N1 * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&y3a, (size_t)Mmax * N0 * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&y3b, (size_t)Mmax * N1 * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&yo0, (size_t)Mmax * K * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&yo3, (size_t)Mmax * K * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&q0, (size_t)Mmax * K));
+    CK(cudaMalloc(&q3, (size_t)Mmax * K));
+    CK(cudaMalloc(&qs0, (size_t)Mmax * (K / 32)));
+    CK(cudaMalloc(&qs3, (size_t)Mmax * (K / 32)));
+    dsk::GemvCfg cfg{1, 1, sh.wk};
+    cfg.tiled = true;
+    printf("  %s (NORM, 2 segs: N0=%d N1=%d K=%d wk=%d)\n", sh.name, N0, N1, K, sh.wk);
+    for (int M : {1, 2, 4, 6, 8, 9, 16}) {
+      dsk::Fp8Seg sg0[2] = {{W0, S0, y0a, N0}, {W1, S1, y0b, N1}};
+      dsk::Fp8Seg sg3[2] = {{W0, S0, y3a, N0}, {W1, S1, y3b, N1}};
+      dsk::gemv_fp8_p2_override(0);
+      CK(cudaMemsetAsync(y0a, 0xCC, (size_t)M * N0 * 2, st));
+      CK(cudaMemsetAsync(y0b, 0xCC, (size_t)M * N1 * 2, st));
+      CK(cudaMemsetAsync(yo0, 0xCC, (size_t)M * K * 2, st));
+      CK(cudaMemsetAsync(q0, 0xCC, (size_t)M * K, st));
+      CK(cudaMemsetAsync(qs0, 0xCC, (size_t)M * (K / 32), st));
+      dsk::gemv_fp8_norm(x, nw, 1e-6f, M, sg0, 2, K, cfg, st, yo0, q0, qs0);
+      dsk::gemv_fp8_p2_override(3);
+      CK(cudaMemsetAsync(y3a, 0xCC, (size_t)M * N0 * 2, st));
+      CK(cudaMemsetAsync(y3b, 0xCC, (size_t)M * N1 * 2, st));
+      CK(cudaMemsetAsync(yo3, 0xCC, (size_t)M * K * 2, st));
+      CK(cudaMemsetAsync(q3, 0xCC, (size_t)M * K, st));
+      CK(cudaMemsetAsync(qs3, 0xCC, (size_t)M * (K / 32), st));
+      dsk::gemv_fp8_norm(x, nw, 1e-6f, M, sg3, 2, K, cfg, st, yo3, q3, qs3);
+      CK(cudaStreamSynchronize(st));
+      cmp_buf(M, "seg0 out bf16", (size_t)M * N0 * 2, y0a, y3a);
+      cmp_buf(M, "seg1 out bf16", (size_t)M * N1 * 2, y0b, y3b);
+      cmp_buf(M, "y_out normed bf16", (size_t)M * K * 2, yo0, yo3);
+      cmp_buf(M, "q_out fp8", (size_t)M * K, q0, q3);
+      cmp_buf(M, "qs_out scales", (size_t)M * (K / 32), qs0, qs3);
+    }
+    dsk::Fp8Seg sgt[2] = {{W0, S0, y3a, N0}, {W1, S1, y3b, N1}};
+    const double bytes = (double)(N0 + N1) * K;
+    const float t0 = bench(0, [&]() {
+      dsk::gemv_fp8_norm(x, nw, 1e-6f, 1, sgt, 2, K, cfg, st, yo3, q3, qs3);
+    });
+    const float t3 = bench(3, [&]() {
+      dsk::gemv_fp8_norm(x, nw, 1e-6f, 1, sgt, 2, K, cfg, st, yo3, q3, qs3);
+    });
+    printf("    timing %s M=1: mode0=%.4f ms (%.1f GB/s)  mode3=%.4f ms (%.1f GB/s)\n", sh.name, t0,
+           bytes / (t0 * 1e6), t3, bytes / (t3 * 1e6));
+    CK(cudaFree(W0)); CK(cudaFree(S0)); CK(cudaFree(W1)); CK(cudaFree(S1));
+    CK(cudaFree(x)); CK(cudaFree(nw));
+    CK(cudaFree(y0a)); CK(cudaFree(y0b)); CK(cudaFree(y3a)); CK(cudaFree(y3b));
+    CK(cudaFree(yo0)); CK(cudaFree(yo3)); CK(cudaFree(q0)); CK(cudaFree(q3));
+    CK(cudaFree(qs0)); CK(cudaFree(qs3));
+  }
+  dsk::gemv_fp8_p2_override(-1);
+  CK(cudaFree(flush));
+  CK(cudaStreamDestroy(st));
+  return fails;
+}
+
 int main() {
   cudaStream_t st;
   CK(cudaStreamCreate(&st));
+  const int p2_fails = test_gemv_fp8_p2();
   setenv("DSGB10_MOE_DN_M", "8", 1);  // exercise k_moe_down_v2_54 on M = 5..8
   unsetenv("DSGB10_FUSED_MOE_R8");
 
@@ -270,7 +479,7 @@ int main() {
            (int)coded, label, diff, maxabs, ok ? "PASS" : "FAIL");
   };
 
-  int fails = 0;
+  int fails = p2_fails;
   printf("[1] M=1..8: baseline (0,0,0,0) vs optimized (1,1,1,0) [unfused k_moe_up_v2 + down v2]\n");
   for (int M = 1; M <= 8; ++M)
     for (int routed = 0; routed < 2; ++routed)
