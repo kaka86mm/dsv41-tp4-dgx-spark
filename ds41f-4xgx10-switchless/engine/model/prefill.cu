@@ -127,6 +127,20 @@ static bool pf_cublaslt_on() {
   }();
   return v;
 }
+static bool pf_idx_strided_on() {
+  static const bool v = [] {
+    const char* e = std::getenv("DSGB10_PF_IDX_STRIDED");
+    return e && *e && std::atoi(e) != 0;
+  }();
+  return v;
+}
+static int pf_idx_strided_min() {
+  static const int v = [] {
+    const char* e = std::getenv("DSGB10_PF_IDX_STRIDED_MIN");
+    return e && *e ? std::max(0, std::atoi(e)) : 65536;
+  }();
+  return v;
+}
 
 void Model::Impl::prefill_on_drain() {
   if (pf) pf->e_gpu_set = -1;
@@ -260,6 +274,15 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.iqw = dalloc<float>((size_t)Q * kIdxHeads);
   p.topkey = dalloc<uint16_t>((size_t)Q * kIdxTopk);
   p.poolkey = dalloc<uint16_t>((size_t)Q * kPoolBlocks);
+  for (int i = 0; i < 3; ++i) {
+    dsk::IdxSbCache& c = p.idx_sb[i];
+    c = dsk::IdxSbCache{};
+    c.cap_sb = (kstride + 255) / 256;
+    c.sb_c = dalloc<uint16_t>((size_t)c.cap_sb * 128);
+    c.sb_hw = dalloc<uint16_t>((size_t)c.cap_sb * 128);
+    c.sb_rad4 = dalloc<float>((size_t)c.cap_sb * 4);
+    c.sb_meta = dalloc<uint8_t>(dsk::idx_sb_meta_bytes(c.cap_sb));
+  }
   p.moe_ws = dalloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, kExperts));
   if (p.moe_at > 0) {
     const int scols = kDim / p.moe_at;
@@ -690,7 +713,7 @@ void Model::Impl::engram_apply_p(int L, int M, int set, bool allow_dedup) {
   else
     ops::engram_pack(p.e_gath, off_ptr, n, p.e_xq, p.e_xs, st);
   const size_t wb = (size_t)kEngramN * kEngramK, sb = (size_t)kEngramN / 32 * (kEngramK / 32);
-  if (p.use_cublaslt && g.eskv_swz) {
+  if (p.use_cublaslt && gm >= 128 && g.eskv_swz) {
     const size_t e_swz_b = dsk::cublaslt_scale_swz_bytes(kEngramN, kEngramK);
     for (int r = 0; r < kRanks; ++r)
       dsk::gemm_fp8_rm_cublaslt(p.e_xq, p.e_xs, gm, g.ewkv + (size_t)r * wb,
@@ -821,6 +844,20 @@ void Model::Impl::index_p(int L, int a, int M) {
   const int Q = p.rq, r0 = p.r0, n = p.n;
   const int ratio = ratio_of(L), slot = idx_slot(L);
   const bool dp = pf_dp_active(p, L, M);
+  dsk::IdxSbCache* sbc = (L < 20) ? &p.idx_sb[kv_slot(kv_source(L))] : nullptr;
+  if (sbc) {
+    const attn::IndexKeys ikc = kvs[kv_slot(kv_source(L))].keys();
+    const bool bad = sbc->unit != cur_unit || sbc->gen != hist_gen || sbc->ik_k != ikc.k || sbc->ik_sc != ikc.sc ||
+                     sbc->ratio != ratio || sbc->next_a != a || a == 0 || n <= 0;
+    if (bad) sbc->valid_full_sb = 0;
+    sbc->unit = cur_unit;
+    sbc->gen = hist_gen;
+    sbc->ik_k = ikc.k;
+    sbc->ik_sc = ikc.sc;
+    sbc->ratio = ratio;
+    sbc->built_this_call = false;
+  }
+  int sbc_last_pos = -1, sbc_max_n = 0;
   if (n > 0) {
     const dsk::Fp8Seg qs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
     const size_t qoff = dp ? 0 : (size_t)r0 * kQLora;
@@ -843,11 +880,54 @@ void Model::Impl::index_p(int L, int a, int M) {
       const int batch = std::max(1, std::min({n, kIdxMaxBatch, (int)((size_t)kIdxBatch * kstride / ks)}));
       const attn::IndexQ q{p.iqf, p.iqsc, p.iqw};
       attn::index_q_prep(U(p.iq), p.wpf, p.pos + r0, rope_yarn, q, nullptr, n, st);
-      dsk::index_topk_p(q, p.pos + r0, n, ratio, ik, max_scan, batch, p.keys, ks, kIdxTopk, top_dst,
-                        p.topkey, L == 20 ? p.bkeys : nullptr, kPoolBlocks, p.pool, p.poolkey, st, p.idx_gh, p.bkeys);
+      const int M4 = 4 * Q;
+      const size_t part_bytes = (size_t)M4 * kDim * sizeof(bf16);
+      const size_t o_bytes = (size_t)M4 * kQ * sizeof(bf16);
+      const size_t q_pack_bytes = (size_t)Q * dsk::kIdxStridedRowBytes;
+      const size_t topk_bytes = (size_t)Q * kIdxTopk * sizeof(int);
+      const size_t pos_bytes = ((size_t)Q * sizeof(int) + 255) & ~size_t(255);
+      const bool use_strided = pf_idx_strided_on() && dp && !reindex(L) && n == Q && Q >= 64 && (Q % 4 == 0) &&
+                               M == 4 * Q && (a + M) >= pf_idx_strided_min() && p.part && p.o && p.keys &&
+                               part_bytes >= q_pack_bytes + 256 &&
+                               part_bytes >= pos_bytes + topk_bytes + 256 &&
+                               o_bytes >= q_pack_bytes + 256 && o_bytes >= topk_bytes + 256;
+      if (use_strided) {
+        uint8_t* send_q = reinterpret_cast<uint8_t*>(p.part);
+        uint8_t* recv_q = reinterpret_cast<uint8_t*>(p.o);
+        dsk::idx_strided_pack_q(q, p.pos + r0, Q, send_q, st);
+        const comm::A2aSeg qseg{send_q, dsk::kIdxStridedRowBytes, recv_q, dsk::kIdxStridedRowBytes,
+                                dsk::kIdxStridedRowBytes};
+        comm::alltoall_rows(pf_ag_ch(ch), &qseg, 1, Q / 4, st, kRsBlocks);
+        int* pos_strided = reinterpret_cast<int*>(p.part);
+        int* topk_strided = reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(p.part) + pos_bytes);
+        dsk::idx_strided_unpack_q(recv_q, q, pos_strided, Q, st);
+        dsk::index_topk_p(q, pos_strided, Q, ratio, ik, max_scan, batch, p.keys, ks, kIdxTopk, topk_strided,
+                          p.topkey, nullptr, kPoolBlocks, p.pool, p.poolkey, st, p.idx_gh, p.bkeys, sbc);
+        const size_t topk_row_b = (size_t)kIdxTopk * sizeof(int);
+        const comm::A2aSeg tseg{topk_strided, topk_row_b, reinterpret_cast<int*>(p.o), topk_row_b, topk_row_b};
+        comm::alltoall_rows(pf_ag_ch(ch), &tseg, 1, Q / 4, st, kRsBlocks);
+        dsk::idx_strided_unpack_topk(reinterpret_cast<int*>(p.o), Q, kIdxTopk, top_dst, kIdxTopk, st);
+        sbc_last_pos = a + M - 4 + rank;
+        sbc_max_n = max_scan;
+      } else {
+        dsk::index_topk_p(q, p.pos + r0, n, ratio, ik, max_scan, batch, p.keys, ks, kIdxTopk, top_dst,
+                          p.topkey, L == 20 ? p.bkeys : nullptr, kPoolBlocks, p.pool, p.poolkey, st, p.idx_gh, p.bkeys,
+                          sbc);
+        sbc_last_pos = a + r0 + n - 1;
+        sbc_max_n = max_scan;
+      }
     }
   }
   if (!dp) comm::allgather(pf_ag_ch(ch), p.topk_mine, p.topk[slot], (size_t)Q * kIdxTopk * 4, st);
+  if (sbc) {
+    if (n > 0 && sbc->built_this_call && sbc_last_pos >= 0) {
+      const int n_lim = std::min(sbc_max_n, (sbc_last_pos + 1) / ratio);
+      sbc->valid_full_sb = std::max(0, n_lim) / 256;
+    } else {
+      sbc->valid_full_sb = 0;
+    }
+    sbc->next_a = a + M;
+  }
 }
 
 // ---- the window ------------------------------------------------------------------------------------
@@ -932,7 +1012,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const loop::LayerLoRA* ll = active_loop_lora(L);
   const bool use_skip_h4b = pf_skip_h4b_on() && L < 20 && opt.wave_probe == 0 && !ll;
   if (n > 0) {
-    if (p.use_cublaslt && g.sqa_swz && g.skv_swz) {
+    if (p.use_cublaslt && n >= 128 && g.sqa_swz && g.skv_swz) {
       dsk::gemm_fp8_rm_cublaslt(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.wqa, g.sqa_swz,
                                 g.sqa, kQLora, kDim, p.qa + (size_t)r0 * kQLora, st);
       dsk::gemm_fp8_rm_cublaslt(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.wkv, g.skv_swz,
@@ -1044,7 +1124,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
         dsk::gemm_mxf4_k64_p(q4, s4, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
       } else if (qnorm_fuse && !g.wqb_4) {
         attn::q_norm_act_quant(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), p.qq, p.qs, n, st);
-        if (p.use_cublaslt && g.sqb_swz) {
+        if (p.use_cublaslt && n >= 128 && g.sqb_swz) {
           dsk::gemm_fp8_rm_cublaslt(p.qq, p.qs, n, g.wqb, g.sqb_swz, g.sqb, kRanks * kQ, kQLora, p.q, st);
         } else {
           const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
@@ -1053,7 +1133,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       } else {
         attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
         dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
-        if (p.use_cublaslt && g.sqb_swz) {
+        if (p.use_cublaslt && n >= 128 && g.sqb_swz) {
           dsk::gemm_fp8_rm_cublaslt(p.qq, p.qs, n, g.wqb, g.sqb_swz, g.sqb, kRanks * kQ, kQLora, p.q, st);
         } else {
           const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
@@ -1123,7 +1203,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       bf16* attn_sub = use_skip_h4b ? p.mid : p.sub;
       if (g.wob_4) {
         dsk::gemm_mxf4_k64_p(p.oq, p.os, n, g.wob_4, g.sob_4, kDim, kRanks * kOPart, attn_sub, st);
-      } else if (p.use_cublaslt && g.sob_all_swz) {
+      } else if (p.use_cublaslt && n >= 128 && g.sob_all_swz) {
         dsk::gemm_fp8_rm_cublaslt(p.oq, p.os, n, g.wob_all, g.sob_all_swz, g.sob_all, kDim, kRanks * kOPart,
                                   attn_sub, st);
       } else {
@@ -1558,7 +1638,7 @@ void Model::Impl::ffn_p(int L, int M) {
           dsk::gemm_fp8_swiglu_p(p.yq + qoff * kDim, p.ys + qoff * (kDim / 32), ns, g.sh_w1, g.sh_s1, g.sh_w3, g.sh_s3,
                                  kRanks * kInterPart, kDim, p.shq_dp + (size_t)off * (kRanks * kInterPart),
                                  p.shs_dp + (size_t)off * (kRanks * kInterPart / 32), st);
-          if (p.use_cublaslt && g.sh_s2_swz) {
+          if (p.use_cublaslt && ns >= 128 && g.sh_s2_swz) {
             dsk::gemm_fp8_rm_cublaslt(p.shq_dp + (size_t)off * (kRanks * kInterPart),
                                       p.shs_dp + (size_t)off * (kRanks * kInterPart / 32), ns, g.sh_w2, g.sh_s2_swz,
                                       g.sh_s2, kDim, kRanks * kInterPart, p.sh_sub + (size_t)off * kDim, st);
@@ -1571,7 +1651,7 @@ void Model::Impl::ffn_p(int L, int M) {
       } else {
         dsk::gemm_fp8_swiglu_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.sh_w1, g.sh_s1, g.sh_w3,
                                g.sh_s3, kRanks * kInterPart, kDim, p.shq_dp, p.shs_dp, st);
-        if (p.use_cublaslt && g.sh_s2_swz) {
+        if (p.use_cublaslt && n >= 128 && g.sh_s2_swz) {
           dsk::gemm_fp8_rm_cublaslt(p.shq_dp, p.shs_dp, n, g.sh_w2, g.sh_s2_swz, g.sh_s2, kDim, kRanks * kInterPart,
                                     p.sh_sub, st);
         } else {
@@ -2297,7 +2377,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
   const int kmax = max_nc > 0 ? std::min(kIdxTopk, (max_nc + 63) & ~63) : 0;
   const bool need_idx = max_nc > kIdxTopk && idx_src(L);
   if (n > 0) {
-    if (p.use_cublaslt && g.sqa_swz && g.skv_swz) {
+    if (p.use_cublaslt && n >= 128 && g.sqa_swz && g.skv_swz) {
       dsk::gemm_fp8_rm_cublaslt(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.wqa, g.sqa_swz,
                                 g.sqa, kQLora, kDim, p.qa + (size_t)r0 * kQLora, st);
       dsk::gemm_fp8_rm_cublaslt(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, g.wkv, g.skv_swz,
@@ -2343,7 +2423,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
           dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
           ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
         }
-        if (p.use_cublaslt && g.sqb_swz) {
+        if (p.use_cublaslt && n >= 128 && g.sqb_swz) {
           dsk::gemm_fp8_rm_cublaslt(p.qq, p.qs, n, g.wqb, g.sqb_swz, g.sqb, kRanks * kQ, kQLora, p.q, st);
         } else {
           const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
@@ -2363,7 +2443,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
           dsk::gemm_mxf4_k64_p(p.qq, p.qs, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
         } else {
           if (!need_idx) dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
-          if (p.use_cublaslt && g.sqb_swz) {
+          if (p.use_cublaslt && n >= 128 && g.sqb_swz) {
             dsk::gemm_fp8_rm_cublaslt(p.qq, p.qs, n, g.wqb, g.sqb_swz, g.sqb, kRanks * kQ, kQLora, p.q, st);
           } else {
             const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
@@ -2429,7 +2509,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
       }
       if (g.wob_4) {
         dsk::gemm_mxf4_k64_p(p.oq, p.os, n, g.wob_4, g.sob_4, kDim, kRanks * kOPart, p.sub, st);
-      } else if (p.use_cublaslt && g.sob_all_swz) {
+      } else if (p.use_cublaslt && n >= 128 && g.sob_all_swz) {
         dsk::gemm_fp8_rm_cublaslt(p.oq, p.os, n, g.wob_all, g.sob_all_swz, g.sob_all, kDim, kRanks * kOPart, p.sub, st);
       } else {
         const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
@@ -2598,6 +2678,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
   drain();
   dsk::prefill_tune_poll();
   p.e_dedup_valid = false;
+  for (int i = 0; i < 3; ++i) p.idx_sb[i].valid_full_sb = 0;
   const int set = 1 - p.e_last;
   prefill_engram_batch(N, slots, off.data(), lens, tokens, M, set, pos0);
   p.e_last = set;

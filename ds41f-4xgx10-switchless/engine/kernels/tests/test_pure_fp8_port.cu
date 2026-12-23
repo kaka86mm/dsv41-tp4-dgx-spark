@@ -235,6 +235,14 @@ static int bf16_ulp_diff(uint16_t a, uint16_t b) {
   return d < 0 ? -d : d;
 }
 
+static uint16_t f32_to_bf16_rn_host(float f) {
+  uint32_t b;
+  memcpy(&b, &f, sizeof(b));
+  const uint32_t lsb = (b >> 16) & 1u;
+  b += 0x7fffu + lsb;
+  return (uint16_t)(b >> 16);
+}
+
 // ---------------------------------------------------------------------------------------------
 static int test_gemm_fp8(cudaStream_t st) {
   printf("[1] gemm_fp8_p SWZ=0,TILE=0 vs SWZ=1,TILE=9 (0-ULP expected)\n");
@@ -1246,7 +1254,7 @@ static int test_cublaslt_mxfp8_parity(cudaStream_t st) {
   const Shape shapes[5] = {{1280, 5120}, {512, 5120}, {5120, 8192}, {5120, 2304}, {6400, 6144}};
   const int ms_small[] = {1, 7, 16, 17, 127, 128, 256};
   const int ms_big_wqa[] = {1024, 2048, 2049, 2050, 2063, 3791, 4096};
-  const int ms_big[] = {1024, 2048};
+  const int ms_big[] = {1024, 2048, 4096};
   dsk::prefill_pure_fp8_override(0, 0, 0, 0, 0);
 
   for (int si = 0; si < 5; ++si) {
@@ -1301,7 +1309,7 @@ static int test_cublaslt_mxfp8_parity(cudaStream_t st) {
       printf("    N=%4d K=%4d M=%4d: exact=%.3f%% max_ulp=%d max_abs=%.3g bad=%zu %s\n", N, K, M,
              100.0 * rate, max_ulp, max_abs, bad, ok ? "PASS" : "FAIL");
       fails += !ok;
-      if (M == 1024) {
+      if (M == 1024 || M == 4096) {
         auto run_p = [&] {
           dsk::Fp8Seg s2{w_tiled, s_blk, y_ref, N};
           dsk::gemm_fp8_p(xq, xs, M, &s2, 1, K, st);
@@ -1309,8 +1317,8 @@ static int test_cublaslt_mxfp8_parity(cudaStream_t st) {
         auto run_c = [&] { dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y_got, st); };
         const float tp = time_ms_cold(run_p, flush, flush_bytes, st, 3);
         const float tc = time_ms_cold(run_c, flush, flush_bytes, st, 3);
-        printf("      cold-L2 M=1024 N=%4d K=%4d: gemm_fp8_p %.3f ms  cublaslt %.3f ms  %.2fx\n", N, K, tp, tc,
-               tp / (tc > 0.f ? tc : 1e-9f));
+        printf("      cold-L2 M=%4d N=%4d K=%4d: gemm_fp8_p %.3f ms  cublaslt %.3f ms  %.2fx\n", M, N, K, tp,
+               tc, tp / (tc > 0.f ? tc : 1e-9f));
       }
       CK(cudaFree(xq));
       CK(cudaFree(xs));
@@ -1413,6 +1421,143 @@ static int test_cublaslt_mxfp8_parity(cudaStream_t st) {
     CK(cudaFree(xs));
     CK(cudaFree(y_ref));
     CK(cudaFree(y_got));
+  }
+
+  // Truly unaligned N = 130 (scalar fallback): host block-32 UE8M0 reference, 1-ULP gate.
+  {
+    const int M = 5, N = 130, K = 128;
+    const size_t nxq = (size_t)M * K, nxs = (size_t)M * (K / 32), ny = (size_t)M * N;
+    const size_t nw = (size_t)N * K, ns = (size_t)((N + 31) / 32) * (K / 32);
+    uint8_t *w_rm, *s_blk, *xq, *xs;
+    __nv_bfloat16* y_got;
+    CK(cudaMalloc(&w_rm, nw));
+    CK(cudaMalloc(&s_blk, ns));
+    CK(cudaMalloc(&xq, nxq));
+    CK(cudaMalloc(&xs, nxs));
+    CK(cudaMalloc(&y_got, ny * 2));
+    k_fill_e4m3<<<256, 256, 0, st>>>(w_rm, nw, 965);
+    k_fill_scale<<<8, 256, 0, st>>>(s_blk, ns, 966);
+    k_fill_e4m3<<<256, 256, 0, st>>>(xq, nxq, 967);
+    k_fill_scale<<<16, 256, 0, st>>>(xs, nxs, 968);
+    CK(cudaStreamSynchronize(st));
+    dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, nullptr, s_blk, N, K, y_got, st);
+    CK(cudaStreamSynchronize(st));
+    std::vector<uint8_t> hxq(nxq), hxs(nxs), hw(nw), hs(ns);
+    std::vector<uint16_t> hgot(ny);
+    CK(cudaMemcpy(hxq.data(), xq, nxq, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hxs.data(), xs, nxs, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hw.data(), w_rm, nw, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hs.data(), s_blk, ns, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hgot.data(), y_got, ny * 2, cudaMemcpyDeviceToHost));
+    auto e4m3_to_f = [](uint8_t b) -> float {
+      const int s = (b >> 7) & 1, e = (b >> 3) & 0xF, man = b & 0x7;
+      float v;
+      if (e == 0) v = ldexpf((float)man, -9);
+      else if (e == 15 && man == 7) v = NAN;
+      else v = ldexpf(1.0f + (float)man * 0.125f, e - 7);
+      return s ? -v : v;
+    };
+    int max_ulp = 0;
+    size_t bad = 0;
+    const int kb_n = K / 32;
+    for (int m = 0; m < M; ++m) {
+      for (int n = 0; n < N; ++n) {
+        float acc = 0.f;
+        for (int kb = 0; kb < kb_n; ++kb) {
+          float prod = 0.f;
+          for (int j = 0; j < 32; ++j) {
+            const int idx = kb * 32 + j;
+            prod += e4m3_to_f(hxq[(size_t)m * K + idx]) * e4m3_to_f(hw[(size_t)n * K + idx]);
+          }
+          const uint8_t xsb = hxs[(size_t)m * kb_n + kb], wsb = hs[(size_t)(n >> 5) * kb_n + kb];
+          const float sc = ldexpf(1.0f, (int)xsb + (int)wsb - 254);
+          acc += prod * sc;
+        }
+        const uint16_t ref = f32_to_bf16_rn_host(acc);
+        const uint16_t got = hgot[(size_t)m * N + n];
+        const int ulp = bf16_ulp_diff(ref, got);
+        if (ulp > max_ulp) max_ulp = ulp;
+        const float ad = fabsf(bf16_to_f(ref) - bf16_to_f(got));
+        if (ulp > 1 && ad > 1e-2f) ++bad;
+      }
+    }
+    const bool ok = bad == 0;
+    printf("    unaligned fallback N=%d K=%d M=%d: max_ulp=%d bad=%zu %s\n", N, K, M, max_ulp, bad,
+           ok ? "PASS" : "FAIL");
+    fails += !ok;
+    CK(cudaFree(w_rm));
+    CK(cudaFree(s_blk));
+    CK(cudaFree(xq));
+    CK(cudaFree(xs));
+    CK(cudaFree(y_got));
+  }
+
+  // Small-M parity + timing: M < 16 takes the fast row-major fallback (k_gemm_fp8_rm_smallm),
+  // M = 16/17 exercises the cuBLASLt boundary; both compare against gemm_fp8_p within 1 ULP.
+  {
+    struct SmallShape {
+      int N, K;
+      int ms[6];
+      int n_ms;
+    };
+    const SmallShape sshape[2] = {
+        {1280, 5120, {1, 4, 7, 15, 16, 17}, 6},
+        {32768, 1280, {1, 7, 15}, 3},
+    };
+    for (int si = 0; si < 2; ++si) {
+      const int N = sshape[si].N, K = sshape[si].K;
+      const size_t nw = (size_t)N * K, ns = (size_t)(N / 32) * (K / 32);
+      uint8_t *w_tiled, *w_rm, *s_blk, *s_swz;
+      CK(cudaMalloc(&w_tiled, nw));
+      CK(cudaMalloc(&w_rm, nw));
+      CK(cudaMalloc(&s_blk, ns));
+      CK(cudaMalloc(&s_swz, dsk::cublaslt_scale_swz_bytes(N, K)));
+      k_fill_e4m3<<<256, 256, 0, st>>>(w_tiled, nw, 980 + si);
+      k_fill_scale<<<8, 256, 0, st>>>(s_blk, ns, 990 + si);
+      dsk::untile_fp8_l1_to_rm(w_tiled, w_rm, N, K, st);
+      dsk::cublaslt_swizzle_sfb_blk32(s_blk, s_swz, N, K, st);
+      CK(cudaStreamSynchronize(st));
+      for (int mi = 0; mi < sshape[si].n_ms; ++mi) {
+        const int M = sshape[si].ms[mi];
+        const size_t nxq = (size_t)M * K, nxs = (size_t)M * (K / 32), ny = (size_t)M * N;
+        uint8_t *xq, *xs;
+        __nv_bfloat16 *y_ref, *y_got;
+        CK(cudaMalloc(&xq, nxq));
+        CK(cudaMalloc(&xs, nxs));
+        CK(cudaMalloc(&y_ref, ny * 2));
+        CK(cudaMalloc(&y_got, ny * 2));
+        k_fill_e4m3<<<256, 256, 0, st>>>(xq, nxq, 1000 + si * 16 + M);
+        k_fill_scale<<<16, 256, 0, st>>>(xs, nxs, 1010 + si * 16 + M);
+        dsk::Fp8Seg seg{w_tiled, s_blk, y_ref, N};
+        dsk::gemm_fp8_p(xq, xs, M, &seg, 1, K, st);
+        CK(cudaStreamSynchronize(st));
+        dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y_got, st);
+        CK(cudaStreamSynchronize(st));
+        std::vector<uint16_t> href(ny), hgot(ny);
+        CK(cudaMemcpy(href.data(), y_ref, ny * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hgot.data(), y_got, ny * 2, cudaMemcpyDeviceToHost));
+        int max_ulp = 0;
+        size_t exact = 0;
+        for (size_t i = 0; i < ny; ++i) {
+          if (href[i] == hgot[i]) ++exact;
+          max_ulp = std::max(max_ulp, bf16_ulp_diff(href[i], hgot[i]));
+        }
+        const bool ok = max_ulp <= 1;
+        auto run_got = [&] { dsk::gemm_fp8_rm_cublaslt(xq, xs, M, w_rm, s_swz, s_blk, N, K, y_got, st); };
+        const float tms = time_ms_cold(run_got, flush, flush_bytes, st, 5);
+        printf("    small-M N=%5d K=%4d M=%2d: exact=%.3f%% max_ulp=%d %.3f ms %s\n", N, K, M,
+               100.0 * (double)exact / (double)ny, max_ulp, tms, ok ? "PASS" : "FAIL");
+        fails += !ok;
+        CK(cudaFree(xq));
+        CK(cudaFree(xs));
+        CK(cudaFree(y_ref));
+        CK(cudaFree(y_got));
+      }
+      CK(cudaFree(w_tiled));
+      CK(cudaFree(w_rm));
+      CK(cudaFree(s_blk));
+      CK(cudaFree(s_swz));
+    }
   }
 
   // CUDA graph capture: must take the fallback path (no cudaFree(nullptr)/cublasLtCreate during capture).

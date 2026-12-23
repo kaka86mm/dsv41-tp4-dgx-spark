@@ -11,8 +11,11 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -34,6 +37,21 @@ constexpr uint64_t kShardMagic = 0x31344E4531565344ull;
 constexpr uint64_t kDiscard = uint64_t(1) << 63;  // user_data of reads whose data is not wanted:
 constexpr uint64_t kKeepAlive = kDiscard | 1;       //   keeping the SSD awake
 constexpr uint64_t kPad = kDiscard | 2;             //   rounding a batch up to read_batch
+constexpr int kBulkSlots = 256;                     // bulk bounce slab slots per ring
+constexpr uint32_t kBulkMaxSpan = 65536;            // bytes per bulk slot / largest coalesced read
+constexpr int kBulkRingsMax = 6;
+constexpr uint32_t kRowEmpty = 0xffffffffu;
+
+int env_int_clamped(const char* name, int def, int lo, int hi) {
+  const char* e = std::getenv(name);
+  if (!e || !*e) return def;
+  char* end = nullptr;
+  const long v = std::strtol(e, &end, 10);
+  if (end == e || *end != '\0') return def;
+  if (v < long(lo)) return lo;
+  if (v > long(hi)) return hi;
+  return int(v);
+}
 
 inline uint64_t key_of(int layer, uint32_t row) { return (uint64_t(layer) << 32) | row; }
 inline uint64_t now_ns() {
@@ -84,6 +102,9 @@ struct Store::Impl {
   } src[kLayers];
   std::vector<int> fds;
   bool two_part = false;
+  int n_rings = 1;  // effective ring count; 1 disables the bulk sorted+coalesced path
+  int coal_gap = 4096;
+  int bulk_min_pos = 1024;
 
   std::unique_ptr<Uring> ring;
   int qd = 0;
@@ -187,6 +208,52 @@ struct Store::Impl {
   std::atomic<uint64_t> st_requests{0}, st_lookups{0}, st_hits{0}, st_joined{0}, st_reads{0}, st_bytes{0},
       st_evictions{0}, st_pads{0}, st_pf_sub{0}, st_pf_hits{0}, st_pf_dedup{0}, st_pf_issued{0};
 
+  struct BulkMiss {
+    uint32_t row = 0;
+    uint64_t file_off = 0;
+    uint32_t first_waiter = kNone;
+  };
+  struct BulkWaiter {
+    uint8_t* dest = nullptr;
+    uint32_t next = kNone;
+  };
+  struct BulkSpan {
+    int file = -1;
+    uint64_t file_off = 0;
+    uint32_t read_len = 0;
+    uint32_t need_bytes = 0;
+    uint32_t miss_lo = 0, miss_hi = 0;
+  };
+  struct BulkRing {
+    std::unique_ptr<Uring> ring;
+    uint8_t* slab = nullptr;
+    size_t slab_bytes = 0;
+    std::thread thread;
+    std::atomic<uint32_t> futex{0};
+    std::atomic<uint32_t> work_gen{0};
+    std::atomic<uint32_t> done_gen{0};
+    std::atomic<uint32_t> done_futex{0};
+    std::atomic<bool> stop{false};
+    const std::vector<BulkSpan>* job_spans = nullptr;
+    const std::vector<BulkMiss>* job_misses = nullptr;
+    const std::vector<BulkWaiter>* job_waiters = nullptr;
+    size_t job_lo = 0, job_hi = 0;
+
+    ~BulkRing() {
+      if (slab) munmap(slab, slab_bytes);
+    }
+    void execute_range(const std::vector<BulkSpan>& spans, const std::vector<BulkMiss>& misses,
+                       const std::vector<BulkWaiter>& waiters, size_t span_lo, size_t span_hi);
+  };
+  BulkRing bulk_rings[kBulkRingsMax];
+  uint32_t bulk_job_gen = 0;
+  std::vector<uint32_t> bulk_dedup_keys, bulk_dedup_vals, bulk_dedup_touched;
+  size_t bulk_dedup_mask = 0;
+  std::vector<BulkMiss> bulk_misses, bulk_misses_tmp;
+  std::vector<uint32_t> bulk_hist;
+  std::vector<BulkWaiter> bulk_waiters;
+  std::vector<BulkSpan> bulk_spans;
+
   Impl(const StoreConfig& c, const HashMap& m) : cfg(c), sp(Split::of(m)) {
     for (int l = 0; l < kLayers; l++) table_rows[l] = m.num_embeddings[l];
     if (cfg.rank < -1 || cfg.rank >= kWorld) die("engram: bad rank %d", cfg.rank);
@@ -210,6 +277,11 @@ struct Store::Impl {
     for (size_t i = max_wait; i-- > 0;) free_waiters.push_back(uint32_t(i));
     pf_q.resize(kPfQ);
     cache.init(cfg.cache_bytes);
+    const int want_rings = env_int_clamped("DSGB10_ENGRAM_RINGS", 4, 1, kBulkRingsMax);
+    coal_gap = env_int_clamped("DSGB10_ENGRAM_COAL_GAP", 4096, 0, 65536);
+    bulk_min_pos = env_int_clamped("DSGB10_ENGRAM_BULK_MIN", 1024, 0, 1 << 30);
+    n_rings = 1;
+    if (!two_part && want_rings > 1) init_bulk_rings(want_rings);
     worker = std::thread([this] { run(); });
   }
 
@@ -217,6 +289,15 @@ struct Store::Impl {
     stop.store(true, std::memory_order_seq_cst);
     wake();
     worker.join();
+    stop_bulk_helpers();
+    for (BulkRing& br : bulk_rings) {
+      if (br.slab) {
+        munmap(br.slab, br.slab_bytes);
+        br.slab = nullptr;
+        br.slab_bytes = 0;
+      }
+      br.ring.reset();
+    }
     if (bounce) munmap(bounce, bounce_bytes);
     for (int fd : fds) close(fd);
   }
@@ -673,6 +754,326 @@ struct Store::Impl {
     retire();
   }
 
+  // ---- bulk multi-ring sorted + gap-coalesced path ----
+  void init_bulk_rings(int want) {
+    int created = 0;
+    const size_t slab_bytes = size_t(kBulkSlots) * kBulkMaxSpan;
+    for (int i = 0; i < want; ++i) {
+      std::unique_ptr<Uring> u = Uring::create_optional(512);
+      if (!u) break;
+      u->register_files(fds.data(), unsigned(fds.size()));
+      uint8_t* slab = static_cast<uint8_t*>(big_alloc(slab_bytes));
+      std::memset(slab, 0, slab_bytes);
+      iovec iov{slab, slab_bytes};
+      u->register_buffers(&iov, 1);
+      BulkRing& br = bulk_rings[i];
+      br.ring = std::move(u);
+      br.slab = slab;
+      br.slab_bytes = slab_bytes;
+      br.futex.store(0, std::memory_order_relaxed);
+      br.work_gen.store(0, std::memory_order_relaxed);
+      br.done_gen.store(0, std::memory_order_relaxed);
+      br.done_futex.store(0, std::memory_order_relaxed);
+      br.stop.store(false, std::memory_order_relaxed);
+      created = i + 1;
+    }
+    if (created <= 1) {
+      for (int i = 0; i < created; ++i) {
+        if (bulk_rings[i].slab) {
+          munmap(bulk_rings[i].slab, bulk_rings[i].slab_bytes);
+          bulk_rings[i].slab = nullptr;
+          bulk_rings[i].slab_bytes = 0;
+        }
+        bulk_rings[i].ring.reset();
+      }
+      n_rings = 1;
+      return;
+    }
+    n_rings = created;
+    bulk_hist.assign(65536, 0);
+    for (int i = 1; i < n_rings; ++i)
+      bulk_rings[i].thread = std::thread([this, i] { bulk_helper_loop(i); });
+  }
+
+  void bulk_helper_loop(int idx) {
+    BulkRing& br = bulk_rings[idx];
+    uint32_t seen = 0;
+    for (;;) {
+      uint32_t g;
+      while ((g = br.work_gen.load(std::memory_order_acquire)) == seen) {
+        if (br.stop.load(std::memory_order_acquire)) return;
+        const uint32_t v = br.futex.load(std::memory_order_seq_cst);
+        if (br.work_gen.load(std::memory_order_acquire) != seen) continue;
+        if (br.stop.load(std::memory_order_acquire)) return;
+        syscall(SYS_futex, &br.futex, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+      }
+      seen = g;
+      br.execute_range(*br.job_spans, *br.job_misses, *br.job_waiters, br.job_lo, br.job_hi);
+      br.done_gen.store(seen, std::memory_order_release);
+      br.done_futex.fetch_add(1, std::memory_order_seq_cst);
+      syscall(SYS_futex, &br.done_futex, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+  }
+
+  void wait_bulk_done(int idx, uint32_t gen) {
+    BulkRing& br = bulk_rings[idx];
+    for (int spin = 0; spin < 10000; ++spin) {
+      if (br.done_gen.load(std::memory_order_acquire) == gen) return;
+    }
+    for (;;) {
+      if (br.done_gen.load(std::memory_order_acquire) == gen) return;
+      const uint32_t v = br.done_futex.load(std::memory_order_seq_cst);
+      if (br.done_gen.load(std::memory_order_acquire) == gen) return;
+      syscall(SYS_futex, &br.done_futex, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+    }
+  }
+
+  void stop_bulk_helpers() {
+    for (int i = 1; i < n_rings; ++i) {
+      BulkRing& br = bulk_rings[i];
+      br.stop.store(true, std::memory_order_release);
+      br.futex.fetch_add(1, std::memory_order_seq_cst);
+      syscall(SYS_futex, &br.futex, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+    for (int i = 1; i < n_rings; ++i) {
+      if (bulk_rings[i].thread.joinable()) bulk_rings[i].thread.join();
+    }
+  }
+
+  void bulk_dedup_reset(size_t min_entries) {
+    for (uint32_t s : bulk_dedup_touched) bulk_dedup_keys[s] = kRowEmpty;
+    bulk_dedup_touched.clear();
+    if (!bulk_dedup_keys.empty() && bulk_dedup_keys.size() >= min_entries) return;
+    size_t n = 1024;
+    while (n < min_entries) n <<= 1;
+    bulk_dedup_keys.assign(n, kRowEmpty);
+    bulk_dedup_vals.assign(n, 0);
+    bulk_dedup_mask = n - 1;
+  }
+
+  void bulk_dedup_rehash(size_t n) {
+    bulk_dedup_keys.assign(n, kRowEmpty);
+    bulk_dedup_vals.assign(n, 0);
+    bulk_dedup_mask = n - 1;
+    bulk_dedup_touched.clear();
+    for (size_t i = 0; i < bulk_misses.size(); ++i) {
+      const uint32_t row = bulk_misses[i].row;
+      size_t h = mix64(row) & bulk_dedup_mask;
+      while (bulk_dedup_keys[h] != kRowEmpty) h = (h + 1) & bulk_dedup_mask;
+      bulk_dedup_keys[h] = row;
+      bulk_dedup_vals[h] = uint32_t(i);
+      bulk_dedup_touched.push_back(uint32_t(h));
+    }
+  }
+
+  // Two-pass 16-bit LSD radix sort of bulk_misses by row (same layer, so also by file_off).
+  void sort_bulk_misses() {
+    const size_t n = bulk_misses.size();
+    if (n <= 1) return;
+    if (bulk_misses_tmp.size() < n) bulk_misses_tmp.resize(n);
+    if (bulk_hist.size() < 65536) bulk_hist.assign(65536, 0);
+    uint32_t* hist = bulk_hist.data();
+    std::memset(hist, 0, 65536 * sizeof(uint32_t));
+    for (size_t i = 0; i < n; ++i) hist[bulk_misses[i].row & 0xffffu]++;
+    uint32_t sum = 0;
+    for (size_t i = 0; i < 65536; ++i) {
+      const uint32_t c = hist[i];
+      hist[i] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const BulkMiss& m = bulk_misses[i];
+      bulk_misses_tmp[hist[m.row & 0xffffu]++] = m;
+    }
+    std::memset(hist, 0, 65536 * sizeof(uint32_t));
+    for (size_t i = 0; i < n; ++i) hist[bulk_misses_tmp[i].row >> 16]++;
+    sum = 0;
+    for (size_t i = 0; i < 65536; ++i) {
+      const uint32_t c = hist[i];
+      hist[i] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const BulkMiss& m = bulk_misses_tmp[i];
+      bulk_misses[hist[m.row >> 16]++] = m;
+    }
+  }
+
+  void run_bulk_request(Active& a) {
+    // Discard unissued low-priority prefetch misses so they never head-of-line block demand prefill.
+    while (pf_pend_head != kNone) {
+      const uint32_t mi = pf_pend_head;
+      unlink_pf_pend(mi);
+      inflight.erase(misses[mi].key, [this](uint32_t i) { return misses[i].key; });
+      misses[mi].key = kNoKey;
+      free_misses.push_back(mi);
+    }
+    // Drain any single-ring in-flight / demand work so cache and inflight hold no pending reads.
+    while (n_inflight_reads > 0 || !retry_q.empty() || pend_head != kNone) {
+      bool progress = reap();
+      if (issue_retries()) progress = true;
+      if (issue()) progress = true;
+      if (ring->sq_pending()) {
+        ring->submit(n_inflight_reads ? 1 : 0);
+        progress = true;
+      } else if (n_inflight_reads > 0) {
+        ring->submit(1);
+        progress = true;
+      }
+      if (reap()) progress = true;
+      if (!progress) {
+        ring->poll();
+        if (!reap()) sched_yield();
+      }
+    }
+
+    const Request& r = a.r;
+    const int layer = r.layer;
+    const Src& sr = src[layer];
+    bulk_misses.clear();
+    bulk_waiters.clear();
+    bulk_spans.clear();
+    const size_t expected_cells = size_t(r.n_pos) * kCols;
+    bulk_dedup_reset(expected_cells * 2);
+    uint64_t lookups = 0, hits = 0, joined = 0;
+
+    for (a.p = 0; a.p < r.n_pos; ++a.p) {
+      const uint32_t* ids = r.ids + (size_t(a.p) * kLayers + layer) * kCols;
+      for (a.c = 0; a.c < kCols; ++a.c) {
+        const uint32_t row = ids[a.c];
+        uint8_t* dest;
+        if (cfg.rank >= 0) {
+          if (sp.owner(layer, row) != cfg.rank) continue;
+          if (r.bucket_q > 0) {
+            int d = a.p / r.bucket_q;
+            if (d >= kWorld) d = kWorld - 1;
+            if (size_t(a.k_d[d] + 1) * kRowBytes > r.bucket_stride)
+              die("engram: bucket %d overflow (%u rows > stride %zu)", d, a.k_d[d] + 1, r.bucket_stride);
+            dest = r.out + size_t(d) * r.bucket_stride + size_t(a.k_d[d]) * kRowBytes;
+          } else {
+            dest = r.out + size_t(a.k) * kRowBytes;
+          }
+        } else {
+          dest = r.out + (size_t(a.p) * kCols + a.c) * kRowBytes;
+        }
+        const uint64_t key = key_of(layer, row);
+        if (const uint8_t* hit = cache.find(key)) {
+          std::memcpy(dest, hit, kRowBytes);
+          ++hits;
+        } else {
+          if (bulk_misses.size() * 2 >= bulk_dedup_keys.size()) {
+            const size_t n = bulk_dedup_keys.empty() ? 1024 : bulk_dedup_keys.size() * 2;
+            bulk_dedup_rehash(n);
+          }
+          size_t h = mix64(row) & bulk_dedup_mask;
+          for (;;) {
+            const uint32_t k = bulk_dedup_keys[h];
+            if (k == kRowEmpty) {
+              if (row < sr.lo || row >= sr.hi)
+                die("engram: row %u out of source range %llu .. %llu", row, (unsigned long long)sr.lo,
+                    (unsigned long long)sr.hi);
+              const uint32_t mi = uint32_t(bulk_misses.size());
+              const uint64_t file_off = sr.base + (uint64_t(row) - sr.lo) * kRowBytes;
+              const uint32_t wi = uint32_t(bulk_waiters.size());
+              bulk_waiters.push_back(BulkWaiter{dest, kNone});
+              bulk_misses.push_back(BulkMiss{row, file_off, wi});
+              bulk_dedup_keys[h] = row;
+              bulk_dedup_vals[h] = mi;
+              bulk_dedup_touched.push_back(uint32_t(h));
+              break;
+            }
+            if (k == row) {
+              const uint32_t mi = bulk_dedup_vals[h];
+              const uint32_t wi = uint32_t(bulk_waiters.size());
+              bulk_waiters.push_back(BulkWaiter{dest, bulk_misses[mi].first_waiter});
+              bulk_misses[mi].first_waiter = wi;
+              ++joined;
+              break;
+            }
+            h = (h + 1) & bulk_dedup_mask;
+          }
+        }
+        ++lookups;
+        if (cfg.rank >= 0 && r.bucket_q > 0) {
+          int d = a.p / r.bucket_q;
+          if (d >= kWorld) d = kWorld - 1;
+          ++a.k_d[d];
+        }
+        ++a.k;
+      }
+    }
+
+    if (bulk_misses.empty()) {
+      st_lookups.fetch_add(lookups, std::memory_order_relaxed);
+      st_hits.fetch_add(hits, std::memory_order_relaxed);
+      st_joined.fetch_add(joined, std::memory_order_relaxed);
+      a.scanned = true;
+      complete(a);
+      ++q_scan;
+      retire();
+      return;
+    }
+
+    sort_bulk_misses();
+    const uint64_t gap = uint64_t(coal_gap);
+    const size_t nm = bulk_misses.size();
+    size_t i = 0;
+    while (i < nm) {
+      const uint64_t cur_a = bulk_misses[i].file_off & ~uint64_t(511);
+      uint64_t cur_e = (bulk_misses[i].file_off + kRowBytes + 511ull) & ~uint64_t(511);
+      size_t j = i + 1;
+      while (j < nm) {
+        const uint64_t off = bulk_misses[j].file_off;
+        const uint64_t a1 = off & ~uint64_t(511);
+        const uint64_t e1 = (off + kRowBytes + 511ull) & ~uint64_t(511);
+        if (a1 > cur_e + gap || (e1 - cur_a) > uint64_t(kBulkMaxSpan)) break;
+        if (e1 > cur_e) cur_e = e1;
+        ++j;
+      }
+      const uint64_t need = bulk_misses[j - 1].file_off + kRowBytes - cur_a;
+      bulk_spans.push_back(BulkSpan{sr.file, cur_a, uint32_t(cur_e - cur_a), uint32_t(need), uint32_t(i), uint32_t(j)});
+      i = j;
+    }
+
+    const int active = std::min<int>(n_rings, std::max<int>(1, int(bulk_spans.size() / 32)));
+    const uint32_t gen = ++bulk_job_gen;
+    for (int ri = 1; ri < active; ++ri) {
+      const size_t lo = (bulk_spans.size() * size_t(ri)) / size_t(active);
+      const size_t hi = (bulk_spans.size() * size_t(ri + 1)) / size_t(active);
+      BulkRing& br = bulk_rings[ri];
+      br.job_spans = &bulk_spans;
+      br.job_misses = &bulk_misses;
+      br.job_waiters = &bulk_waiters;
+      br.job_lo = lo;
+      br.job_hi = hi;
+      br.work_gen.store(gen, std::memory_order_release);
+      br.futex.fetch_add(1, std::memory_order_seq_cst);
+      syscall(SYS_futex, &br.futex, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+    const size_t hi0 = (bulk_spans.size() * size_t(1)) / size_t(active);
+    bulk_rings[0].execute_range(bulk_spans, bulk_misses, bulk_waiters, 0, hi0);
+    for (int ri = 1; ri < active; ++ri) wait_bulk_done(ri, gen);
+
+    uint64_t evictions = 0;
+    for (const BulkMiss& m : bulk_misses) {
+      const uint8_t* rec = bulk_waiters[m.first_waiter].dest;
+      if (cache.insert(key_of(layer, m.row), rec)) ++evictions;
+    }
+    uint64_t total_read_bytes = 0;
+    for (const BulkSpan& s : bulk_spans) total_read_bytes += s.read_len;
+    st_lookups.fetch_add(lookups, std::memory_order_relaxed);
+    st_hits.fetch_add(hits, std::memory_order_relaxed);
+    st_joined.fetch_add(joined, std::memory_order_relaxed);
+    st_reads.fetch_add(bulk_spans.size(), std::memory_order_relaxed);
+    st_bytes.fetch_add(total_read_bytes, std::memory_order_relaxed);
+    st_evictions.fetch_add(evictions, std::memory_order_relaxed);
+    last_io = now_ns();
+    a.scanned = true;
+    complete(a);
+    ++q_scan;
+    retire();
+  }
+
   void run() {
     if (cfg.cpu >= 0) {
       cpu_set_t set;
@@ -687,7 +1088,16 @@ struct Store::Impl {
     for (;;) {
       bool did = false;
       if (reap()) did = true;
-      if (pend_cnt < uint32_t(qd)) did |= scan();
+      bool bulk_ran = false;
+      if (!two_part && n_rings > 1 && q_scan != q_tail.load(std::memory_order_acquire)) {
+        Active& a = q[q_scan % kQ];
+        if (a.r.n_pos >= bulk_min_pos && a.p == 0 && a.c == 0 && !a.scanned) {
+          run_bulk_request(a);
+          did = true;
+          bulk_ran = true;
+        }
+      }
+      if (!bulk_ran && pend_cnt < uint32_t(qd)) did |= scan();
       const bool retried = issue_retries();
       const bool issued = issue();
       if (issued || retried) did = true;
@@ -747,6 +1157,108 @@ struct Store::Impl {
 };
 
 Store::Store(const StoreConfig& cfg, const HashMap& map) : impl_(std::make_unique<Impl>(cfg, map)) {}
+void Store::Impl::BulkRing::execute_range(const std::vector<BulkSpan>& spans, const std::vector<BulkMiss>& misses,
+                                          const std::vector<BulkWaiter>& waiters, size_t span_lo, size_t span_hi) {
+  if (span_lo >= span_hi) return;
+  uint32_t free_slots[kBulkSlots];
+  int n_free = 0;
+  for (int i = kBulkSlots - 1; i >= 0; --i) free_slots[n_free++] = uint32_t(i);
+  uint32_t slot_span[kBulkSlots];
+  uint8_t slot_retries[kBulkSlots];
+  std::vector<uint32_t> retry_q;
+  retry_q.reserve(kBulkSlots);
+  size_t next_span = span_lo;
+  uint32_t in_flight = 0;
+
+  auto issue_all = [&]() -> bool {
+    bool did = false;
+    while (!retry_q.empty() && ring->sq_free() >= 1) {
+      const uint32_t si = retry_q.back();
+      retry_q.pop_back();
+      const BulkSpan& sp = spans[slot_span[si]];
+      io_uring_sqe* q = ring->sqe();
+      if (!q) {
+        retry_q.push_back(si);
+        break;
+      }
+      ring->prep_read_fixed(q, sp.file, slab + size_t(si) * kBulkMaxSpan, sp.read_len, sp.file_off, 0, uint64_t(si));
+      ++in_flight;
+      did = true;
+    }
+    while (n_free > 0 && next_span < span_hi && ring->sq_free() >= 1) {
+      const uint32_t si = free_slots[--n_free];
+      const uint32_t sidx = uint32_t(next_span++);
+      slot_span[si] = sidx;
+      slot_retries[si] = 0;
+      const BulkSpan& sp = spans[sidx];
+      io_uring_sqe* q = ring->sqe();
+      if (!q) {
+        ++n_free;
+        --next_span;
+        break;
+      }
+      ring->prep_read_fixed(q, sp.file, slab + size_t(si) * kBulkMaxSpan, sp.read_len, sp.file_off, 0, uint64_t(si));
+      ++in_flight;
+      did = true;
+    }
+    return did;
+  };
+
+  while (next_span < span_hi || in_flight > 0 || !retry_q.empty()) {
+    bool did = issue_all();
+    if (ring->sq_pending()) {
+      if (ring->submit(0) > 0) did = true;
+    }
+    const unsigned n = ring->cq_ready();
+    if (n) {
+      for (unsigned i = 0; i < n; ++i) {
+        const io_uring_cqe& c = ring->cqe(i);
+        const uint32_t si = uint32_t(c.user_data);
+        const BulkSpan& sp = spans[slot_span[si]];
+        if (c.res < 0) {
+          const int err = -c.res;
+          if (err == EINTR || err == EAGAIN) {
+            if (++slot_retries[si] > kMaxReadRetries)
+              die("engram: bulk read failed after %u retries: %s", unsigned(slot_retries[si]) - 1, strerror(err));
+            retry_q.push_back(si);
+            --in_flight;
+            continue;
+          }
+          die("engram: bulk read returned %d, needed %u", c.res, unsigned(sp.need_bytes));
+        }
+        if (c.res == 0) die("engram: bulk read returned 0, needed %u", unsigned(sp.need_bytes));
+        if (c.res < int(sp.need_bytes)) {
+          if (++slot_retries[si] > kMaxReadRetries)
+            die("engram: bulk short read returned %d, needed %u after %u retries", c.res, unsigned(sp.need_bytes),
+                unsigned(slot_retries[si]) - 1);
+          retry_q.push_back(si);
+          --in_flight;
+          continue;
+        }
+        const uint8_t* slot_buf = slab + size_t(si) * kBulkMaxSpan;
+        for (uint32_t mi = sp.miss_lo; mi < sp.miss_hi; ++mi) {
+          const BulkMiss& m = misses[mi];
+          const uint8_t* rec = slot_buf + size_t(m.file_off - sp.file_off);
+          for (uint32_t wi = m.first_waiter; wi != kNone; wi = waiters[wi].next)
+            std::memcpy(waiters[wi].dest, rec, kRowBytes);
+        }
+        --in_flight;
+        free_slots[n_free++] = si;
+      }
+      ring->cq_advance(n);
+      did = true;
+    }
+    if (did) continue;
+    if (in_flight > 0) {
+      ring->submit(1);
+      if (!ring->cq_ready()) ring->poll();
+      continue;
+    }
+    if (retry_q.empty() && next_span >= span_hi) break;
+    sched_yield();
+  }
+}
+
 Store::~Store() = default;
 void Store::submit(const Request& r) { impl_->submit(r); }
 void Store::prefetch(int layer, const uint32_t* ids, int n_pos) { impl_->prefetch(layer, ids, n_pos); }
@@ -756,12 +1268,13 @@ const Split& Store::split() const { return impl_->sp; }
 std::string Store::debug_str() const {
   char buf[384];
   std::snprintf(buf, sizeof(buf),
-                "engram: q=%u/%u/%u pf_q=%u/%u inflight=%u pend=%u pf_pend=%u pf_prom=%u free_slots=%zu free_miss=%zu sleep=%d",
+                "engram: q=%u/%u/%u pf_q=%u/%u inflight=%u pend=%u pf_pend=%u pf_prom=%u free_slots=%zu free_miss=%zu sleep=%d rings=%d gap=%u",
                 impl_->q_head.load(std::memory_order_relaxed), impl_->q_scan,
                 impl_->q_tail.load(std::memory_order_relaxed),
                 impl_->pf_head.load(std::memory_order_relaxed), impl_->pf_tail.load(std::memory_order_relaxed),
                 impl_->n_inflight_reads, impl_->pend_cnt, impl_->pf_pend_cnt, impl_->pf_promoted,
-                impl_->free_slots.size(), impl_->free_misses.size(), impl_->sleeping.load(std::memory_order_relaxed) ? 1 : 0);
+                impl_->free_slots.size(), impl_->free_misses.size(), impl_->sleeping.load(std::memory_order_relaxed) ? 1 : 0,
+                impl_->n_rings, unsigned(impl_->coal_gap));
   return std::string(buf);
 }
 
