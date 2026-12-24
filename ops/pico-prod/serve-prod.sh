@@ -62,6 +62,17 @@ if [ -n "$GLP_FILE" ] && [ "$GLP_FILE" != "none" ] && [ -f "$GLP_FILE" ]; then
   GLP_FRONT_ARG="--glp-model-name ${GLP_MODEL_NAME}"
 fi
 
+# Optional vision encoder sidecar (docs/vision.md): auto-detect 127.0.0.1:18950, set HOST:PORT, or "none" to disable.
+VISION_ADDR="${DSGB10_VISION_ADDR:-auto}"
+VISION_FRONT_ARG=""
+if [ "$VISION_ADDR" = "auto" ]; then
+  if command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE '(127\.0\.0\.1|0\.0\.0\.0|\*):18950([[:space:]]|$)'; then
+    VISION_FRONT_ARG="--vision-addr 127.0.0.1:18950"
+  fi
+elif [ -n "$VISION_ADDR" ] && [ "$VISION_ADDR" != "none" ]; then
+  VISION_FRONT_ARG="--vision-addr ${VISION_ADDR}"
+fi
+
 if [ -z "${CF_MLP_FILE:-}" ]; then
   if [ -f "$HOME/dsgb10/cfmlp_1214_w1g.bin" ]; then
     CF_MLP_FILE="$HOME/dsgb10/cfmlp_1214_w1g.bin"
@@ -166,7 +177,7 @@ esac
 
 export DSGB10_ENGINE_ARGS="${DSGB10_ENGINE_ARGS}${EXTRA_ENGINE_ARGS:+ ${EXTRA_ENGINE_ARGS}}"
 
-export DSGB10_FRONT_ARGS="--tokenizer ${CKPT}/tokenizer.json --encoding ${DSGB10_ENCODING} --max-tokens ${MAX_TOKENS} --default-max-tokens ${DEFAULT_MAX_TOKENS} --model-name ${MODEL_NAME} ${GLP_FRONT_ARG} --max-body-mb 32 --table-days 14 --prediction --thinking"
+export DSGB10_FRONT_ARGS="--tokenizer ${CKPT}/tokenizer.json --encoding ${DSGB10_ENCODING} --max-tokens ${MAX_TOKENS} --default-max-tokens ${DEFAULT_MAX_TOKENS} --model-name ${MODEL_NAME} ${GLP_FRONT_ARG} ${VISION_FRONT_ARG} --max-body-mb 64 --table-days 14 --prediction --thinking"
 
 if [ $# -gt 0 ]; then
   exec "${ENGINE_DIR}/server/service.sh" "$@"
