@@ -133,7 +133,9 @@ struct DoneHeader {
   uint64_t prefill_us;         // prefill start -> first token
   uint64_t decode_us;          // first token -> DONE
   uint32_t error_len;
-  uint32_t reserved;
+  // On kCancelled mid-prefill with preserved prefix state: valid positions [0, prefilled_tokens) are held
+  // by the session; 0 otherwise (wire-compatible with old engines that send 0).
+  uint32_t prefilled_tokens;
 };
 
 static_assert(sizeof(FrameHeader) == 8);

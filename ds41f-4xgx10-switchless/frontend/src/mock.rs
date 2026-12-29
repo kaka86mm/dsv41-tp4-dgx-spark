@@ -152,6 +152,7 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
         queue_us: 0,
         prefill_us: 0,
         decode_us: 0,
+        prefilled_tokens: 0,
         error: String::new(),
     };
     if s.prompt.is_empty() || s.prompt.len() >= cfg.max_context as usize || s.max_new_tokens == 0 || s.session_id == 0 {

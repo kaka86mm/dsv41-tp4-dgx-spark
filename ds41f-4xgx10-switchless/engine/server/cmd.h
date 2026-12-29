@@ -100,6 +100,7 @@ struct Cmd {
   int32_t n_stop = 0;   // kCmdDecode: ids that end the loop
   int32_t stop[kMaxStop] = {};
   int32_t ahead = 1;       // kCmdDecode: queue the next step before the current one ends (0: diagnostics)
+  int32_t max_steps = 0;   // >0: bounded decode burst (all ranks stop with kEndPause after max_steps steps)
   int32_t n = 0;           // kCmdTokens; kCmdBatch: the entries
   int32_t next = 0;        // kCmdPrefill: rows of the chunk after this one (its Engram lookups start now)
   int32_t handle = -1;     // the session whose window snapshots are taken
@@ -179,6 +180,7 @@ struct DecodeEnd {
   int gate_n = 0;
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) at the end: the next slice's start
   int copy_steps = 0, copy_rows = 0, copy_acc = 0;  // copy drafts: steps with them, their drafts, the accepted ones
+  int steps = 0;  // decode steps executed in this loop call (used by copy_loop for max_steps budgeting)
   void gate(float t) {
     gate_min = gate_n ? std::min(gate_min, t) : t, gate_max = gate_n ? std::max(gate_max, t) : t;
     gate_sum += t, ++gate_n;

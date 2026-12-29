@@ -24,7 +24,7 @@ use axum::Router;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -344,6 +344,8 @@ pub struct App {
     pub(crate) created_at: u64,
     /// The last engine connection epoch whose stale image sessions have been cleared.
     last_engine_epoch: AtomicU64,
+    /// Minimum prefilled prompt tokens for a cancelled request to keep its prefix snapshot.
+    cancel_keep_min_tok: AtomicUsize,
 }
 
 impl App {
@@ -366,7 +368,22 @@ impl App {
             counter: AtomicU64::new(0),
             created_at,
             last_engine_epoch: AtomicU64::new(0),
+            cancel_keep_min_tok: AtomicUsize::new(
+                std::env::var("DSGB10_CANCEL_KEEP_MIN_TOK")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(16384),
+            ),
         })
+    }
+
+    pub(crate) fn cancel_keep_min_tok(&self) -> usize {
+        self.cancel_keep_min_tok.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cancel_keep_min_tok(&self, n: usize) {
+        self.cancel_keep_min_tok.store(n, Ordering::Relaxed);
     }
 
     /// After an engine restart (a new HELLO handshake epoch), rank 0's image sessions are gone:
@@ -1736,6 +1753,8 @@ pub(crate) struct Gen {
     lp_passed_bytes: usize,
     /// vision: rows held for this request's images; freed on the first engine token (prefill done).
     rows_held: Option<crate::vision::RowsHeld>,
+    /// Engine connection epoch at submit time: a reaper must not commit into a restarted engine.
+    submit_epoch: u64,
 }
 
 impl Gen {
@@ -1915,7 +1934,54 @@ impl Gen {
                             _ => 0,
                         }
                     };
-                    if let Some(spans) = self.img_spans.clone() {
+                    if d.reason == DoneReason::Cancelled && self.ids.is_empty() {
+                        // Cancelled during prefill: keep the prefix the engine actually prefilled,
+                        // so a retry reuses it instead of starting cold.
+                        let prefilled = d.prefilled_tokens as usize;
+                        let mut kept = false;
+                        if prefilled == 0 {
+                            // Cancelled in queue: nothing was prefilled.
+                        } else if prefilled < self.prompt_ids.len() {
+                            if let Some(spans) = self.img_spans.clone() {
+                                let k = self.app.sessions.lock().unwrap_or_else(|e| e.into_inner())
+                                    .finish_images_partial(self.session_id, &self.prompt_ids, &spans, prefilled);
+                                kept = k > 0;
+                            } else if let Some(pf) = SessionTable::prepare_partial_finish(
+                                &self.prompt_text,
+                                &self.prompt_ids,
+                                prefilled,
+                                self.special_spans.take().map(Arc::unwrap_or_clone),
+                                &self.app.tok,
+                            ) {
+                                self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+                                kept = true;
+                            }
+                        } else {
+                            if let Some(spans) = self.img_spans.clone() {
+                                self.app.sessions.lock().unwrap_or_else(|e| e.into_inner())
+                                    .finish_images(self.session_id, &self.prompt_ids, &spans, &[]);
+                            } else {
+                                let pf = SessionTable::prepare_finish(
+                                    &self.prompt_text,
+                                    &self.prompt_ids,
+                                    &[],
+                                    self.special_spans.take().map(Arc::unwrap_or_clone),
+                                    &self.app.tok,
+                                );
+                                self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+                            }
+                            kept = true;
+                        }
+                        if !kept {
+                            let removed = {
+                                let mut t = self.app.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                                if self.img_spans.is_some() { t.cancel_plan_images(self.session_id) } else { t.cancel_plan(self.session_id) }
+                            };
+                            if removed {
+                                self.app.engine.release(self.session_id);
+                            }
+                        }
+                    } else if let Some(spans) = self.img_spans.clone() {
                         self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).finish_images(self.session_id, &self.prompt_ids, &spans, &self.ids);
                     } else {
                         let pf = SessionTable::prepare_finish(
@@ -2146,6 +2212,129 @@ impl Drop for Gen {
         }
         self.app.engine.cancel(self.req_id);
         if self.ids.is_empty() {
+            let min_keep = self.app.cancel_keep_min_tok();
+            if min_keep > 0 && self.prompt_ids.len() >= min_keep {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    // Wait briefly for the engine's Done(prefilled_tokens) after Cancel, then keep
+                    // the prefix snapshot instead of dropping the session. `_pass` and `rows_held`
+                    // stay on `self` and are released as soon as drop returns.
+                    let (_, dummy_rx) = mpsc::channel(1);
+                    let mut rx = std::mem::replace(&mut self.rx, dummy_rx);
+                    let prompt_ids = std::mem::take(&mut self.prompt_ids);
+                    let prompt_text = Arc::clone(&self.prompt_text);
+                    let special_spans = self.special_spans.take();
+                    let img_spans = self.img_spans.take();
+                    let app = self.app.clone();
+                    let sid = self.session_id;
+                    let req_id = self.req_id;
+                    let submit_epoch = self.submit_epoch;
+                    handle.spawn(async move {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                        let mut late_ids: Vec<u32> = Vec::new();
+                        let mut done: Option<crate::protocol::Done> = None;
+                        loop {
+                            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                                Ok(Some(EngineEvent::Tokens(t))) => late_ids.extend(t.ids),
+                                Ok(Some(EngineEvent::Done(d))) => {
+                                    done = Some(d);
+                                    break;
+                                }
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                        if app.engine.epoch() != submit_epoch {
+                            return;
+                        }
+                        match done {
+                            Some(d) if d.reason == DoneReason::Error => {
+                                app.sessions.lock().unwrap_or_else(|e| e.into_inner()).abandon(sid);
+                                app.engine.release(sid);
+                            }
+                            Some(_) if !late_ids.is_empty() => {
+                                if let Some(spans) = img_spans {
+                                    app.sessions.lock().unwrap_or_else(|e| e.into_inner())
+                                        .finish_images(sid, &prompt_ids, &spans, &late_ids);
+                                } else {
+                                    let tok = app.tok.clone();
+                                    let pf = tokio::task::spawn_blocking(move || {
+                                        SessionTable::prepare_finish(
+                                            &prompt_text,
+                                            &prompt_ids,
+                                            &late_ids,
+                                            special_spans.map(Arc::unwrap_or_clone),
+                                            &tok,
+                                        )
+                                    })
+                                    .await;
+                                    if let Ok(pf) = pf {
+                                        if app.engine.epoch() == submit_epoch {
+                                            app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(sid, pf);
+                                        }
+                                    }
+                                }
+                            }
+                            Some(d) if (d.prefilled_tokens as usize) >= min_keep
+                                && (d.prefilled_tokens as usize) <= prompt_ids.len() =>
+                            {
+                                if let Some(spans) = img_spans {
+                                    let kept = app.sessions.lock().unwrap_or_else(|e| e.into_inner())
+                                        .finish_images_partial(sid, &prompt_ids, &spans, d.prefilled_tokens as usize);
+                                    if kept == 0 {
+                                        let removed = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).cancel_plan_images(sid);
+                                        if removed {
+                                            app.engine.release(sid);
+                                        }
+                                    } else {
+                                        eprintln!(
+                                            "req {req_id} session {sid}: cancelled mid-prefill, kept {kept}/{} prefix tokens",
+                                            prompt_ids.len()
+                                        );
+                                    }
+                                } else {
+                                    let prompt_len = prompt_ids.len();
+                                    let tok = app.tok.clone();
+                                    let prefilled = d.prefilled_tokens as usize;
+                                    let pf = tokio::task::spawn_blocking(move || {
+                                        SessionTable::prepare_partial_finish(
+                                            &prompt_text,
+                                            &prompt_ids,
+                                            prefilled,
+                                            special_spans.map(Arc::unwrap_or_clone),
+                                            &tok,
+                                        )
+                                    })
+                                    .await;
+                                    if app.engine.epoch() != submit_epoch {
+                                        return;
+                                    }
+                                    if let Ok(Some(pf)) = pf {
+                                        let kept_k = pf.ids.len();
+                                        app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(sid, pf);
+                                        eprintln!(
+                                            "req {req_id} session {sid}: cancelled mid-prefill, kept {kept_k}/{prompt_len} prefix tokens"
+                                        );
+                                    } else {
+                                        let removed = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).cancel_plan(sid);
+                                        if removed {
+                                            app.engine.release(sid);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                let removed = {
+                                    let mut t = app.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                                    if img_spans.is_some() { t.cancel_plan_images(sid) } else { t.cancel_plan(sid) }
+                                };
+                                if removed {
+                                    app.engine.release(sid);
+                                }
+                            }
+                        }
+                    });
+                    return;
+                }
+            }
             // Cancelled during prefill before the first token: cancel the plan instead of
             // finishing it. A brand-new placeholder is removed and freed on the engine; an
             // existing in-place session stays intact.
@@ -2364,7 +2553,8 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
         images: None,
         prediction,
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
+    let submit_epoch = app.engine.epoch();
+    let (req_id, rx) = match app.engine.submit_for_epoch(submit, Some(submit_epoch)) {
         Ok(x) => x,
         Err(e) => return Err(unavailable(e)),
     };
@@ -2405,6 +2595,7 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
         logprobs_queue: VecDeque::new(),
         lp_passed_bytes: 0,
         rows_held: None,
+        submit_epoch,
     };
     guard.disarm();
     Ok(gen)
@@ -2535,6 +2726,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         logprobs_queue: VecDeque::new(),
         lp_passed_bytes: 0,
         rows_held: None,
+        submit_epoch: epoch,
     };
     guard.disarm();
     Ok(gen)
@@ -4014,6 +4206,7 @@ pub(crate) mod tests {
                                 queue_us: 0,
                                 prefill_us: 0,
                                 decode_us: 0,
+                                prefilled_tokens: 0,
                                 error: String::new(),
                             };
                             if wr.write_all(&Frame::Done(done).encode()).await.is_err() {
@@ -4206,18 +4399,25 @@ pub(crate) mod tests {
         tokens: Vec<u32>,
         batches: Vec<Vec<u32>>,
         reason: DoneReason,
+        prefilled_tokens: u32,
         wait_cancel: bool,
     }
 
     impl ScriptReply {
         fn tokens(ids: Vec<u32>, reason: DoneReason) -> Self {
-            ScriptReply { tokens: ids, batches: Vec::new(), reason, wait_cancel: false }
+            ScriptReply { tokens: ids, batches: Vec::new(), reason, prefilled_tokens: 0, wait_cancel: false }
         }
         fn batches(batches: Vec<Vec<u32>>, reason: DoneReason) -> Self {
-            ScriptReply { tokens: Vec::new(), batches, reason, wait_cancel: false }
+            ScriptReply { tokens: Vec::new(), batches, reason, prefilled_tokens: 0, wait_cancel: false }
         }
         fn wait() -> Self {
-            ScriptReply { tokens: Vec::new(), batches: Vec::new(), reason: DoneReason::Cancelled, wait_cancel: true }
+            ScriptReply { tokens: Vec::new(), batches: Vec::new(), reason: DoneReason::Cancelled, prefilled_tokens: 0, wait_cancel: true }
+        }
+        fn cancel_with_prefilled(prefilled_tokens: u32) -> Self {
+            ScriptReply { tokens: Vec::new(), batches: Vec::new(), reason: DoneReason::Cancelled, prefilled_tokens, wait_cancel: true }
+        }
+        fn cancel_with_late_tokens(ids: Vec<u32>, prefilled_tokens: u32) -> Self {
+            ScriptReply { tokens: ids, batches: Vec::new(), reason: DoneReason::Cancelled, prefilled_tokens, wait_cancel: true }
         }
     }
 
@@ -4259,6 +4459,7 @@ pub(crate) mod tests {
                     if stream.write_all(&Frame::HelloEngine(hello).encode()).await.is_err() {
                         return;
                     }
+                    let mut waiting: Option<(crate::protocol::Submit, ScriptReply)> = None;
                     loop {
                         let (ty, p) = match read_frame(&mut stream).await {
                             Ok(Some(f)) => f,
@@ -4273,6 +4474,7 @@ pub(crate) mod tests {
                                 log.lock().unwrap().submits.push(s.clone());
                                 let reply = replies.lock().unwrap().pop_front().unwrap_or(ScriptReply::tokens(Vec::new(), DoneReason::Stop));
                                 if reply.wait_cancel {
+                                    waiting = Some((s, reply));
                                     continue;
                                 }
                                 let mut ok = true;
@@ -4309,13 +4511,46 @@ pub(crate) mod tests {
                                     queue_us: 0,
                                     prefill_us: 0,
                                     decode_us: 0,
+                                    prefilled_tokens: 0,
                                     error: String::new(),
                                 };
                                 if stream.write_all(&Frame::Done(done).encode()).await.is_err() {
                                     break;
                                 }
                             }
-                            Frame::Cancel { req_id } => log.lock().unwrap().cancels.push(req_id),
+                            Frame::Cancel { req_id } => {
+                                log.lock().unwrap().cancels.push(req_id);
+                                if let Some((s, reply)) = waiting.take() {
+                                    if s.req_id == req_id {
+                                        let mut ok = true;
+                                        for id in &reply.tokens {
+                                            let t = Tokens { req_id: s.req_id, ids: vec![*id], logprobs: Some(vec![-0.25]), top: None };
+                                            if stream.write_all(&Frame::Tokens(t).encode()).await.is_err() {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if !ok {
+                                            break;
+                                        }
+                                        let done = Done {
+                                            req_id: s.req_id,
+                                            reason: reply.reason,
+                                            prompt_tokens: s.prompt.len() as u32,
+                                            cached_tokens: 0,
+                                            completion_tokens: reply.tokens.len() as u32,
+                                            queue_us: 0,
+                                            prefill_us: 0,
+                                            decode_us: 0,
+                                            prefilled_tokens: reply.prefilled_tokens,
+                                            error: String::new(),
+                                        };
+                                        if stream.write_all(&Frame::Done(done).encode()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             Frame::Release { session_id } => log.lock().unwrap().releases.push(session_id),
                             _ => {}
                         }
@@ -4727,6 +4962,127 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(app.sessions.lock().unwrap().len(), 1, "existing in-place session is kept");
         assert!(log.lock().unwrap().releases.is_empty(), "in-place session is not released");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    async fn wait_session_idle(app: &Arc<App>, sid: u64) {
+        for _ in 0..200 {
+            if app.sessions.lock().unwrap().test_session(sid).is_some_and(|(_, _, _, busy)| !busy) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("session {sid} did not settle");
+    }
+
+    fn large_request() -> Value {
+        json!({"messages": [{"role": "user", "content": "x".repeat(64)}]})
+    }
+
+    #[tokio::test]
+    async fn drop_mid_prefill_large_prompt_preserves_prefix_and_reuses_in_place() {
+        let tok = synthetic_tokenizer();
+        let prefilled = 40u32;
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            ScriptReply::cancel_with_prefilled(prefilled),
+            ScriptReply::tokens(vec![tok.encode("a")[0]], DoneReason::Stop),
+        ])));
+        let (sock, log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        app.set_cancel_keep_min_tok(16);
+
+        let mut p = prepare(&app.cfg, &large_request()).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let gen = start_mut(&app, &mut p, pass).await.unwrap();
+        let sid = gen.session_id;
+        let prompt_len = gen.prompt_ids.len();
+        assert!(prompt_len > prefilled as usize + 16);
+        drop(gen);
+        wait_session_idle(&app, sid).await;
+        {
+            let (text, ids, prompt_len, busy) = app.sessions.lock().unwrap().test_session(sid).unwrap();
+            assert!(!busy);
+            assert_eq!(ids.len(), prefilled as usize, "kept the prefilled prefix");
+            assert_eq!(text.len(), prompt_len);
+            assert_eq!(prompt_len, text.len());
+        }
+        assert!(log.lock().unwrap().releases.is_empty(), "no Release for a kept prefix");
+
+        // Retry reuses the same session in place with a non-zero prefix hint.
+        let mut p2 = prepare(&app.cfg, &large_request()).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let gen2 = start_mut(&app, &mut p2, pass).await.unwrap();
+        assert_eq!(gen2.session_id, sid, "retry reuses the partial session in place");
+        assert!(gen2.prefix_hint > 0);
+        assert!(gen2.prefix_hint <= prefilled as usize);
+        drop(gen2);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(log.lock().unwrap().releases.is_empty(), "still no Release");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn drop_mid_prefill_large_prompt_zero_prefilled_releases_placeholder() {
+        let tok = synthetic_tokenizer();
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            ScriptReply::cancel_with_prefilled(0),
+        ])));
+        let (sock, log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        app.set_cancel_keep_min_tok(16);
+
+        let mut p = prepare(&app.cfg, &large_request()).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let gen = start_mut(&app, &mut p, pass).await.unwrap();
+        let sid = gen.session_id;
+        drop(gen);
+        for _ in 0..200 {
+            if app.sessions.lock().unwrap().len() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(app.sessions.lock().unwrap().len(), 0, "placeholder removed");
+        assert!(log.lock().unwrap().releases.contains(&sid), "placeholder released on the engine");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn drop_mid_prefill_large_prompt_late_tokens_commits_full() {
+        let tok = synthetic_tokenizer();
+        let late = tok.encode("a")[0];
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            ScriptReply::cancel_with_late_tokens(vec![late], 40),
+        ])));
+        let (sock, log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        app.set_cancel_keep_min_tok(16);
+
+        let mut p = prepare(&app.cfg, &large_request()).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let gen = start_mut(&app, &mut p, pass).await.unwrap();
+        let sid = gen.session_id;
+        let prompt_len = gen.prompt_ids.len();
+        let prompt_text = gen.prompt_text.to_string();
+        drop(gen);
+        wait_session_idle(&app, sid).await;
+        {
+            let (text, ids, _, busy) = app.sessions.lock().unwrap().test_session(sid).unwrap();
+            assert!(!busy);
+            assert_eq!(ids.len(), prompt_len + 1, "full prompt plus late token committed");
+            assert_eq!(ids[prompt_len], late);
+            assert_eq!(text, format!("{prompt_text}a"));
+        }
+        assert!(log.lock().unwrap().releases.is_empty(), "no Release for a full commit");
         eng_handle.abort();
         let _ = std::fs::remove_file(&sock);
     }

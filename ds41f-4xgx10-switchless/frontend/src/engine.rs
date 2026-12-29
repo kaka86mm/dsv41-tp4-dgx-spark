@@ -212,6 +212,7 @@ fn fail_pending(inner: &Arc<Inner>) {
                 queue_us: 0,
                 prefill_us: 0,
                 decode_us: 0,
+                prefilled_tokens: 0,
                 error: "engine connection lost".into(),
             }));
         }
@@ -538,6 +539,7 @@ mod tests {
                 queue_us: 0,
                 prefill_us: 0,
                 decode_us: 0,
+                prefilled_tokens: 0,
                 error: String::new(),
             };
             server_io.write_all(&Frame::Done(done).encode()).await.unwrap();
@@ -556,6 +558,7 @@ mod tests {
                 queue_us: 0,
                 prefill_us: 0,
                 decode_us: 0,
+                prefilled_tokens: 0,
                 error: String::new(),
             };
             server_io.write_all(&Frame::Done(done2).encode()).await.unwrap();

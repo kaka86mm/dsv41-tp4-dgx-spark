@@ -127,14 +127,18 @@ uint64_t us(double s) { return s > 0 ? uint64_t(s * 1e6) : 0; }
 double unix_now() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
 // P/D coexistence: live-reloadable prefill yield policy (rank 0 only; never in kRunEnv).
-void read_live_pd_yield(int& y_chunk, int& y_steps) {
+void read_live_pd_yield(int& y_chunk, int& y_steps, int& y_admit) {
   static const int env_chunk = [] {
     const char* e = std::getenv("DSGB10_PF_YIELD_CHUNK");
     return e ? std::max(0, std::atoi(e)) : 0;
   }();
   static const int env_steps = [] {
     const char* e = std::getenv("DSGB10_PF_YIELD_STEPS");
-    return e ? std::max(1, std::atoi(e)) : 1;
+    return e ? std::clamp(std::atoi(e), 1, 64) : 2;
+  }();
+  static const int env_admit = [] {
+    const char* e = std::getenv("DSGB10_PF_YIELD_ADMIT_MAX_TOK");
+    return e ? std::clamp(std::atoi(e), 0, 16384) : 0;
   }();
   static const char* pf_path = std::getenv("DSGB10_PD_POLICY_FILE");
   static double last_chk = 0.0;
@@ -142,6 +146,7 @@ void read_live_pd_yield(int& y_chunk, int& y_steps) {
   static long last_mt_nsec = -1;
   static int c_chunk = env_chunk;
   static int c_steps = env_steps;
+  static int c_admit = env_admit;
   const double now = now_s();
   if (pf_path && *pf_path && (now - last_chk >= 0.2 || last_chk == 0.0)) {
     last_chk = now;
@@ -161,6 +166,8 @@ void read_live_pd_yield(int& y_chunk, int& y_steps) {
           last_mt_nsec = mt_nsec;
           std::string line, mode;
           int burst = 1, mins = 1;
+          bool has_chunk = false, has_steps = false, has_admit = false;
+          int ov_chunk = 0, ov_steps = 0, ov_admit = 0;
           auto trim = [](std::string& s) {
             size_t a = 0, b = s.size();
             while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
@@ -177,14 +184,21 @@ void read_live_pd_yield(int& y_chunk, int& y_steps) {
             if (k == "mode") mode = v;
             else if (k == "burst_steps") burst = std::clamp(std::atoi(v.c_str()), 1, 64);
             else if (k == "min_steps") mins = std::max(0, std::atoi(v.c_str()));
+            else if (k == "yield_chunk") has_chunk = true, ov_chunk = std::max(0, std::atoi(v.c_str()));
+            else if (k == "yield_steps") has_steps = true, ov_steps = std::clamp(std::atoi(v.c_str()), 1, 64);
+            else if (k == "yield_admit_max_tok")
+              has_admit = true, ov_admit = std::clamp(std::atoi(v.c_str()), 0, 16384);
           }
-          if (mode == "prefill") { c_chunk = 0; c_steps = 1; }
-          else if (mode == "decode") { c_chunk = 4096; c_steps = 2; }
-          else if (mode == "auto") { c_chunk = 8192; c_steps = 1; }
-          else if (mode == "custom") { c_chunk = (mins > 0 ? 8192 : 0); c_steps = std::max(1, burst); }
-          else { c_chunk = env_chunk; c_steps = env_steps; }
-          std::printf("serve: pd-policy reload mode=%s pf_yield_chunk=%d pf_yield_steps=%d\n",
-                      mode.c_str(), c_chunk, c_steps);
+          if (mode == "prefill") { c_chunk = 0; c_steps = 1; c_admit = 0; }
+          else if (mode == "auto") { c_chunk = 16384; c_steps = 2; c_admit = 4096; }
+          else if (mode == "decode") { c_chunk = 8192; c_steps = 3; c_admit = 4096; }
+          else if (mode == "custom") { c_chunk = (mins > 0 ? 16384 : 0); c_steps = std::max(1, burst); c_admit = env_admit; }
+          else { c_chunk = env_chunk; c_steps = env_steps; c_admit = env_admit; }
+          if (has_chunk) c_chunk = ov_chunk;
+          if (has_steps) c_steps = ov_steps;
+          if (has_admit) c_admit = ov_admit;
+          std::printf("serve: pd-policy reload mode=%s pf_yield_chunk=%d pf_yield_steps=%d pf_yield_admit=%d\n",
+                      mode.c_str(), c_chunk, c_steps, c_admit);
         }
       }
     } else if (last_mt_nsec != -1) {
@@ -192,11 +206,23 @@ void read_live_pd_yield(int& y_chunk, int& y_steps) {
       last_mt_nsec = -1;
       c_chunk = env_chunk;
       c_steps = env_steps;
-      std::printf("serve: pd-policy removed; revert pf_yield_chunk=%d pf_yield_steps=%d\n", c_chunk, c_steps);
+      c_admit = env_admit;
+      std::printf("serve: pd-policy removed; revert pf_yield_chunk=%d pf_yield_steps=%d pf_yield_admit=%d\n",
+                  c_chunk, c_steps, c_admit);
     }
   }
   y_chunk = c_chunk;
   y_steps = c_steps;
+  y_admit = c_admit;
+}
+
+// A cancelled mid-prefill request keeps its computed prefix state in its session when it computed at least this many tokens.
+int cancel_keep_min_tok() {
+  static const int v = [] {
+    const char* e = std::getenv("DSGB10_CANCEL_KEEP_MIN_TOK");
+    return e ? std::max(0, std::atoi(e)) : 16384;
+  }();
+  return v;
 }
 
 // One front-end connection. Once it is closed or replaced its requests count as cancelled and frames
@@ -725,6 +751,7 @@ struct Flight {
   double t_start = 0, t_first = 0, t_paused = 0;
   double paused_s = 0, resume_s = 0, dec_s = 0;  // waiting in turn, resuming (to each first token), decoding
   int slices = 0, decoded = 0, batched = 0;  // runs; tokens decoded, of them in batches
+  int prefilled = 0;                 // prompt positions actually computed by go() / try_batch_start() (0: none)
   DecodeEnd de;                      // the slices' drafts, summed
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
   double t_done = 0;                 // DSGB10_END_EARLY: when its DONE went out inside its run (0: not yet), and its reason
@@ -1546,7 +1573,7 @@ class Server {
   }
 
   void done(const Request& rq, uint32_t reason, uint32_t cached, uint32_t sent, double t_start, double t_first,
-            std::string err = "") {
+            std::string err = "", uint32_t prefilled_tokens = 0) {
     // cut short by the server's stop, an answer is an error to its client, not a finished one
     if (reason == fe::kCancelled && Io::stopping(rq)) reason = fe::kError, err = "the server is stopping";
     const double t_end = now_s();
@@ -1561,6 +1588,7 @@ class Server {
     d.prefill_us = us(t_first - t_start);
     d.decode_us = us(t_end - t_first);
     d.error_len = (uint32_t)err.size();
+    d.prefilled_tokens = (reason == fe::kError) ? 0u : prefilled_tokens;
     io_.send(rq.conn, Frame(fe::kDone).add(&d).add(err.data(), err.size()).take());
     if (!err.empty()) std::printf("serve: request %llu: %s\n", (unsigned long long)rq.h.req_id, err.c_str());
   }
@@ -1579,7 +1607,7 @@ class Server {
 
   // Wave 4A / 10C: batch >= min_n simultaneous short cold or warm-prefix prompts (<= max_tok new tokens,
   // total context <= 16384 for warm) through kCmdBatchPrefill (packed DP=4 prefill) or kCmdBatchTf.
-  bool try_batch_start(int max_tok, int min_n) {
+  bool try_batch_start(int max_tok, int min_n, uint64_t pin_sid = 0, int max_total_tok = 0) {
     if (reuse_exact() >= 2) return false;
     static constexpr int kBatchWarmMaxCtx = model::kPoolBlocks * 8;  // 16384: L=20 pool holds every block (exact)
     const BatchPrefillOpts& bpo = batch_prefill_opts();
@@ -1635,6 +1663,7 @@ class Server {
       if (did_persist) forget_evicted();
     }
 
+    int cand_total_tok = 0;
     std::vector<Cand> cands;
     std::deque<Request> skipped;
     std::vector<std::pair<char, size_t>> order;  // 1: cands index, 0: skipped index, in ready_ FIFO order
@@ -1693,6 +1722,7 @@ class Server {
                 std::isfinite(h.top_p) && h.top_p > 0.f && h.top_p <= 1.f &&
                 !((h.flags & fe::kFlagGlp) && !m_.glp_loaded()) &&
                 !flying_.count(h.session_id) && !seen_sid.count(h.session_id) && !seen_base.count(h.session_id);
+      if (ok && pin_sid != 0 && h.base_session_id == pin_sid) ok = false;  // never fork an in-progress prefill session
       if (ok && have_batch_glp && (((h.flags & fe::kFlagGlp) != 0) != first_batch_glp)) ok = false;
       // a fork of a session that an earlier candidate of this batch already continues (or forks from) stays out
       if (ok && h.base_session_id != 0 && h.base_session_id != h.session_id && seen_sid.count(h.base_session_id))
@@ -1797,6 +1827,13 @@ class Server {
             if (s < 0) ok = false;
           }
         }
+      }
+      if (ok) {
+        const int cand_new_tok = n - pl.q;
+        if (max_total_tok > 0 && !cands.empty() && cand_total_tok + cand_new_tok > max_total_tok)
+          ok = false;  // total new-token cap: skip (FIFO preserved via skipped)
+        else
+          cand_total_tok += cand_new_tok;
       }
       if (!ok) {
         skipped.push_back(std::move(rq));
@@ -2030,7 +2067,7 @@ class Server {
     // Bug #14C invariant: any candidate admitted on an encoder-only CED snapshot (needs_ced[k]) MUST run via
     // packed CED prefill even if a sibling was downgraded to kCold with max_new > bp_max_len.
     const bool use_packed = bp_packed && (any_needs_ced ||
-                            (N >= 2 && (n_warm > 0 || min_len >= 4) &&
+                            ((N >= 2 || min_n == 1) && (n_warm > 0 || min_len >= 4) &&
                              (total_tok >= eff_min_tok || n_ced_need > 0) && max_len <= bp_max_len));
 
     std::vector<int32_t> tok0(N, 0);
@@ -2166,6 +2203,7 @@ class Server {
         continue;
       }
       sk->hist.assign(f.rq.prompt.begin(), f.rq.prompt.end());
+      f.prefilled = n;
       sk->w = std::max(sk->w, n);
       sk->pf = used_packed[k] && f.q <= src_pfs[k] ? n : std::min(src_pfs[k], f.q);
       if (used_ced[k]) sk->dec_lo = n - kReplay;
@@ -2509,16 +2547,17 @@ class Server {
     }
     int taken_tail_snap = -1;
     bool first_chunk = true;
-    int pf_yield_chunk = 0, pf_yield_steps = 1;
+    int pf_yield_chunk = 0, pf_yield_steps = 1, pf_admit_max_tok = 0;
     while (pos < n) {
       if (Io::cancelled(f.rq)) {
         cancelled = true;
         break;
       }
-      read_live_pd_yield(pf_yield_chunk, pf_yield_steps);
-      const bool can_yield = !resume && (pf_yield_chunk > 0) && !rot_.empty() && !clear_imgs;
-      const int chunk_cap =
-          can_yield ? std::min(o_.prefill_rows, std::max(std::max(256, o_.small_rows + 1), pf_yield_chunk)) : o_.prefill_rows;
+      read_live_pd_yield(pf_yield_chunk, pf_yield_steps, pf_admit_max_tok);
+      const bool want_yield = !resume && !clear_imgs && (pf_yield_chunk > 0 && !rot_.empty());
+      const bool want_admit_cfg = !resume && !clear_imgs && pf_admit_max_tok > 0;
+      const int eff_chunk = (want_yield || want_admit_cfg) && pf_yield_chunk > 0 ? pf_yield_chunk : o_.prefill_rows;
+      const int chunk_cap = std::min(o_.prefill_rows, std::max(std::max(256, o_.small_rows + 1), eff_chunk));
       if (first_chunk && ced) S->dec_lo = kNever;  // until the replay has run
       first_chunk = false;
       const int R = std::min(chunk_cap, n - pos);
@@ -2561,7 +2600,7 @@ class Server {
         c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | ((h.flags & fe::kFlagLoop) ? kCmdLoop : 0) |
                   ((h.flags & fe::kFlagGlp) ? kCmdGlp : 0);
         const int rest = n - pos - R;
-        c.next = (!last && can_yield) ? 0 : (rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(chunk_cap, rest) : 0);
+        c.next = (!last && want_yield) ? 0 : (rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(chunk_cap, rest) : 0);
         for (int i = 0; i < c.n_snaps; ++i)
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
         issue(c);
@@ -2576,10 +2615,36 @@ class Server {
       wd_.started = 0;
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
-      if (!last && can_yield && !cancelled) {
-        for (int ys = 0; ys < pf_yield_steps && !rot_.empty(); ++ys) run(true, h.session_id);
+      if (!last && !resume && !clear_imgs && !cancelled) {
+        if (Io::cancelled(f.rq)) {
+          cancelled = true;
+          break;
+        }
+        // Tier 2B: admit newly arrived short requests (CED requires next chunk >= kReplay so prefill_batch resetting ced_end=-1 is safe)
+        if (pf_admit_max_tok > 0 && (!ced || n - pos >= kReplay)) {
+          drain_io();
+          sweep();
+          if (Io::cancelled(f.rq)) {
+            cancelled = true;
+            break;
+          }
+          drain_admissible_wait(std::min<int>((int)slot_.size(), model::ops::kMaxSess));
+          if (!ready_.empty()) {
+            try_batch_start(pf_admit_max_tok, /*min_n=*/1, /*pin_sid=*/h.session_id, /*max_total_tok=*/pf_admit_max_tok);
+          }
+        }
+        // Tier 2A: deterministic speculative decode burst (full DSpark/CopySam drafting, c.ahead=1)
+        if (pf_yield_chunk > 0 && pf_yield_steps > 0 && !rot_.empty()) {
+          if (Io::cancelled(f.rq)) {
+            cancelled = true;
+            break;
+          }
+          run(pf_yield_steps, h.session_id);
+        }
       }
     }
+    S = find(h.session_id);
+    if (!S) die("serve: in-flight session lost during prefill");
     if (clear_imgs) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};
       c.op = kCmdImages;
@@ -2605,12 +2670,26 @@ class Server {
             : -1;
     if (cancelled || Io::cancelled(f.rq)) {
       if (cancelled) {  // keep only the image spans whose rows the completed chunks consumed
+        const int old_pos = pos;
         int cut = pos;
         for (const fe::ImageSpan& sp : S->img_spans)
           if ((int)sp.start < pos && pos < (int)(sp.start + sp.rows)) cut = std::min(cut, (int)sp.start);
-        if (cut < pos) {
+        if (cut < old_pos) {
           pos = cut;
           if ((int)S->hist.size() > pos) S->hist.resize(pos);  // never reuse a split image's KV as text
+          // state_drop(h, from) forgets snapshots strictly past `from`, an end snapshot past it and saved
+          // positions from it on (the snapshot at `from` itself stays): [0, pos) is all the session holds.
+          Cmd dc{};
+          dc.op = kCmdState;
+          dc.slot = s;
+          dc.ops[dc.n_ops++] = {kStDrop, S->h, pos, 0};
+          issue(dc);
+          S->enc_snaps.erase(std::remove_if(S->enc_snaps.begin(), S->enc_snaps.end(),
+                                            [pos](int x) { return x > pos; }),
+                             S->enc_snaps.end());
+          if (S->pe_snap > pos) S->pe_snap = -1;
+          if (S->tail_snap > pos) S->tail_snap = -1;
+          if (S->pf > pos) S->pf = pos;
         }
         S->img_spans.erase(std::remove_if(S->img_spans.begin(), S->img_spans.end(),
                                           [pos](const fe::ImageSpan& sp) { return (int)(sp.start + sp.rows) > pos; }),
@@ -2626,11 +2705,23 @@ class Server {
                              S->enc_snaps.end());
           issue(sc);
         }
-        S->tail_snap = taken_tail_snap;
+        if (taken_tail_snap > pos) {  // lies past the kept prefix: drop it rather than record it
+          Cmd sc{};
+          sc.op = kCmdState;
+          sc.slot = s;
+          sc.ops[sc.n_ops++] = {kStDropSnap, S->h, taken_tail_snap, 0};
+          S->enc_snaps.erase(std::remove(S->enc_snaps.begin(), S->enc_snaps.end(), taken_tail_snap),
+                             S->enc_snaps.end());
+          issue(sc);
+        } else {
+          S->tail_snap = taken_tail_snap;
+        }
       }
+      if (!resume) f.prefilled = pos;
       drain();
       return ended(f, fe::kCancelled);
     }
+    if (!resume) f.prefilled = pos;
 
     // ---- the token, the next to feed; then the last chunk's tail drains
     const int32_t tok0 = first.row[first_row].token;
@@ -2838,7 +2929,7 @@ class Server {
   // to its end, or until a new request that can have a slot pauses them all (prefill first), or, while
   // requests wait for a slot, for a turn of o_.slice tokens. Then they wait again: the paused ones first, in
   // their order, those whose turn is over last.
-  void run(bool yield_one_step = false, uint64_t pin_sid = 0) {
+  void run(int yield_steps = 0, uint64_t pin_sid = 0) {
     std::vector<Flight> fl;
     std::set<uint64_t> keep;
     if (pin_sid != 0) keep.insert(pin_sid);
@@ -2863,7 +2954,7 @@ class Server {
                              std::max(0, pos - 128) >= std::max(S->lo, S->w - 256);
         if (!ring_ok) live = false;
       }
-      if (yield_one_step && !live) {
+      if (yield_steps > 0 && !live) {
         later.push_back(std::move(f));
         continue;
       }
@@ -2881,8 +2972,8 @@ class Server {
     if (fl.empty()) return;
     const bool turns = o_.slice > 0 && !rot_.empty();  // requests wait for a slot: a turn each
     std::vector<uint32_t> why(fl.size());
-    if (fl.size() == 1) why[0] = decode_one(fl[0], turns, yield_one_step);
-    else decode_batch(fl, turns, why, yield_one_step);
+    if (fl.size() == 1) why[0] = decode_one(fl[0], turns, yield_steps);
+    else decode_batch(fl, turns, why, yield_steps);
     std::vector<Flight> paused;
     for (size_t k = 0; k < fl.size(); ++k) {
       fl[k].t_paused = now_s();
@@ -2904,7 +2995,7 @@ class Server {
 
   // Flight f's run alone, in its slot: the decode loop (speculative with drafts, unless --no-spec) from its
   // next token on. Its end (fe::k*), or kPaused / kTurn.
-  uint32_t decode_one(Flight& f, bool turns, bool yield_one_step = false) {
+  uint32_t decode_one(Flight& f, bool turns, int yield_steps = 0) {
     const fe::SubmitHeader& h = f.rq.h;
     Session* S = find(h.session_id);
     if (!S) return ended(f, fe::kCancelled);  // defensive: session lost while in flight
@@ -2921,7 +3012,8 @@ class Server {
     c.limit = m_.slot_ctx(S->slot);
     c.n_stop = (int)f.rq.stop.size();
     std::copy(f.rq.stop.begin(), f.rq.stop.end(), c.stop);
-    c.ahead = yield_one_step ? 0 : 1;
+    c.ahead = 1;
+    c.max_steps = yield_steps;
     c.handle = S->h;
     c.snap_every = o_.snap_every;
     const bool is_loop = (h.flags & fe::kFlagLoop) != 0;
@@ -2935,24 +3027,23 @@ class Server {
     std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     c.spec_tok = f.spec_tok, c.spec_ms = f.spec_ms;  // the drafts' rate goes on from the last run
     const double t_dec = now_s();
-    if (yield_one_step) m_.set_ctl(0, 0, 0, kCtlPauseHi);
     issue(c);
     std::vector<int32_t> samples;
-    bool ctl = yield_one_step, cancel = false, pause = yield_one_step;
+    bool ctl = false, cancel = false, pause = false;
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
       samples.push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
       if (cancel) return;
       if (Io::cancelled(f.rq)) {
         if (!cancel) {  // every rank stops after the step that reads it
-          m_.set_ctl(1, 0, 0, yield_one_step ? kCtlPauseHi : 0);
+          m_.set_ctl(1, 0, 0, 0);
           ctl = cancel = true;
         }
         return;
       }
       tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(o.row[row].token);
-      if (!ctl && (yield_one_step || ((io_.submit_waiting() || !ready_.empty()) && admissible()) || has_admissible_wait())) {  // a new or admissible waiting request: pause for its prefill
+      if (!ctl && yield_steps == 0 && (((io_.submit_waiting() || !ready_.empty()) && admissible()) || has_admissible_wait())) {  // a new or admissible waiting request: pause for its prefill
         m_.set_ctl(1);
         ctl = pause = true;
       }
@@ -2980,7 +3071,7 @@ class Server {
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
   // (spec_batch_loop, B3) when the server has them and the batch is small enough for a draft each; with
   // drafts the last one left pauses, to go on alone. Each one's end (fe::k*), or kPaused / kTurn, in why.
-  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why, bool yield_one_step = false) {
+  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why, int yield_steps = 0) {
     const int n = (int)fl.size();
     const bool want_loop = (fl[0].rq.h.flags & fe::kFlagLoop) != 0;
     const bool drafts = !want_loop && o_.spec && m_.spec() && n <= m_.spec_batch_rows() / 2 && n <= m_.spec_batch_entries();
@@ -3010,7 +3101,8 @@ class Server {
     c.op = drafts ? kCmdSpecBatch : kCmdBatch;
     c.n = n;
     c.slot = e[0].slot;
-    c.ahead = yield_one_step ? 0 : 1;
+    c.ahead = 1;
+    c.max_steps = yield_steps;
     c.snap_every = o_.snap_every;
     bool want_glp = false;
     for (int k = 0; k < n; ++k) want_glp = want_glp || ((fl[k].rq.h.flags & fe::kFlagGlp) != 0);
@@ -3024,8 +3116,7 @@ class Server {
       std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     }
     const double t_dec = now_s();
-    uint64_t ctl[4] = {0, 0, 0, yield_one_step ? kCtlPauseHi : 0};
-    if (yield_one_step) m_.set_ctl(ctl[0], ctl[1], ctl[2], ctl[3]);
+    uint64_t ctl[4] = {0, 0, 0, 0};
     issue(c);
     bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
     std::vector<std::vector<int32_t>> samples(n);
@@ -3058,7 +3149,7 @@ class Server {
         m_.set_ctl(ctl[0], ctl[1], ctl[2], ctl[3]);
         freed_max_ctx = std::max(freed_max_ctx, m_.slot_ctx(e[k].slot));
         if (early && f.t_done <= 0) end_now(f, fe::kCancelled);  // its tokens stop here; the run's end says cancelled too
-        if (!(ctl[3] & kCtlPauseHi) && (yield_one_step || io_.submit_waiting() || !ready_.empty() || wait_adm || wait_wants_freed(freed_max_ctx))) {
+        if (!(ctl[3] & kCtlPauseHi) && yield_steps == 0 && (io_.submit_waiting() || !ready_.empty() || wait_adm || wait_wants_freed(freed_max_ctx))) {
           ctl[3] |= kCtlPauseHi;
           m_.set_ctl(ctl[0], ctl[1], ctl[2], ctl[3]);
         }
@@ -3076,7 +3167,7 @@ class Server {
       if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
       const bool want_io = (io_.submit_waiting() || !ready_.empty()) && (ends_ctx || gone > 0 || freed_max_ctx > 0 || admissible());
       const bool want_wait = !wait_.empty() && (wait_adm || wait_wants_freed(freed_max_ctx));
-      if (!(ctl[3] & kCtlPauseHi) && (yield_one_step || want_io || want_wait)) {
+      if (!(ctl[3] & kCtlPauseHi) && yield_steps == 0 && (want_io || want_wait)) {
         ctl[3] |= kCtlPauseHi;
         m_.set_ctl(ctl[0], ctl[1], ctl[2], ctl[3]);
       }
@@ -3197,13 +3288,21 @@ class Server {
   // requests held for the session go on.
   void finish(Flight& f, uint32_t why) {
     const fe::SubmitHeader& h = f.rq.h;
-    if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
-    Io::forget(f.rq);
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run
     flying_.erase(h.session_id);
     const bool released = later_.erase(h.session_id) > 0;  // the front-end let it go meanwhile
     forget_evicted();
     Session* S = (h.flags & fe::kFlagKeep) && !released ? find(h.session_id) : nullptr;
+    uint32_t prefilled_kept = 0;
+    const int min_keep = cancel_keep_min_tok();
+    if (why == fe::kCancelled && f.out.empty() && S && min_keep > 0 && f.prefilled >= min_keep &&
+        (int)S->hist.size() >= f.prefilled) {
+      const model::Model::StateInfo si0 = m_.state_info(S->h);
+      if (S->slot >= 0 || !si0.snaps.empty() || si0.end_pos >= f.prefilled)
+        prefilled_kept = (uint32_t)f.prefilled;
+    }
+    if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, "", prefilled_kept);
+    Io::forget(f.rq);
     if (S) thin(*S);
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
     const DecodeEnd* de = &f.de;
@@ -3232,11 +3331,17 @@ class Server {
       const size_t at = std::strlen(sl);
       std::snprintf(sl + at, sizeof sl - at, "; done sent %.1f ms before its run returned", 1e3 * (now_s() - f.t_done));
     }
+    if (prefilled_kept > 0) {
+      const size_t at = std::strlen(sl);
+      std::snprintf(sl + at, sizeof sl - at, "; kept %u prefilled prefix tokens", prefilled_kept);
+    }
+    const int pf_tok = f.prefilled > f.q ? f.prefilled - f.q : 0;
+    const double pf_s = (f.t_first > f.t_start) ? (f.t_first - f.t_start) : 0.0;
     std::printf("serve: req %llu session %016llx: prompt %u, reused %d (%s), prefill %.1f ms (%.0f tok/s), %zu tokens "
                 "in %.1f ms (%.1f tok/s), %s; store %.1f MiB; session %d positions, %.1f MiB, %zu window snapshots%s\n",
                 (unsigned long long)h.req_id, (unsigned long long)h.session_id, h.n_prompt, f.q, kHow[f.pl.how],
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
-                (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
+                pf_s > 0.0 ? pf_tok / pf_s : 0.0, f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
                 why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
                 m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);

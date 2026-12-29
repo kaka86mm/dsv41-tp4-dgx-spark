@@ -883,6 +883,58 @@ impl SessionTable {
         PreparedFinish { text, ids, ends, prompt_len: prompt_text.len(), special_spans }
     }
 
+    /// Build a partial prefix finish for a request cancelled mid-prefill: keep the longest
+    /// whole-token prefix of `prompt_ids[..prefilled]` that spells an exact UTF-8 prefix of
+    /// `prompt_text` and does not cut through a special span. Returns None when no safe prefix exists.
+    pub fn prepare_partial_finish(
+        prompt_text: &str,
+        prompt_ids: &[u32],
+        prefilled: usize,
+        special_spans: Option<Vec<(usize, usize)>>,
+        tok: &Tokenizer,
+    ) -> Option<PreparedFinish> {
+        let mut k = prefilled.min(prompt_ids.len());
+        if k == 0 {
+            return None;
+        }
+        if prompt_text.is_empty() {
+            return Some(PreparedFinish {
+                text: String::new(),
+                ids: prompt_ids[..k].to_vec(),
+                ends: Vec::new(),
+                prompt_len: 0,
+                special_spans: None,
+            });
+        }
+        let mut ends = Vec::with_capacity(k);
+        let mut at = 0usize;
+        for &id in &prompt_ids[..k] {
+            at += tok.token_bytes(id).len();
+            ends.push(at);
+        }
+        let mut byte_end = ends[k - 1];
+        while k > 0 {
+            byte_end = ends[k - 1];
+            if byte_end <= prompt_text.len()
+                && prompt_text.is_char_boundary(byte_end)
+                && !special_spans.as_deref().unwrap_or(&[]).iter().any(|&(s, e)| s < byte_end && byte_end < e)
+            {
+                break;
+            }
+            k -= 1;
+        }
+        if k == 0 || byte_end == 0 {
+            return None;
+        }
+        if tok.decode_bytes(&prompt_ids[..k]).as_slice() != &prompt_text.as_bytes()[..byte_end] {
+            return None;
+        }
+        ends.truncate(k);
+        let text = prompt_text[..byte_end].to_string();
+        let special_spans = special_spans.map(|v| v.into_iter().filter(|&(_, e)| e <= byte_end).collect());
+        Some(PreparedFinish { text, ids: prompt_ids[..k].to_vec(), ends, prompt_len: byte_end, special_spans })
+    }
+
     pub fn commit_finish(&mut self, session_id: u64, pf: PreparedFinish) {
         let Some(s) = self.sessions.get_mut(&session_id) else { return };
         let old = s.ids.len();
@@ -995,6 +1047,35 @@ impl SessionTable {
         s.busy = false;
     }
 
+    /// Keep the longest whole-image prefix of a request cancelled mid-prefill: a split image span
+    /// is never retained. Returns the number of prompt ids kept (0 when nothing can be kept).
+    pub fn finish_images_partial(
+        &mut self,
+        session_id: u64,
+        prompt_ids: &[u32],
+        spans: &[ImageSpanKey],
+        prefilled: usize,
+    ) -> usize {
+        let mut k = prefilled.min(prompt_ids.len());
+        for sp in spans {
+            let start = sp.start as usize;
+            let end = start + sp.rows as usize;
+            if start < k && k < end {
+                k = start;
+            }
+        }
+        if k == 0 {
+            return 0;
+        }
+        let kept_spans: Vec<ImageSpanKey> = spans
+            .iter()
+            .copied()
+            .filter(|sp| sp.start as usize + sp.rows as usize <= k)
+            .collect();
+        self.finish_images(session_id, &prompt_ids[..k], &kept_spans, &[]);
+        k
+    }
+
     fn evict_images(&mut self, keep: u64, keep_base: u64) -> Vec<u64> {
         let mut out = Vec::new();
         while self.img_sessions.len() > MAX_IMAGE_SESSIONS {
@@ -1051,6 +1132,11 @@ impl SessionTable {
 
     pub fn len(&self) -> usize {
         self.sessions.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_session(&self, id: u64) -> Option<(String, Vec<u32>, usize, bool)> {
+        self.sessions.get(&id).map(|s| (s.text.clone(), s.ids.clone(), s.prompt_len, s.busy))
     }
 }
 
@@ -2018,6 +2104,156 @@ mod tests {
             let want = brute_plan_begin(&mut want_table, text, sp, &tok, *glp);
             assert_eq!(got, want, "prompt {pi} glp={glp} len={}", text.len());
         }
+    }
+
+    #[test]
+    fn prepare_partial_finish_exact_prefix_and_utf8_clamping() {
+        let tok = toy_tokenizer();
+        let text = format!("{BOS}<｜User｜>hello é world<｜Assistant｜></think>");
+        let ids = tok.encode(&text);
+        let spans = tok.added_spans(&text);
+        let ends: Vec<usize> = ids.iter().scan(0usize, |at, &id| {
+            *at += tok.token_bytes(id).len();
+            Some(*at)
+        }).collect();
+        let e_pos = text.find('é').unwrap();
+        // exact prefix at a token boundary (before the multi-byte character)
+        let k = ends.iter().position(|&e| e == e_pos).unwrap() + 1;
+        let pf = SessionTable::prepare_partial_finish(&text, &ids, k, Some(spans.clone()), &tok).unwrap();
+        assert_eq!(pf.ids, &ids[..k]);
+        assert_eq!(pf.text, tok.decode(&ids[..k]));
+        assert_eq!(pf.prompt_len, pf.text.len());
+        assert_eq!(pf.ends.len(), k);
+        assert_eq!(*pf.ends.last().unwrap(), pf.text.len());
+        assert!(pf.special_spans.as_ref().unwrap().iter().all(|&(_, e)| e <= pf.prompt_len));
+
+        // cut inside the two-byte UTF-8 character 'é': clamp back to the char boundary
+        let k_mid = ends.iter().position(|&e| e == e_pos + 1).unwrap() + 1;
+        let pf2 = SessionTable::prepare_partial_finish(&text, &ids, k_mid, Some(spans), &tok).unwrap();
+        assert_eq!(pf2.text, &text[..e_pos]);
+        assert_eq!(pf2.ids.len(), k_mid - 1);
+        assert_eq!(pf2.prompt_len, e_pos);
+        assert_eq!(pf2.ends.len(), pf2.ids.len());
+
+        // zero prefilled, or a lossy prompt whose ids do not spell its text: no prefix
+        assert!(SessionTable::prepare_partial_finish(&text, &ids, 0, None, &tok).is_none());
+        assert!(SessionTable::prepare_partial_finish("different text", &ids, k, None, &tok).is_none());
+    }
+
+    #[test]
+    fn prepare_partial_finish_never_splits_a_special_span() {
+        let tok = toy_tokenizer();
+        let (text, spans) = build_prompt(&[
+            ("<｜begin▁of▁sentence｜>", true),
+            ("<｜System｜>", true),
+            ("a long system prompt with enough text to be reusable across turns. ", false),
+            ("<｜User｜>", true),
+            ("hello", false),
+            ("<｜Assistant｜>", true),
+        ]);
+        let ids = tok.encode(&text);
+        let ends: Vec<usize> = ids.iter().scan(0usize, |at, &id| {
+            *at += tok.token_bytes(id).len();
+            Some(*at)
+        }).collect();
+        let (us, ue) = spans[3];
+        // Widen the special span past <｜User｜> so token boundaries after it fall strictly inside.
+        let mut spans = spans;
+        spans[3] = (us, ue + 20);
+        let k = ends.iter().position(|&e| e > us && e < ue + 20).unwrap() + 1;
+        let pf = SessionTable::prepare_partial_finish(&text, &ids, k, Some(spans), &tok).unwrap();
+        assert_eq!(pf.prompt_len, us, "clamped to the start of the special span");
+        assert_eq!(pf.text, &text[..us]);
+        assert!(pf.special_spans.as_ref().unwrap().iter().all(|&(_, e)| e <= us));
+    }
+
+    #[test]
+    fn prepare_partial_finish_raw_token_ids_and_partial_save_load_reuse() {
+        let tok = toy_tokenizer();
+        // Raw token-id prompt (empty text): keep the ids only.
+        let raw_ids: Vec<u32> = (100..120).collect();
+        let pf = SessionTable::prepare_partial_finish("", &raw_ids, 11, None, &tok).unwrap();
+        assert!(pf.text.is_empty());
+        assert_eq!(pf.ids, &raw_ids[..11]);
+        assert_eq!(pf.prompt_len, 0);
+        assert!(pf.ends.is_empty());
+
+        if !std::path::Path::new("/proc/self").exists() {
+            return; // save/load checks /proc/self (Linux production host)
+        }
+        let (text, spans) = build_prompt(&[
+            ("<｜begin▁of▁sentence｜>", true),
+            ("<｜System｜>", true),
+            ("Line one of the system prompt.\n", false),
+            ("Line two of the system prompt.\n", false),
+            ("<｜User｜>", true),
+            ("hello world", false),
+            ("<｜Assistant｜>", true),
+        ]);
+        let ids = tok.encode(&text);
+        let ends: Vec<usize> = ids.iter().scan(0usize, |at, &id| {
+            *at += tok.token_bytes(id).len();
+            Some(*at)
+        }).collect();
+        let cut = text.find("Line two").unwrap();
+        let k = ends.iter().position(|&e| e == cut).unwrap() + 1;
+        let pf = SessionTable::prepare_partial_finish(&text, &ids, k, Some(spans.clone()), &tok).unwrap();
+        assert_eq!(pf.prompt_len, cut);
+        let mut t = SessionTable::new(8, 1 << 20);
+        let plan = t.plan_begin(&text, Some(&spans), &tok, false);
+        let sid = plan.session_id;
+        t.commit_finish(sid, pf);
+        assert!(!t.sessions[&sid].busy);
+
+        let dir = std::env::temp_dir().join(format!("dsfront-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("front.table");
+        assert_eq!(t.save(&path, 3600), Ok(1));
+        let mut u = SessionTable::new(8, 1 << 20);
+        assert_eq!(u.load(&path, &tok, 3600), Ok(1));
+        let pending = u.plan_begin(&text, Some(&spans), &tok, false);
+        assert_eq!(pending.session_id, sid, "in-place reuse of the partial prefix");
+        assert_eq!(pending.base_session_id, 0);
+        assert_eq!(pending.reused, k);
+        assert!(pending.reused > 0);
+        // GLP isolation: a GLP request never shares KV with a base session
+        let glp = u.plan_begin(&text, Some(&spans), &tok, true);
+        assert_ne!(glp.session_id, sid);
+        assert_eq!(glp.reused, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_images_partial_clamps_mid_image_span() {
+        let ids: Vec<u32> = (0..40).map(|i| 10 + i).collect();
+        let spans = vec![
+            ImageSpanKey { start: 5, rows: 4, hash: 1 },  // 5..9
+            ImageSpanKey { start: 15, rows: 6, hash: 2 }, // 15..21
+        ];
+        let mut t = SessionTable::new(8, 1 << 20);
+        let (plan, _) = t.plan_images(ids.clone(), &spans, false);
+        let sid = plan.session_id;
+        // cut inside the second image span: clamp to its start, keep only the first image
+        assert_eq!(t.finish_images_partial(sid, &ids, &spans, 18), 15);
+        let s = &t.img_sessions[&sid];
+        assert_eq!(s.ids, &ids[..15]);
+        assert_eq!(s.spans, vec![spans[0]]);
+        assert_eq!(s.prompt_len, 15);
+        assert!(!s.busy);
+
+        // cut inside the first image span: clamp to its start (5), keeping no image spans
+        let mut t2 = SessionTable::new(8, 1 << 20);
+        let (plan2, _) = t2.plan_images(ids.clone(), &spans, false);
+        assert_eq!(t2.finish_images_partial(plan2.session_id, &ids, &spans, 7), 5);
+        assert!(t2.img_sessions[&plan2.session_id].spans.is_empty());
+
+        // first image starts at 0: clamping to 0 means nothing can be kept
+        let spans0 = vec![ImageSpanKey { start: 0, rows: 9, hash: 3 }];
+        let mut t3 = SessionTable::new(8, 1 << 20);
+        let (plan3, _) = t3.plan_images(ids.clone(), &spans0, false);
+        assert_eq!(t3.finish_images_partial(plan3.session_id, &ids, &spans0, 7), 0);
+        assert!(t3.img_sessions[&plan3.session_id].ids.is_empty());
     }
 
 }
