@@ -37,7 +37,7 @@ pub const DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT: usize = 2 * DEFAULT_MAX_IMAGE_ROWS;
 /// The most rows `n_images` images can take, before the encoder has said what they do take:
 /// MAX_IMAGE_ROWS each, and no more than the request cap (over it the request is refused anyway).
 pub fn rows_estimate(n_images: usize, max_rows: usize) -> usize {
-    (n_images * MAX_IMAGE_ROWS).min(max_rows.min(MAX_TOTAL_IMAGE_ROWS))
+    n_images.saturating_mul(MAX_IMAGE_ROWS).min(max_rows.min(MAX_TOTAL_IMAGE_ROWS))
 }
 
 /// The rows held by the image requests in flight, against a limit (server.rs `hold_image_rows`).

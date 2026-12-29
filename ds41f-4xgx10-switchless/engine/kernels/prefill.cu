@@ -7771,6 +7771,9 @@ void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, 
   if (g_tune.small == 1 && N % 32 == 0) return launch_gemm16<32, 32, 32, 16, 4, false>(a, st);
   if (g_tune.small == 2 && N % 16 == 0) return launch_gemm16<16, 16, 16, 16, 4, false>(a, st);
   if (g_tune.gate_m > 0 && (N == 384 || N == 128)) {
+    // Short-M router/gate 16x16 tiles saturate all 48 SMs on GB10 (bit-identical K/64 order; inspired by https://github.com/blaesus/dsgx10).
+    if (((N == 384 && M <= 64) || (N == 128 && M <= 128)) && N % 16 == 0)
+      return launch_gemm16<16, 16, 16, 16, 4, false>(a, st);
     if (M <= std::max(g_tune.gate_m, 384)) return launch_gemm16<32, 32, 32, 16, 4, false>(a, st);
     if (M <= 1024 && N % 64 == 0) return launch_gemm16<64, 64, 32, 32, 4, false>(a, st);
   }

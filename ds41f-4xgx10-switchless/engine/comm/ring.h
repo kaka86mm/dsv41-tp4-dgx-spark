@@ -16,8 +16,10 @@
 // turns GPU doorbells into RDMA writes and relays neighbours' data; GPUs only touch memory, so a
 // whole step, collectives included, can be one CUDA graph.
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -77,9 +79,12 @@ struct Options {
   // Pin the proxy thread. X925 cores 5-8 are for comm proxies (9: Engram worker, 15: the engine's
   // main thread); a sleeping core takes up to 433 us to wake, so the proxy spins. -1: no pin.
   int proxy_cpu = 5;
-  // After this long without traffic the proxy polls every idle_poll_us instead of spinning, so an
-  // idle engine does not burn a core; the first collective after that pays ~0.5 ms. 0: always spin.
-  int idle_backoff_ms = 1000;
+  // After this long without traffic the proxy backs off progressively instead of spinning, so an
+  // idle engine does not burn a core: Tier 1 [backoff, 2s) polls every idle_poll_us (50 us),
+  // Tier 2 [2s, 10s) sleeps 250 us, Tier 3 (>= 10s) sleeps 1000 us.
+  // -1: resolve via DSGB10_PROXY_SPIN / DSGB10_PROXY_BACKOFF_MS / DSGB10_RING_IDLE_MS (default 250 ms).
+  // 0: always spin.
+  int idle_backoff_ms = -1;
   int idle_poll_us = 50;
   bool verbose = false;
   // Single-box diagnostics, no network: kLoopProxy - the proxy answers each post by setting the
@@ -175,6 +180,40 @@ class Ring {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Resolve effective proxy idle backoff in ms: explicit >= 0 wins; < 0 reads DSGB10_PROXY_SPIN,
+// DSGB10_PROXY_BACKOFF_MS, then DSGB10_RING_IDLE_MS (default 250 ms).
+inline int resolve_idle_backoff_ms(int opt_ms) {
+  if (opt_ms >= 0) return opt_ms;
+  if (const char* s = std::getenv("DSGB10_PROXY_SPIN"); s && std::atoi(s) != 0) return 0;
+  if (const char* b = std::getenv("DSGB10_PROXY_BACKOFF_MS"); b && *b) {
+    const int v = std::atoi(b);
+    return v < 0 ? 0 : v;
+  }
+  if (const char* e = std::getenv("DSGB10_RING_IDLE_MS"); e && *e) {
+    const int v = std::atoi(e);
+    return v < 0 ? 0 : v;
+  }
+  return 250;
+}
+
+// 3-tier progressive proxy idle sleep (us): 0 during active burst (< backoff_ns),
+// max(idle_poll_us, 50 us) in [backoff_ns, 2s), max(idle_poll_us, 250 us) in [2s, 10s),
+// max(idle_poll_us, 1000 us) at >= 10s. Returns 0 when backoff_ns == 0 (always spin).
+inline int ring_idle_sleep_us(uint64_t idle_ns, uint64_t backoff_ns, int idle_poll_us) {
+  if (backoff_ns == 0 || idle_ns < backoff_ns) return 0;
+  const int poll_us = idle_poll_us > 0 ? idle_poll_us : 50;
+  if (idle_ns >= 10000000000ull) return std::max(poll_us, 1000);
+  if (idle_ns >= 2000000000ull) return std::max(poll_us, 250);
+  return poll_us;
+}
+
+// Convenience overload taking idle_us and backoff_ms (default idle_poll_us = 50 us).
+inline uint32_t ring_idle_sleep_us(uint64_t idle_us, int backoff_ms) {
+  const uint64_t backoff_ns = backoff_ms > 0 ? uint64_t(backoff_ms) * 1000000ull : 0;
+  const uint64_t idle_ns = idle_us > ~uint64_t(0) / 1000ull ? ~uint64_t(0) : idle_us * 1000ull;
+  return uint32_t(ring_idle_sleep_us(idle_ns, backoff_ns, 50));
+}
 
 int rank_from_hostname(const std::string& fleet_file = "");  // -1 if this box is not in the fleet
 

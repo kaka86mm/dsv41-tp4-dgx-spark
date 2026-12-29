@@ -59,33 +59,21 @@ inline uint64_t now_ns() {
       .count();
 }
 
-// The hot-row cache: a CLOCK index over slots of kRowBytes.
-struct RowCache {
-  ClockIndex idx;
-  uint8_t* data = nullptr;
-
-  void init(size_t bytes) {
-    const size_t slots = bytes / kRowBytes;
-    if (!slots) return;
-    data = static_cast<uint8_t*>(big_alloc(slots * kRowBytes));
-    idx.init(slots);
+size_t read_mem_available_bytes() {
+  FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  size_t avail = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    unsigned long long kb = 0;
+    if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+      avail = (size_t)kb * 1024ull;
+      break;
+    }
   }
-  ~RowCache() {
-    if (data) munmap(data, idx.slots() * kRowBytes);
-  }
-  void clear() { idx.clear(); }
-  const uint8_t* find(uint64_t key) {
-    const uint32_t s = idx.find(key);
-    return s == kNoSlot ? nullptr : data + size_t(s) * kRowBytes;
-  }
-  // Returns true if a row was evicted.
-  bool insert(uint64_t key, const uint8_t* rec) {
-    bool evicted;
-    const uint32_t s = idx.insert(key, &evicted);
-    if (s != kNoSlot) std::memcpy(data + size_t(s) * kRowBytes, rec, kRowBytes);
-    return evicted;
-  }
-};
+  std::fclose(f);
+  return avail;
+}
 
 }  // namespace
 
@@ -206,7 +194,8 @@ struct Store::Impl {
   std::thread worker;
 
   std::atomic<uint64_t> st_requests{0}, st_lookups{0}, st_hits{0}, st_joined{0}, st_reads{0}, st_bytes{0},
-      st_evictions{0}, st_pads{0}, st_pf_sub{0}, st_pf_hits{0}, st_pf_dedup{0}, st_pf_issued{0};
+      st_evictions{0}, st_pads{0}, st_pf_sub{0}, st_pf_hits{0}, st_pf_dedup{0}, st_pf_issued{0},
+      st_s3_prom{0}, st_s3_ghost{0}, st_s3_pin{0};
 
   struct BulkMiss {
     uint32_t row = 0;
@@ -277,7 +266,28 @@ struct Store::Impl {
     waiters.resize(max_wait);
     for (size_t i = max_wait; i-- > 0;) free_waiters.push_back(uint32_t(i));
     pf_q.resize(kPfQ);
-    cache.init(cfg.cache_bytes);
+    const char* e_s3 = std::getenv("DSGB10_ENGRAM_S3FIFO");
+    const bool use_s3 = !e_s3 || !*e_s3 || std::atoi(e_s3) != 0;
+    HotCacheBudget hb{};
+    const size_t eff_bytes = engram_hot_cache_bytes(cfg.cache_bytes, &hb);
+    cache.init(eff_bytes, use_s3);
+    if (hb.requested_bytes > 0 || cache.slots() > 0) {
+      if (use_s3) {
+        std::fprintf(stderr,
+                     "engram: rank %d: S3-FIFO hot-RAM cache requested %.1f MiB -> clamped %.1f MiB "
+                     "(MemAvailable %.1f MiB, min_avail %.1f MiB, %zu slots: small %zu, main %zu, ghost %zu, pin_cap %zu)\n",
+                     cfg.rank, hb.requested_bytes / 1048576.0, eff_bytes / 1048576.0,
+                     hb.avail_bytes / 1048576.0, hb.min_avail_bytes / 1048576.0,
+                     cache.slots(), cache.s3.small_cap(), cache.s3.main_cap(),
+                     cache.s3.ghost_cap(), cache.s3.pin_cap());
+      } else {
+        std::fprintf(stderr,
+                     "engram: rank %d: CLOCK cache requested %.1f MiB -> clamped %.1f MiB "
+                     "(MemAvailable %.1f MiB, min_avail %.1f MiB, %zu slots)\n",
+                     cfg.rank, hb.requested_bytes / 1048576.0, eff_bytes / 1048576.0,
+                     hb.avail_bytes / 1048576.0, hb.min_avail_bytes / 1048576.0, cache.slots());
+      }
+    }
     const int want_rings = env_int_clamped("DSGB10_ENGRAM_RINGS", 4, 1, kBulkRingsMax);
     coal_gap = env_int_clamped("DSGB10_ENGRAM_COAL_GAP", 4096, 0, 65536);
     bulk_min_pos = env_int_clamped("DSGB10_ENGRAM_BULK_MIN", 1024, 0, 1 << 30);
@@ -388,7 +398,7 @@ struct Store::Impl {
     if (sleeping.load(std::memory_order_seq_cst)) wake();
   }
   void prefetch(int layer, const uint32_t* ids, int n_pos) {
-    if (layer < 0 || layer >= kLayers || !ids || n_pos <= 0 || !cfg.cache_bytes) return;
+    if (layer < 0 || layer >= kLayers || !ids || n_pos <= 0 || !cache.slots()) return;
     uint32_t t = pf_tail.load(std::memory_order_relaxed);
     const uint32_t h = pf_head.load(std::memory_order_acquire);
     uint64_t pushed = 0;
@@ -413,6 +423,13 @@ struct Store::Impl {
   void wake() {
     futex_word.fetch_add(1, std::memory_order_seq_cst);
     syscall(SYS_futex, &futex_word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+  }
+
+  void refresh_s3_stats() {
+    if (!cache.use_s3fifo) return;
+    st_s3_prom.store(cache.promotions(), std::memory_order_relaxed);
+    st_s3_ghost.store(cache.ghost_hits(), std::memory_order_relaxed);
+    st_s3_pin.store(cache.pinned_slots(), std::memory_order_relaxed);
   }
 
   // ---- worker ----
@@ -521,13 +538,21 @@ struct Store::Impl {
       if (blocked || yield) break;
       a.scanned = true;
       did = true;
-      if (a.pending == 0) complete(a);
+      if (a.pending == 0) {
+        if (lookups) st_lookups.fetch_add(lookups, std::memory_order_relaxed);
+        if (hits) st_hits.fetch_add(hits, std::memory_order_relaxed);
+        if (joined) st_joined.fetch_add(joined, std::memory_order_relaxed);
+        lookups = hits = joined = 0;
+        refresh_s3_stats();
+        complete(a);
+      }
       q_scan++;
       if (q_scan != tail) break;  // finish this request, then let issue()/submit() run
     }
-    st_lookups.fetch_add(lookups, std::memory_order_relaxed);
-    st_hits.fetch_add(hits, std::memory_order_relaxed);
-    st_joined.fetch_add(joined, std::memory_order_relaxed);
+    if (lookups) st_lookups.fetch_add(lookups, std::memory_order_relaxed);
+    if (hits) st_hits.fetch_add(hits, std::memory_order_relaxed);
+    if (joined) st_joined.fetch_add(joined, std::memory_order_relaxed);
+    refresh_s3_stats();
     retire();
     return did;
   }
@@ -572,6 +597,7 @@ struct Store::Impl {
     pf_head.store(h, std::memory_order_release);
     if (hits) st_pf_hits.fetch_add(hits, std::memory_order_relaxed);
     if (dedup) st_pf_dedup.fetch_add(dedup, std::memory_order_relaxed);
+    refresh_s3_stats();
     return did;
   }
 
@@ -736,6 +762,7 @@ struct Store::Impl {
     }
     Miss& m = misses[s.miss];
     if (cache.insert(m.key, rec)) st_evictions.fetch_add(1, std::memory_order_relaxed);
+    refresh_s3_stats();
     for (uint32_t wi = m.waiters; wi != kNone;) {
       const Waiter w = waiters[wi];
       std::memcpy(w.dest, rec, kRowBytes);
@@ -1033,6 +1060,7 @@ struct Store::Impl {
       st_lookups.fetch_add(lookups, std::memory_order_relaxed);
       st_hits.fetch_add(hits, std::memory_order_relaxed);
       st_joined.fetch_add(joined, std::memory_order_relaxed);
+      refresh_s3_stats();
       a.scanned = true;
       complete(a);
       ++q_scan;
@@ -1086,6 +1114,7 @@ struct Store::Impl {
       const uint8_t* rec = bulk_waiters[m.first_waiter].dest;
       if (cache.insert(key_of(layer, m.row), rec)) ++evictions;
     }
+    refresh_s3_stats();
     uint64_t total_read_bytes = 0;
     for (const BulkSpan& s : bulk_spans) total_read_bytes += s.read_len;
     st_lookups.fetch_add(lookups, std::memory_order_relaxed);
@@ -1108,8 +1137,13 @@ struct Store::Impl {
       CPU_SET(cfg.cpu, &set);
       pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     }
-    const uint64_t spin_ns = cfg.spin_us < 0 ? ~uint64_t(0) : uint64_t(cfg.spin_us) * 1000;
-    const uint64_t ka_ns = uint64_t(cfg.keepalive_ms < 0 ? 0 : cfg.keepalive_ms) * 1000000;
+    const uint64_t spin_ns = resolve_engram_spin_ns(cfg.spin_us, std::getenv("DSGB10_ENGRAM_SPIN_US"));
+    const int idle_ka_ms = cfg.idle_keepalive_ms >= 0
+                               ? cfg.idle_keepalive_ms
+                               : [] {
+                                   const char* e = std::getenv("DSGB10_ENGRAM_IDLE_KA_MS");
+                                   return (e && *e) ? std::atoi(e) : 50;
+                                 }();
     uint64_t last = now_ns();
     last_io = last;
     for (;;) {
@@ -1149,16 +1183,21 @@ struct Store::Impl {
           q_head.load(std::memory_order_relaxed) == q_tail.load(std::memory_order_acquire)) {
         pf_head.store(pf_tail.load(std::memory_order_acquire), std::memory_order_release);
         cache.clear();
+        st_s3_prom.store(0, std::memory_order_relaxed);
+        st_s3_ghost.store(0, std::memory_order_relaxed);
+        st_s3_pin.store(0, std::memory_order_relaxed);
         clear_state.store(2, std::memory_order_release);
         continue;
       }
       const uint64_t t = now_ns();
+      const uint64_t idle_ns = t > last ? (t - last) : 0;
+      const uint64_t ka_ns = engram_keepalive_ns(idle_ns, cfg.keepalive_ms, idle_ka_ms);
       if (ka_ns && !ka_inflight && !n_inflight_reads && t - last_io >= ka_ns) {
         keepalive();
         ring->submit();
         continue;
       }
-      if (t - last < spin_ns) continue;  // spin: lowest latency for the next request or completion
+      if (idle_ns < spin_ns) continue;  // spin: lowest latency for the next request or completion
       if (n_inflight_reads || ring->sq_pending()) {
         ring->submit(n_inflight_reads ? 1 : 0);  // block until a read completes or flush pending SQEs
         continue;
@@ -1319,7 +1358,63 @@ StoreStats Store::stats() const {
   s.pf_hits = impl_->st_pf_hits.load(std::memory_order_relaxed);
   s.pf_dedup = impl_->st_pf_dedup.load(std::memory_order_relaxed);
   s.pf_issued = impl_->st_pf_issued.load(std::memory_order_relaxed);
+  s.s3_promotions = impl_->st_s3_prom.load(std::memory_order_relaxed);
+  s.s3_ghost_hits = impl_->st_s3_ghost.load(std::memory_order_relaxed);
+  s.s3_pinned_slots = impl_->st_s3_pin.load(std::memory_order_relaxed);
   return s;
+}
+
+size_t Store::lazy_cache_bytes() const { return impl_->cache.lazy_bytes(); }
+
+HotCacheBudget clamp_engram_hot_cache_bytes(size_t requested_bytes, size_t mem_avail_bytes, size_t min_avail_bytes) {
+  HotCacheBudget b{};
+  b.requested_bytes = requested_bytes;
+  b.avail_bytes = mem_avail_bytes;
+  b.min_avail_bytes = min_avail_bytes;
+  if (!requested_bytes) return b;
+  size_t bytes = requested_bytes;
+  if (mem_avail_bytes > 0) {
+    if (mem_avail_bytes <= min_avail_bytes) {
+      b.clamped_bytes = 0;
+      return b;
+    }
+    // Worst-case S3-FIFO footprint per 264 B row: data (264 B) + keys/freq/queue/pinned/rings/ghost/
+    // hash tables (worst-case pow2 doubling: ~56.6 B -> bounded conservatively by 60 B/slot -> 324 B total).
+    const size_t headroom = mem_avail_bytes - min_avail_bytes;
+    const size_t denom = size_t(kRowBytes + 60);
+    const size_t max_data = (headroom / denom) * size_t(kRowBytes) +
+                            ((headroom % denom) * size_t(kRowBytes)) / denom;
+    if (bytes > max_data) bytes = max_data;
+  }
+  b.clamped_bytes = bytes;
+  return b;
+}
+
+size_t engram_hot_cache_bytes(size_t requested_bytes, HotCacheBudget* budget) {
+  constexpr size_t kDefaultHotBytes = size_t(1536) << 20;  // 1536 MiB/rank default when auto
+  // Resolve explicit HOT_MIB override / auto default BEFORE any /proc/meminfo clamp, so a missing
+  // /proc/meminfo (avail == 0) can never return ~size_t(0).
+  size_t bytes = (requested_bytes == ~size_t(0)) ? kDefaultHotBytes : requested_bytes;
+  if (const char* e = std::getenv("DSGB10_ENGRAM_HOT_MIB"); e && *e) {
+    const long mib = std::atol(e);
+    bytes = mib > 0 ? (size_t(mib) << 20) : 0;
+  }
+  size_t min_avail = size_t(6656) << 20;  // 6.5 GiB default RAM floor
+  if (const char* m = std::getenv("DSGB10_ENGRAM_MIN_AVAIL_MIB"); m && *m) {
+    const long mib = std::atol(m);
+    min_avail = mib > 0 ? (size_t(mib) << 20) : 0;
+  }
+  // DSGB10_STORE_MIN_AVAIL_GIB is the RAM floor; DSGB10_KEEP_GIB is disk-tier only.
+  if (const char* k = std::getenv("DSGB10_STORE_MIN_AVAIL_GIB"); k && *k) {
+    const double gib = std::atof(k);
+    if (gib > 0.0) {
+      const size_t keep = (size_t)(gib * 1073741824.0);
+      if (keep > min_avail) min_avail = keep;
+    }
+  }
+  const HotCacheBudget b = clamp_engram_hot_cache_bytes(bytes, read_mem_available_bytes(), min_avail);
+  if (budget) *budget = b;
+  return b.clamped_bytes;
 }
 
 void Store::clear_cache() {

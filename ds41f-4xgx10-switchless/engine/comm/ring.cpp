@@ -14,9 +14,14 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstdarg>
 #include <chrono>
@@ -658,6 +663,10 @@ struct Ring::Impl {
   Link to_opp[kDomains];  // direct mode only: straight to the opposite rank
   bool direct = false;
   int direct_mode = 0;
+  uint32_t direct_max_bytes = 0;  // DSGB10_RING_DIRECT_MAX: 0=unlimited; n > limit uses 0-drop RDMA relay
+  bool use_direct(uint32_t n) const {
+    return direct && (direct_max_bytes == 0 || n <= direct_max_bytes);
+  }
   bool merge = false;
   bool ring_opp = false;  // DSGB10_RING_DIRECT=3: opposite rank via per-domain hairpinned ring transit
   int rs_bal = 0;      // direct mode: how a reduce-scatter's neighbour quarters use the two domains (Options::rs_bal)
@@ -677,7 +686,7 @@ struct Ring::Impl {
   }
   bool use_cut(uint32_t op, uint32_t n, uint32_t a_len) const {
     const int ns_cfg = (op == kOpReduceScatter) ? nslices_rs : nslices_ax;
-    if (direct || cut_from <= 0 || ns_cfg <= 1 || n < opt.split_domains_from) return false;
+    if (use_direct(n) || cut_from <= 0 || ns_cfg <= 1 || n < opt.split_domains_from) return false;
     const int ns = slices_for(op, a_len);
     const uint32_t need = std::max<uint32_t>((uint32_t)cut_from, (uint32_t)ns * 64u);
     return a_len >= need;
@@ -727,6 +736,7 @@ struct Ring::Impl {
   void proxy_loop();
   bool post_chain(Link& l, ibv_send_wr* wrs, int n, bool use_rqp = false);
   int poll(Link& l);
+  static void mark_relay_done(uint64_t s, uint64_t& wm, uint64_t& ma, uint64_t& mb, bool is_a, bool is_b);
   void post_direct(uint64_t seq, uint32_t n, uint32_t op);
   void post_opp(uint64_t seq, uint32_t n, uint32_t op);
   void post_relay(bool to_prev, uint64_t seq, uint32_t n, uint32_t op);
@@ -746,6 +756,7 @@ int rank_from_hostname(const std::string& fleet_file) {
 Ring::Ring(const Options& o) : impl_(new Impl) {
   Impl& I = *impl_;
   I.opt = o;
+  I.opt.idle_backoff_ms = resolve_idle_backoff_ms(o.idle_backoff_ms);
   const bool net = o.mode == Options::kRing;
   if (net) {
     const char* e = std::getenv("DSGB10_RING_DIRECT");
@@ -754,6 +765,22 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     I.direct = v != 0;
     I.merge = v >= 2;
     I.ring_opp = v >= 3;
+    const char* dm = std::getenv("DSGB10_RING_DIRECT_MAX");
+    if (dm) {
+      const char* p = dm;
+      while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+      if (*p) {
+        if (*p == '-') die("comm: DSGB10_RING_DIRECT_MAX must be >= 0");
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long parsed = std::strtoul(p, &end, 10);
+        if (errno == ERANGE || end == p || parsed > 0xfffffffful)
+          die("comm: bad DSGB10_RING_DIRECT_MAX '%s'", dm);
+        while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (*end != '\0') die("comm: bad DSGB10_RING_DIRECT_MAX '%s'", dm);
+        I.direct_max_bytes = uint32_t(parsed);
+      }
+    }
     const char* b = std::getenv("DSGB10_RING_RSBAL");
     I.rs_bal = o.rs_bal >= 0 ? o.rs_bal : (b ? atoi(b) : 0);
     const char* cs = std::getenv("DSGB10_COMM_STATS");
@@ -880,12 +907,49 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
   I.tr.assign(o.trace > 0 ? o.trace + 2 : 0, TraceRec{});
   barrier();  // every QP is ready to receive before anyone sends
   if (o.mode != Options::kLoopNone) I.proxy = std::thread([&I] {
-    if (I.opt.proxy_cpu >= 0) {
+    int pcpu = I.opt.proxy_cpu;
+    if (const char* ep = std::getenv("DSGB10_PROXY_CPU"); ep && *ep) pcpu = std::atoi(ep);
+    else if (pcpu == 5 && sysconf(_SC_NPROCESSORS_ONLN) >= 20) pcpu = 19;
+    const char* no_aff = std::getenv("DSGB10_NO_AFFINITY");
+    if (pcpu >= 0 && pcpu < CPU_SETSIZE && !(no_aff && *no_aff && std::atoi(no_aff) != 0)) {
       cpu_set_t cs;
       CPU_ZERO(&cs);
-      CPU_SET(I.opt.proxy_cpu, &cs);
+      CPU_SET(pcpu, &cs);
       pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
     }
+#ifdef __linux__
+#ifdef SYS_sched_getattr
+    struct {
+      uint32_t size, policy;
+      uint64_t flags;
+      int32_t nice;
+      uint32_t prio;
+      uint64_t rt, dl, per;
+      uint32_t umin, umax;
+    } sa{};
+    sa.size = sizeof(sa);
+    if (syscall(SYS_sched_getattr, 0, &sa, sizeof(sa), 0u) == 0) {
+      sa.size = sizeof(sa);
+      sa.flags |= 0x20ull;  // SCHED_ATTR_SIZE_VER1: uclamp_min/uclamp_max
+      sa.umin = 1024u;
+      syscall(SYS_sched_setattr, 0, &sa, 0u);
+    }
+#endif
+    setpriority(PRIO_PROCESS, 0, -20);
+    bool ok_fifo = false;
+    if (I.opt.idle_backoff_ms > 0) {
+      if (FILE* fp = std::fopen("/proc/sys/kernel/sched_rt_runtime_us", "r")) {
+        long v = 0;
+        if (std::fscanf(fp, "%ld", &v) == 1 && v < 0) ok_fifo = true;
+        std::fclose(fp);
+      }
+    }
+    if (ok_fifo) {
+      sched_param sp{};
+      sp.sched_priority = 50;
+      pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    }
+#endif
     if (I.opt.mode == Options::kRing) I.proxy_loop();
     else I.loopback_loop();
   });
@@ -894,7 +958,16 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     std::fprintf(stderr, "comm: rank %d (%s) up, region %zu bytes, cap %zu, mtu %d, inline %u%s%s\n", I.rank,
                  I.F ? I.F->rank[I.rank].name.c_str() : "loop", I.region.size, I.L.cap,
                  128 << I.to_next[0].mtu, I.to_next[0].max_inline, I.to_next[0].qpx ? " (td+qp_ex)" : "",
-                 I.direct ? (I.ring_opp ? ", direct to the opposite rank (ring hairpin, no relays), merged small writes" : (I.merge ? ", direct to the opposite rank (no relays), merged small writes" : ", direct to the opposite rank (no relays)")) : "");
+                 I.direct ? (I.direct_max_bytes > 0
+                                 ? (I.ring_opp ? ", hybrid direct/relay (ring hairpin), merged small writes"
+                                               : (I.merge ? ", hybrid direct/relay, merged small writes" : ", hybrid direct/relay"))
+                                 : (I.ring_opp ? ", direct to the opposite rank (ring hairpin, no relays), merged small writes"
+                                               : (I.merge ? ", direct to the opposite rank (no relays), merged small writes"
+                                                          : ", direct to the opposite rank (no relays)")))
+                            : "");
+  if (I.direct && I.direct_max_bytes)
+    std::fprintf(stderr, "comm: rank %d direct_max_bytes %u (n > %u uses 0-drop RDMA relay)\n", I.rank,
+                 I.direct_max_bytes, I.direct_max_bytes);
   if (I.rs_bal || I.stats_s)
     std::fprintf(stderr, "comm: rank %d reduce-scatter domain balance %d%s, stats every %d s\n", I.rank, I.rs_bal,
                  I.direct ? "" : " (ignored: not direct)", I.stats_s);
@@ -943,8 +1016,9 @@ void Ring::Impl::bootstrap() {
     mine_next[d] = to_next[d].me;
     mine_prev[d] = to_prev[d].me;
   }
-  int32_t hello[8] = {rank, (int32_t)L.cap, direct_mode, cut_from, nslices_ax, nslices_rs, ro_mode, relay_slack};
-  int32_t got_n[8], got_p[8];
+  int32_t hello[9] = {rank, (int32_t)L.cap, direct_mode, cut_from, nslices_ax, nslices_rs, ro_mode, relay_slack,
+                      (int32_t)direct_max_bytes};
+  int32_t got_n[9], got_p[9];
   send_all(sock_next, hello, sizeof hello);
   send_all(sock_prev, hello, sizeof hello);
   recv_all(sock_next, got_n, sizeof got_n);
@@ -962,6 +1036,9 @@ void Ring::Impl::bootstrap() {
     die("comm: ranks disagree on read-only mode (DSGB10_RING_RO: %d/%d/%d)", hello[6], got_n[6], got_p[6]);
   if (got_n[7] != hello[7] || got_p[7] != hello[7])
     die("comm: ranks disagree on relay slack (DSGB10_RING_RSLACK: %d/%d/%d)", hello[7], got_n[7], got_p[7]);
+  if (got_n[8] != hello[8] || got_p[8] != hello[8])
+    die("comm: ranks disagree on direct max bytes (DSGB10_RING_DIRECT_MAX: %u/%u/%u)", (uint32_t)hello[8],
+        (uint32_t)got_n[8], (uint32_t)got_p[8]);
   send_all(sock_next, mine_next, sizeof mine_next);
   send_all(sock_prev, mine_prev, sizeof mine_prev);
   recv_all(sock_next, theirs_next, sizeof theirs_next);
@@ -1089,6 +1166,20 @@ std::string Ring::describe() const {
 
 // ---------------------------------------------------------------- proxy
 
+void Ring::Impl::mark_relay_done(uint64_t s, uint64_t& wm, uint64_t& ma, uint64_t& mb, bool is_a, bool is_b) {
+  if (s <= wm) return;
+  const uint64_t diff = s - wm - 1;
+  if (diff >= 64)
+    die("comm: relay completion watermark lagging (wm %lu seq %lu)", (unsigned long)wm, (unsigned long)s);
+  if (is_a) ma |= (1ull << diff);
+  if (is_b) mb |= (1ull << diff);
+  while ((ma & 1ull) && (mb & 1ull)) {
+    ++wm;
+    ma >>= 1;
+    mb >>= 1;
+  }
+}
+
 int Ring::Impl::poll(Link& l) {
   ibv_wc wc[16];
   int n = ibv_poll_cq(l.cq, 16, wc);
@@ -1099,32 +1190,18 @@ int Ring::Impl::poll(Link& l) {
       die("comm: rank %d work completion error %s (wr_id %lx)", rank, ibv_wc_status_str(wc[i].status),
           (unsigned long)wc[i].wr_id);
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
-    auto mark_done = [&](uint64_t s, uint64_t& wm, uint64_t& ma, uint64_t& mb, bool is_a, bool is_b) {
-      if (s <= wm) return;
-      const uint64_t diff = s - wm - 1;
-      if (diff >= 64)
-        die("comm: rank %d relay completion watermark lagging (wm %lu seq %lu)", rank, (unsigned long)wm,
-            (unsigned long)s);
-      if (is_a) ma |= (1ull << diff);
-      if (is_b) mb |= (1ull << diff);
-      while ((ma & 1ull) && (mb & 1ull)) {
-        ++wm;
-        ma >>= 1;
-        mb >>= 1;
-      }
-    };
     if (kind == kWrRelayToPrev)
-      mark_done(seq, done_relay_prev, done_mask_prev_a, done_mask_prev_b, true, true);
+      mark_relay_done(seq, done_relay_prev, done_mask_prev_a, done_mask_prev_b, true, true);
     else if (kind == kWrRelayToPrevA)
-      mark_done(seq, done_relay_prev, done_mask_prev_a, done_mask_prev_b, true, false);
+      mark_relay_done(seq, done_relay_prev, done_mask_prev_a, done_mask_prev_b, true, false);
     else if (kind == kWrRelayToPrevB)
-      mark_done(seq, done_relay_prev, done_mask_prev_a, done_mask_prev_b, false, true);
+      mark_relay_done(seq, done_relay_prev, done_mask_prev_a, done_mask_prev_b, false, true);
     else if (kind == kWrRelayToNext)
-      mark_done(seq, done_relay_next, done_mask_next_a, done_mask_next_b, true, true);
+      mark_relay_done(seq, done_relay_next, done_mask_next_a, done_mask_next_b, true, true);
     else if (kind == kWrRelayToNextA)
-      mark_done(seq, done_relay_next, done_mask_next_a, done_mask_next_b, true, false);
+      mark_relay_done(seq, done_relay_next, done_mask_next_a, done_mask_next_b, true, false);
     else if (kind == kWrRelayToNextB)
-      mark_done(seq, done_relay_next, done_mask_next_a, done_mask_next_b, false, true);
+      mark_relay_done(seq, done_relay_next, done_mask_next_a, done_mask_next_b, false, true);
     else if (kind == kWrStat) {
       StatPend& P = sp[seq % 16];
       if (++P.cqes == P.chains) P.sent_ns = now_ns();
@@ -1264,9 +1341,10 @@ struct Chain {
 // relays part A onward to the opposite rank, so A is sent first, with its own flag. Large
 // contributions send A on domain 0 and B on domain 1 at the same time; consumers wait for both.
 void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
+  const bool dir = use_direct(n);
   // In direct/hairpinned ring mode, the opposite rank traverses 2 hops (always the critical path).
   // Post to_opp first so it hits the wire ahead of 1-hop neighbor traffic (and runs domain 1 in parallel on small msgs).
-  if (direct) post_opp(seq, n, op);
+  if (dir) post_opp(seq, n, op);
   const int p = seq % kSlots;
   const uint8_t* mine = base + L.send[p];
   const bool split = n >= opt.split_domains_from;
@@ -1286,9 +1364,9 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
       direct_segs(op, rank, sd.to_next, n, opt.rs_slow_pct, a, b);
       // Direct mode: nobody relays. An all-exchange still sends each neighbour all of it (A and B); a
       // reduce-scatter sends a neighbour only its own quarter (B), with A's flag for the waiters.
-      if (direct && op == kOpReduceScatter) a.len = 0;
+      if (dir && op == kOpReduceScatter) a.len = 0;
       Chain c;
-      if (direct && merge) {
+      if (dir && merge) {
         // nobody relays, so A need not go first: the neighbour's bytes in one write, both flags in one
         if (op == kOpReduceScatter) c.write(*sd.l[0], mine + b.off, b.len, sd.buf + b.off, ro_mode);
         else c.write(*sd.l[0], mine, n, sd.buf, ro_mode);
@@ -1309,8 +1387,8 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
       const Side& sd = sides[i];
       Seg a, b;
       direct_segs(op, rank, sd.to_next, n, opt.rs_slow_pct, a, b);
-      if (direct && op == kOpReduceScatter) a.len = 0;
-      if (direct && op == kOpReduceScatter && rs_bal) {
+      if (dir && op == kOpReduceScatter) a.len = 0;
+      if (dir && op == kOpReduceScatter && rs_bal) {
         // nobody relays, so A is empty and today's B (the neighbour's whole quarter) loads domain 1 with 2.5 quarters
         // against domain 0's 0.5. Spread it: in halves (1), or next's on domain 0 and prev's on domain 1 (2). The
         // bytes land where they did; flag A follows what domain 0 carries, flag B what domain 1 carries.
@@ -1546,6 +1624,10 @@ void Ring::Impl::stat_print() {
 
 // Diagnostics: answer each GPU post by setting the eight wait flags locally.
 void Ring::Impl::loopback_loop() {
+  const uint64_t backoff_ns = (uint64_t)opt.idle_backoff_ms * 1000000ull;
+  uint64_t last_work = backoff_ns ? now_ns() : 0;
+  unsigned rounds = 0;
+  bool worked = false;
   while (!stop.load(std::memory_order_relaxed)) {
     Flag* f = flag(next_post % kSlots, kPost);
     if (load_acquire(&f->seq) == next_post) {
@@ -1554,6 +1636,22 @@ void Ring::Impl::loopback_loop() {
         __atomic_store_n(&flag(p, k)->seq, next_post, __ATOMIC_RELEASE);
       st.posted++;
       next_post++;
+      worked = true;
+    }
+    if (backoff_ns && ++rounds == 1024) {
+      rounds = 0;
+      const uint64_t t = now_ns();
+      if (worked) {
+        last_work = t;
+        worked = false;
+      } else {
+        const uint64_t idle_ns = t > last_work ? t - last_work : 0;
+        const int sleep_us = ring_idle_sleep_us(idle_ns, backoff_ns, opt.idle_poll_us);
+        if (sleep_us > 0) {
+          usleep(sleep_us);
+          rounds = 1023;  // backed off: check after every round
+        }
+      }
     }
   }
 }
@@ -1563,73 +1661,80 @@ void Ring::Impl::loopback_loop() {
 // other direction has completed. The neighbour that next overwrites the buffer relay s - 1 read
 // from (with s - 1 + kSlots) must first consume s, which needs relay s: so by then this rank's NIC
 // is done with that buffer. The thread spins while there is traffic; after opt.idle_backoff_ms
-// without any, it polls every opt.idle_poll_us (checked every 1024 rounds, off the hot path).
+// without any, it backs off in 3 tiers via ring_idle_sleep_us (checked every 1024 rounds, off the
+// hot path).
 void Ring::Impl::proxy_loop() {
   const uint64_t backoff_ns = (uint64_t)opt.idle_backoff_ms * 1000000ull;
   uint64_t last_work = now_ns();
   unsigned rounds = 0;
   bool worked = false;
   while (!stop.load(std::memory_order_relaxed)) {
-    {
-      Flag* f = flag(next_post % kSlots, kPost);
-      if (load_acquire(&f->seq) == next_post) {
-        io_fence();
-        if (next_post < tr.size()) tr[next_post].post = now_ns();
-        if (stats_s) {
-          StatPend& P = sp[next_post % 16];
-          P.post_ns = now_ns(), P.sent_ns = 0, P.chains = P.cqes = 0;
-          P.nbytes = load_relaxed(&f->nbytes), P.op = load_relaxed(&f->op);
-        }
-        post_direct(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op));
-        next_post++;
-        worked = true;
-      }
-    }
-    if (!direct) {
+    if (!direct || direct_max_bytes > 0) {
       const int p = next_relay_prev % kSlots;
       if (relay_slice_prev == 0) {
-        if (done_relay_next + (uint64_t)relay_slack < next_relay_prev) {
-          for (int d = 0; d < kDomains; d++)
-            if (to_next[d].pending_cqe > 0 && poll(to_next[d])) worked = true;
-        }
-        if (done_relay_next + (uint64_t)relay_slack >= next_relay_prev) {
-          Flag* f0 = flag(p, kFromNextA0);
-          Flag* fa = flag(p, kFromNextA);
-          if (load_acquire(&f0->seq) == next_relay_prev) {
-            relay_n_prev = load_relaxed(&f0->nbytes);
-            relay_op_prev = load_relaxed(&f0->op);
-            const Seg r = relay_seg(relay_op_prev, rank, true, relay_n_prev, opt.rs_slow_pct);
-            relay_ns_prev = slices_for(relay_op_prev, r.len);
-            int s_end = 1;
-            while (s_end < relay_ns_prev &&
-                   load_acquire(&flag(p, slice_flag_idx(true, s_end, relay_ns_prev))->seq) == next_relay_prev)
-              s_end++;
-            io_fence();
-            post_relay_slices(true, next_relay_prev, relay_n_prev, relay_op_prev, 0, s_end, relay_ns_prev);
-            if (next_relay_prev < tr.size()) tr[next_relay_prev].relay[0] = now_ns();
-            if (s_end == relay_ns_prev) {
-              relay_slice_prev = 0;
-              next_relay_prev++;
-            } else {
-              relay_slice_prev = s_end;
-            }
+        Flag* fa_chk = flag(p, kFromNextA);
+        if (direct && direct_max_bytes > 0 && load_acquire(&fa_chk->seq) == next_relay_prev &&
+            use_direct(load_relaxed(&fa_chk->nbytes))) {
+          if (done_relay_prev + 1 < next_relay_prev) {
+            for (int d = 0; d < kDomains; d++)
+              if (to_prev[d].pending_cqe > 0 && poll(to_prev[d])) worked = true;
+          }
+          if (done_relay_prev + (uint64_t)kSlots >= next_relay_prev) {
+            mark_relay_done(next_relay_prev, done_relay_prev, done_mask_prev_a, done_mask_prev_b, true, true);
+            next_relay_prev++;
             worked = true;
-          } else if (load_acquire(&fa->seq) == next_relay_prev) {
-            const uint32_t nb = load_relaxed(&fa->nbytes), op = load_relaxed(&fa->op);
-            const Seg r = relay_seg(op, rank, true, nb, opt.rs_slow_pct);
-            if (!use_cut(op, nb, r.len)) {
+          }
+        } else {
+          if (done_relay_next + (uint64_t)relay_slack < next_relay_prev) {
+            for (int d = 0; d < kDomains; d++)
+              if (to_next[d].pending_cqe > 0 && poll(to_next[d])) worked = true;
+          }
+          if (done_relay_next + (uint64_t)relay_slack >= next_relay_prev) {
+            Flag* f0 = flag(p, kFromNextA0);
+            Flag* fa = flag(p, kFromNextA);
+            if (load_acquire(&f0->seq) == next_relay_prev) {
+              relay_n_prev = load_relaxed(&f0->nbytes);
+              relay_op_prev = load_relaxed(&f0->op);
+              const Seg r = relay_seg(relay_op_prev, rank, true, relay_n_prev, opt.rs_slow_pct);
+              relay_ns_prev = slices_for(relay_op_prev, r.len);
+              int s_end = 1;
+              while (s_end < relay_ns_prev &&
+                     load_acquire(&flag(p, slice_flag_idx(true, s_end, relay_ns_prev))->seq) == next_relay_prev)
+                s_end++;
               io_fence();
-              post_relay(true, next_relay_prev, nb, op);
+              post_relay_slices(true, next_relay_prev, relay_n_prev, relay_op_prev, 0, s_end, relay_ns_prev);
               if (next_relay_prev < tr.size()) tr[next_relay_prev].relay[0] = now_ns();
-              next_relay_prev++;
+              if (s_end == relay_ns_prev) {
+                relay_slice_prev = 0;
+                next_relay_prev++;
+              } else {
+                relay_slice_prev = s_end;
+              }
               worked = true;
+            } else if (load_acquire(&fa->seq) == next_relay_prev) {
+              const uint32_t nb = load_relaxed(&fa->nbytes), op = load_relaxed(&fa->op);
+              if (!use_direct(nb)) {
+                const Seg r = relay_seg(op, rank, true, nb, opt.rs_slow_pct);
+                if (!use_cut(op, nb, r.len)) {
+                  io_fence();
+                  post_relay(true, next_relay_prev, nb, op);
+                  if (next_relay_prev < tr.size()) tr[next_relay_prev].relay[0] = now_ns();
+                  next_relay_prev++;
+                  worked = true;
+                }
+              }
+            }
+          } else if (held_prev != next_relay_prev) {
+            Flag* f0_wait = flag(p, kFromNextA0);
+            Flag* fa_wait = flag(p, kFromNextA);
+            const bool a0_wait = (load_acquire(&f0_wait->seq) == next_relay_prev);
+            const bool a_wait =
+                (load_acquire(&fa_wait->seq) == next_relay_prev && !use_direct(load_relaxed(&fa_wait->nbytes)));
+            if (a0_wait || a_wait) {
+              held_prev = next_relay_prev;
+              st.relay_waits++;
             }
           }
-        } else if (held_prev != next_relay_prev &&
-                   (load_acquire(&flag(p, kFromNextA0)->seq) == next_relay_prev ||
-                    load_acquire(&flag(p, kFromNextA)->seq) == next_relay_prev)) {
-          held_prev = next_relay_prev;
-          st.relay_waits++;
         }
       } else {
         int s_end = relay_slice_prev;
@@ -1649,51 +1754,72 @@ void Ring::Impl::proxy_loop() {
         }
       }
     }
-    if (!direct) {
+    if (!direct || direct_max_bytes > 0) {
       const int p = next_relay_next % kSlots;
       if (relay_slice_next == 0) {
-        if (done_relay_prev + (uint64_t)relay_slack < next_relay_next) {
-          for (int d = 0; d < kDomains; d++)
-            if (to_prev[d].pending_cqe > 0 && poll(to_prev[d])) worked = true;
-        }
-        if (done_relay_prev + (uint64_t)relay_slack >= next_relay_next) {
-          Flag* f0 = flag(p, kFromPrevA0);
-          Flag* fa = flag(p, kFromPrevA);
-          if (load_acquire(&f0->seq) == next_relay_next) {
-            relay_n_next = load_relaxed(&f0->nbytes);
-            relay_op_next = load_relaxed(&f0->op);
-            const Seg r = relay_seg(relay_op_next, rank, false, relay_n_next, opt.rs_slow_pct);
-            relay_ns_next = slices_for(relay_op_next, r.len);
-            int s_end = 1;
-            while (s_end < relay_ns_next &&
-                   load_acquire(&flag(p, slice_flag_idx(false, s_end, relay_ns_next))->seq) == next_relay_next)
-              s_end++;
-            io_fence();
-            post_relay_slices(false, next_relay_next, relay_n_next, relay_op_next, 0, s_end, relay_ns_next);
-            if (next_relay_next < tr.size()) tr[next_relay_next].relay[1] = now_ns();
-            if (s_end == relay_ns_next) {
-              relay_slice_next = 0;
-              next_relay_next++;
-            } else {
-              relay_slice_next = s_end;
-            }
+        Flag* fa_chk = flag(p, kFromPrevA);
+        if (direct && direct_max_bytes > 0 && load_acquire(&fa_chk->seq) == next_relay_next &&
+            use_direct(load_relaxed(&fa_chk->nbytes))) {
+          if (done_relay_next + 1 < next_relay_next) {
+            for (int d = 0; d < kDomains; d++)
+              if (to_next[d].pending_cqe > 0 && poll(to_next[d])) worked = true;
+          }
+          if (done_relay_next + (uint64_t)kSlots >= next_relay_next) {
+            mark_relay_done(next_relay_next, done_relay_next, done_mask_next_a, done_mask_next_b, true, true);
+            next_relay_next++;
             worked = true;
-          } else if (load_acquire(&fa->seq) == next_relay_next) {
-            const uint32_t nb = load_relaxed(&fa->nbytes), op = load_relaxed(&fa->op);
-            const Seg r = relay_seg(op, rank, false, nb, opt.rs_slow_pct);
-            if (!use_cut(op, nb, r.len)) {
+          }
+        } else {
+          if (done_relay_prev + (uint64_t)relay_slack < next_relay_next) {
+            for (int d = 0; d < kDomains; d++)
+              if (to_prev[d].pending_cqe > 0 && poll(to_prev[d])) worked = true;
+          }
+          if (done_relay_prev + (uint64_t)relay_slack >= next_relay_next) {
+            Flag* f0 = flag(p, kFromPrevA0);
+            Flag* fa = flag(p, kFromPrevA);
+            if (load_acquire(&f0->seq) == next_relay_next) {
+              relay_n_next = load_relaxed(&f0->nbytes);
+              relay_op_next = load_relaxed(&f0->op);
+              const Seg r = relay_seg(relay_op_next, rank, false, relay_n_next, opt.rs_slow_pct);
+              relay_ns_next = slices_for(relay_op_next, r.len);
+              int s_end = 1;
+              while (s_end < relay_ns_next &&
+                     load_acquire(&flag(p, slice_flag_idx(false, s_end, relay_ns_next))->seq) == next_relay_next)
+                s_end++;
               io_fence();
-              post_relay(false, next_relay_next, nb, op);
+              post_relay_slices(false, next_relay_next, relay_n_next, relay_op_next, 0, s_end, relay_ns_next);
               if (next_relay_next < tr.size()) tr[next_relay_next].relay[1] = now_ns();
-              next_relay_next++;
+              if (s_end == relay_ns_next) {
+                relay_slice_next = 0;
+                next_relay_next++;
+              } else {
+                relay_slice_next = s_end;
+              }
               worked = true;
+            } else if (load_acquire(&fa->seq) == next_relay_next) {
+              const uint32_t nb = load_relaxed(&fa->nbytes), op = load_relaxed(&fa->op);
+              if (!use_direct(nb)) {
+                const Seg r = relay_seg(op, rank, false, nb, opt.rs_slow_pct);
+                if (!use_cut(op, nb, r.len)) {
+                  io_fence();
+                  post_relay(false, next_relay_next, nb, op);
+                  if (next_relay_next < tr.size()) tr[next_relay_next].relay[1] = now_ns();
+                  next_relay_next++;
+                  worked = true;
+                }
+              }
+            }
+          } else if (held_next != next_relay_next) {
+            Flag* f0_wait = flag(p, kFromPrevA0);
+            Flag* fa_wait = flag(p, kFromPrevA);
+            const bool a0_wait = (load_acquire(&f0_wait->seq) == next_relay_next);
+            const bool a_wait =
+                (load_acquire(&fa_wait->seq) == next_relay_next && !use_direct(load_relaxed(&fa_wait->nbytes)));
+            if (a0_wait || a_wait) {
+              held_next = next_relay_next;
+              st.relay_waits++;
             }
           }
-        } else if (held_next != next_relay_next &&
-                   (load_acquire(&flag(p, kFromPrevA0)->seq) == next_relay_next ||
-                    load_acquire(&flag(p, kFromPrevA)->seq) == next_relay_next)) {
-          held_next = next_relay_next;
-          st.relay_waits++;
         }
       } else {
         int s_end = relay_slice_next;
@@ -1709,6 +1835,35 @@ void Ring::Impl::proxy_loop() {
           } else {
             relay_slice_next = s_end;
           }
+          worked = true;
+        }
+      }
+    }
+    {
+      Flag* f = flag(next_post % kSlots, kPost);
+      if (load_acquire(&f->seq) == next_post) {
+        bool can_post = true;
+        if (direct && direct_max_bytes > 0) {
+          const uint64_t eff_slack = (uint64_t)std::min(relay_slack, std::max(1, kSlots - 2));
+          if (done_relay_prev + eff_slack < next_post || done_relay_next + eff_slack < next_post) {
+            for (int d = 0; d < kDomains; d++) {
+              if (poll(to_prev[d])) worked = true;
+              if (poll(to_next[d])) worked = true;
+            }
+            if (done_relay_prev + eff_slack < next_post || done_relay_next + eff_slack < next_post)
+              can_post = false;
+          }
+        }
+        if (can_post) {
+          io_fence();
+          if (next_post < tr.size()) tr[next_post].post = now_ns();
+          if (stats_s) {
+            StatPend& P = sp[next_post % 16];
+            P.post_ns = now_ns(), P.sent_ns = 0, P.chains = P.cqes = 0;
+            P.nbytes = load_relaxed(&f->nbytes), P.op = load_relaxed(&f->op);
+          }
+          post_direct(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op));
+          next_post++;
           worked = true;
         }
       }
@@ -1731,9 +1886,13 @@ void Ring::Impl::proxy_loop() {
         if (worked) {
           last_work = t;
           worked = false;
-        } else if (t - last_work > backoff_ns) {
-          usleep(opt.idle_poll_us);
-          rounds = 1023;  // backed off: check after every round
+        } else {
+          const uint64_t idle_ns = t > last_work ? t - last_work : 0;
+          const int sleep_us = ring_idle_sleep_us(idle_ns, backoff_ns, opt.idle_poll_us);
+          if (sleep_us > 0) {
+            usleep(sleep_us);
+            rounds = 1023;  // backed off: check after every round
+          }
         }
       }
     }

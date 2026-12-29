@@ -8,6 +8,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -104,13 +105,16 @@ struct StoreConfig {
   std::string checkpoint;             // Checkpoint: the checkpoint directory
   size_t cache_bytes = size_t(4) << 30;  // hot-row cache; 0 disables it
   int queue_depth = 128;              // reads in flight
-  int spin_us = 1000000;              // the worker busy-polls this long after its last work before it
-                                      // sleeps (-1: never sleeps); waking a sleeping worker costs the
-                                      // CPU's idle-exit latency (up to ~430 us on GB10)
-  int keepalive_ms = 5;               // with no read for this long, read one record anyway, so the SSD
-                                      // never idles into a slower state (ESL01TBTLCZ: +50 us after
-                                      // ~10 ms; APST after 100 ms: 1.1 ms on the ESL01TBTLCZ, 9.5 ms on
-                                      // the PM9C1a; after 2 s: 10-20 ms); 0: off
+  int spin_us = -2;                   // busy-poll duration after last work before sleeping;
+                                      // -2: from DSGB10_ENGRAM_SPIN_US (default 200000 us = 200 ms);
+                                      // -1: never sleeps; >= 0: explicit override (us)
+  int keepalive_ms = 5;               // with no read for this long during active traffic (idle <= 5 s),
+                                      // read one record anyway, so the SSD never idles into a slower state
+                                      // (ESL01TBTLCZ: +50 us after ~10 ms; APST after 100 ms: 1.1 ms on the
+                                      // ESL01TBTLCZ, 9.5 ms on the PM9C1a; after 2 s: 10-20 ms); 0: off
+  int idle_keepalive_ms = -1;         // relaxed keep-alive interval (ms) after > 5 s idle;
+                                      // -1: from DSGB10_ENGRAM_IDLE_KA_MS (default 50 ms, 10x fewer wakeups;
+                                      // clamped >= keepalive_ms when > 0; 0: off while deeply idle)
   int read_batch = 1;                 // submit reads in multiples of this, padded with discarded reads:
                                       // 8 where the SSD coalesces interrupts (the Samsung PM9C1a signals
                                       // a completion once 8 are pending or after 200 us). The engine takes
@@ -138,7 +142,46 @@ struct StoreStats {
   uint64_t reads = 0, read_bytes = 0, evictions = 0;
   uint64_t pad_reads = 0;  // discarded reads that rounded a batch up to read_batch
   uint64_t pf_submitted = 0, pf_hits = 0, pf_dedup = 0, pf_issued = 0;
+  uint64_t s3_promotions = 0, s3_ghost_hits = 0, s3_pinned_slots = 0;
 };
+
+struct HotCacheBudget {
+  size_t requested_bytes = 0;
+  size_t clamped_bytes = 0;
+  size_t avail_bytes = 0;
+  size_t min_avail_bytes = 0;
+};
+
+// Pure clamping helper: accounts for worst-case S3-FIFO metadata (~60 B/slot on 264 B rows) so
+// MemAvailable after cache allocation remains >= min_avail_bytes (default 6656 MiB = 6.5 GiB).
+HotCacheBudget clamp_engram_hot_cache_bytes(size_t requested_bytes, size_t mem_avail_bytes, size_t min_avail_bytes);
+
+// Compute safe Engram hot-RAM cache budget honoring DSGB10_ENGRAM_HOT_MIB (default 1536 MiB when
+// requested_bytes == ~size_t(0)), bounded by /proc/meminfo MemAvailable minus
+// max(DSGB10_ENGRAM_MIN_AVAIL_MIB [default 6656], DSGB10_STORE_MIN_AVAIL_GIB).
+// DSGB10_KEEP_GIB is a disk-tier (kept-session NVMe) setting and is deliberately NOT a RAM floor.
+size_t engram_hot_cache_bytes(size_t requested_bytes, HotCacheBudget* budget = nullptr);
+
+// Resolve Engram worker busy-spin duration (ns): explicit >= -1 wins (-1 = never sleep);
+// -2 reads DSGB10_ENGRAM_SPIN_US (default 200000 us = 200 ms).
+inline uint64_t resolve_engram_spin_ns(int cfg_spin_us, const char* env_spin_us = nullptr) {
+  int v = cfg_spin_us;
+  if (v == -2) v = (env_spin_us && *env_spin_us) ? std::atoi(env_spin_us) : 200000;
+  return v < 0 ? ~uint64_t(0) : uint64_t(v) * 1000ull;
+}
+
+// Progressive Engram NVMe keep-alive interval (ns): active_ka_ms while idle <= 5 s,
+// relaxed to idle_ka_ms (or DSGB10_ENGRAM_IDLE_KA_MS, default 50 ms) after > 5 s idle; 0 stays off.
+inline uint64_t engram_keepalive_ns(uint64_t idle_ns, int active_ka_ms, int idle_ka_ms,
+                                    const char* env_idle_ka_ms = nullptr) {
+  if (active_ka_ms <= 0) return 0;
+  if (idle_ns <= 5000000000ull) return uint64_t(active_ka_ms) * 1000000ull;
+  int idle_ms = idle_ka_ms;
+  if (idle_ms < 0) idle_ms = (env_idle_ka_ms && *env_idle_ka_ms) ? std::atoi(env_idle_ka_ms) : 50;
+  if (idle_ms <= 0) return 0;
+  if (idle_ms < active_ka_ms) idle_ms = active_ka_ms;
+  return uint64_t(idle_ms) * 1000000ull;
+}
 
 class Store {
  public:
@@ -156,6 +199,7 @@ class Store {
     }
   }
   StoreStats stats() const;
+  size_t lazy_cache_bytes() const;
   std::string debug_str() const;  // approximate while requests are in flight
   void clear_cache();        // drop every cached row (between benchmarks); call when idle
   const Split& split() const;

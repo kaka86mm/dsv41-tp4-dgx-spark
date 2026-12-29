@@ -364,6 +364,12 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   if (const char* e = getenv("DSGB10_DEC_FP4")) dec_fp4 = atoi(e);
   if (const char* e = getenv("DSGB10_DEC_GATE")) dec_gate = atoi(e);
   if (const char* e = getenv("DSGB10_WIDE_FP4")) wide_fp4 = atoi(e);
+  if (const char* e = getenv("DSGB10_FP8X")) fp8x_on = atoi(e) != 0;
+  if (const char* e = getenv("DSGB10_GATE_BF16X")) gate_bf16x_on = atoi(e) != 0;
+  if (const char* e = getenv("DSGB10_FP8X_MAX_MIB")) {
+    const long long mb = std::atoll(e);
+    fp8x_max_bytes = mb > 0 ? ((size_t)mb << 20) : 0;
+  }
   if (rank == 0 && dec_gate) std::printf("model: rank 0: DSGB10_DEC_GATE=%d (L2..L%d)\n", dec_gate, kLayers - 2);
   if (rank == 0 && dec_fp4)
     std::printf("model: rank 0: DSGB10_DEC_FP4=%d (sh=%d wob=%d woa=%d wqb=%d)\n", dec_fp4, (dec_fp4 & 1) != 0,
@@ -430,6 +436,9 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
 }
 
 Model::Impl::~Impl() {
+  for (uint8_t* p : fp8x_allocs)
+    if (p) cudaFree(p);
+  fp8x_allocs.clear();
   glp_release(this);
   loop::free_state(loop_st);
   for (int i = 0; i < loop::kCoreLayers; ++i) {
@@ -459,6 +468,31 @@ void Model::Impl::inject(Sink* sink, int L, const char* name, int pos0, int R, v
 }
 
 // ---- weights ----------------------------------------------------------------------------------
+
+bool Model::Impl::try_fp8x_encode(const uint8_t* W8, int N, int K, const uint8_t** X_out, size_t* bytes_out) {
+  if (!fp8x_on || !W8 || !X_out || *X_out) return false;
+  if (N <= 0 || K <= 0 || (N & 7) || (K & 63)) return false;
+  if (fp8x_used_bytes >= fp8x_max_bytes) return false;
+  const size_t raw_bytes = (size_t)N * (size_t)K;
+  size_t coded_bytes = 0;
+  int raw_tiles = 0;
+  uint8_t* X = dsk::fp8x_encode(W8, N, K, &coded_bytes, &raw_tiles, st);
+  const uint64_t bad = dsk::fp8x_check(X, W8, N, K, st);
+  if (bad != 0)
+    die("model: DSGB10_FP8X fp8x_check failed (%llu bad 16B segments on %dx%d)", (unsigned long long)bad, N, K);
+  if (coded_bytes >= raw_bytes || fp8x_used_bytes + coded_bytes > fp8x_max_bytes) {
+    CUDA_CHECK(cudaFree(X));
+    return false;
+  }
+  *X_out = X;
+  if (bytes_out) *bytes_out = coded_bytes;
+  fp8x_allocs.push_back(X);
+  ++fp8x_coded_cnt;
+  fp8x_raw_total += raw_bytes;
+  fp8x_coded_total += coded_bytes;
+  fp8x_used_bytes += coded_bytes;
+  return true;
+}
 
 void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   this->ring = &ring;
@@ -686,6 +720,95 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       }
     }
   }
+  // DSGB10_FP8X=1: bit-exact lossless FP8X compression for eligible still-FP8 decode dense weights.
+  // Priority pass 1: L=0, 1, 39 dense layers; pass 2: remaining still-FP8 layers (e.g. Pure-FP8 DEC_FP4=0
+  // mode, gate_8, ix_wqb, wqa/wkv, and loop shared expert), strictly capped by DSGB10_FP8X_MAX_MIB.
+  if (fp8x_on) {
+    size_t fv = 0, tv = 0;
+    size_t safe_local = fp8x_max_bytes;
+    if (cudaMemGetInfo(&fv, &tv) == cudaSuccess) {
+      safe_local = fv > (1024ull << 20) ? (fv - (1024ull << 20)) : 0;
+    } else {
+      cudaGetLastError();
+    }
+    uint64_t mine_fp8x = safe_local, all_fp8x[kRanks];
+    ring.allgather_host(&mine_fp8x, all_fp8x, sizeof(mine_fp8x));
+    size_t safe_fp8x = (size_t)all_fp8x[0];
+    for (int r = 1; r < kRanks; ++r) safe_fp8x = std::min(safe_fp8x, (size_t)all_fp8x[r]);
+    if (fp8x_max_bytes > safe_fp8x) {
+      if (rank == 0)
+        std::printf("model: rank 0: DSGB10_FP8X_MAX_MIB clamped %.1f -> %.1f MiB (min safe VRAM across ranks, less 1 GiB)\n",
+                    fp8x_max_bytes / 1048576.0, safe_fp8x / 1048576.0);
+      fp8x_max_bytes = safe_fp8x;
+    }
+    const int fp4_skip = getenv("DSGB10_DEC_FP4_SKIP") ? atoi(getenv("DSGB10_DEC_FP4_SKIP")) : 0;
+    auto fp4_layer_at = [&](int L) { return (L >= fp4_skip) && (fp4_skip < 2 || L < kLayers - 1); };
+    auto code_layer_core = [&](int L) {
+      LayerW& w = lw[L];
+      const bool fp4_layer = fp4_layer_at(L);
+      if (!(fp4_layer && (dec_fp4 & 8)) || !w.wqb_4) try_fp8x_encode(w.wqb, kQ, kQLora, &w.wqb_x, &w.wqb_x_bytes);
+      if (!(fp4_layer && (dec_fp4 & 2)) || !w.wob_4) try_fp8x_encode(w.wob, kDim, kOPart, &w.wob_x, &w.wob_x_bytes);
+      if (idx_src(L)) try_fp8x_encode(w.ix_wqb, kIdxQ, kQLora, &w.ix_wqb_x, &w.ix_wqb_x_bytes);
+    };
+    for (int L = opt.first_layer; L < opt.n_layers; ++L) {
+      if (L == 0 || L == 1 || L == kLayers - 1) code_layer_core(L);
+    }
+    for (int L = opt.first_layer; L < opt.n_layers; ++L) {
+      code_layer_core(L);
+      LayerW& w = lw[L];
+      if (dec_gate == 1 && w.gate_8) try_fp8x_encode(w.gate_8, kExperts, kDim, &w.gate_8x, &w.gate_8x_bytes);
+      if (engram_layer(L) && w.e_wkv) try_fp8x_encode(w.e_wkv, kEngramN, kEngramK, &w.e_wkv_x, &w.e_wkv_x_bytes);
+    }
+    const bool skip_qa = !(getenv("DSGB10_FP8X_SKIP_QA") && atoi(getenv("DSGB10_FP8X_SKIP_QA")) == 0);
+    for (int L = opt.first_layer; L < opt.n_layers; ++L) {
+      LayerW& w = lw[L];
+      if (!skip_qa) {
+        try_fp8x_encode(w.wqa, kQaPart, kDim, &w.wqa_x, &w.wqa_x_bytes);
+        try_fp8x_encode(w.wkv, kKvPart, kDim, &w.wkv_x, &w.wkv_x_bytes);
+      }
+      if (loop_st.loaded) {
+        try_fp8x_encode(w.moe.sh_w1, kInterPart, kDim, &w.sh_w1x, &w.sh_w1x_bytes);
+        try_fp8x_encode(w.moe.sh_w3, kInterPart, kDim, &w.sh_w3x, &w.sh_w3x_bytes);
+        try_fp8x_encode(w.moe.sh_w2, kDim, kInterPart, &w.sh_w2x, &w.sh_w2x_bytes);
+      }
+    }
+    if (rank == 0) {
+      const double raw_mib = fp8x_raw_total / 1048576.0;
+      const double coded_mib = fp8x_coded_total / 1048576.0;
+      const double pct =
+          fp8x_raw_total > 0 ? 100.0 * (double)(fp8x_raw_total - fp8x_coded_total) / (double)fp8x_raw_total : 0.0;
+      std::printf("model: rank 0: DSGB10_FP8X=1: coded %d matrices (%.1f -> %.1f MiB, %.1f%% saved, 0 bit errors)\n",
+                  fp8x_coded_cnt, raw_mib, coded_mib, pct);
+    }
+  }
+  if (gate_bf16x_on && dec_gate == 0) {
+    size_t g_raw = 0, g_coded = 0;
+    int g_cnt = 0;
+    for (int L = opt.first_layer; L < opt.n_layers; ++L) {
+      LayerW& w = lw[L];
+      if (!w.gate) continue;
+      size_t cb = 0;
+      int raw_t = 0;
+      uint8_t* gx = dsk::bf16x_encode(w.gate, kExperts, kDim, &cb, &raw_t, st);
+      const uint64_t bad = dsk::bf16x_check(gx, w.gate, kExperts, kDim, st);
+      if (bad != 0) die("model: DSGB10_GATE_BF16X check failed on L=%d (%llu bad)", L, (unsigned long long)bad);
+      const size_t rb = (size_t)kExperts * kDim * 2;
+      if (cb < rb) {
+        w.gate_bf16x = gx;
+        w.gate_bf16x_bytes = cb;
+        fp8x_allocs.push_back(gx);
+        g_raw += rb;
+        g_coded += cb;
+        ++g_cnt;
+      } else {
+        CUDA_CHECK(cudaFree(gx));
+      }
+    }
+    if (rank == 0 && g_cnt > 0) {
+      std::printf("model: rank 0: DSGB10_GATE_BF16X=1: coded %d gate matrices (%.1f -> %.1f MiB, %.1f%% saved, 0 bit errors)\n",
+                  g_cnt, g_raw / 1048576.0, g_coded / 1048576.0, 100.0 * (double)(g_raw - g_coded) / (double)g_raw);
+    }
+  }
   bound = true;
 }
 
@@ -820,12 +943,20 @@ void Model::Impl::engram_apply(int L, int R) {
                          st);
     }
   } else if (eg) {  // exact: the decode GEMV in groups
-    for (int r0 = 0; r0 < R; r0 += eg)
-      dsk::gemv_fp8(e_xq + (size_t)r0 * kEngramK, e_xs + (size_t)r0 * (kEngramK / 32), std::min(eg, R - r0),
-                    w.e_wkv, w.e_skv, kEngramN, kEngramK, e_kv + (size_t)r0 * kEngramN, c8k, st);
+    for (int r0 = 0; r0 < R; r0 += eg) {
+      const int mr = std::min(eg, R - r0);
+      if (w.e_wkv_x)
+        dsk::gemv_fp8x_bf16(e_xq + (size_t)r0 * kEngramK, e_xs + (size_t)r0 * (kEngramK / 32), mr,
+                            w.e_wkv_x, w.e_skv, kEngramN, kEngramK, e_kv + (size_t)r0 * kEngramN, c8k, st);
+      else
+        dsk::gemv_fp8(e_xq + (size_t)r0 * kEngramK, e_xs + (size_t)r0 * (kEngramK / 32), mr,
+                      w.e_wkv, w.e_skv, kEngramN, kEngramK, e_kv + (size_t)r0 * kEngramN, c8k, st);
+    }
   } else if (R > kDecodeRows) {  // wide64
     const dsk::Fp8Seg es{w.e_wkv, w.e_skv, e_kv, kEngramN};
     dsk::gemm_fp8_p(e_xq, e_xs, R, &es, 1, kEngramK, st);
+  } else if (w.e_wkv_x) {
+    dsk::gemv_fp8x_bf16(e_xq, e_xs, R, w.e_wkv_x, w.e_skv, kEngramN, kEngramK, e_kv, c8k, st);
   } else {
     dsk::gemv_fp8(e_xq, e_xs, R, w.e_wkv, w.e_skv, kEngramN, kEngramK, e_kv, c8k, st);
   }
@@ -913,6 +1044,14 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide) {
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, ay, yq, ys, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(yq, ys, R, seg, 2, kDim, st);
+  } else if (w.wqa_x && w.wkv_x) {
+    const dsk::Fp8xSeg xseg[2] = {{w.wqa_x, w.sqa, pqa, kQaPart}, {w.wkv_x, w.skv, pkv, kKvPart}};
+    if (R > dsk::kLowRows && unfused16()) {
+      dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, ay, yq, ys, st, norm_nt(c8k, R));
+      dsk::gemv_fp8x_multi_bf16(yq, ys, R, xseg, 2, kDim, c8k, st);
+    } else {
+      dsk::gemv_fp8x_norm_bf16(yraw, w.attn_norm, kNormEps, R, xseg, 2, kDim, c8k, st, y);
+    }
   } else if (R > dsk::kLowRows && unfused16()) {  // night: 9..16 rows: norm once, then the plain r16 GEMV (same bits)
     dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, ay, yq, ys, st, norm_nt(c8k, R));
     dsk::gemv_fp8_multi(yq, ys, R, seg, 2, kDim, c8k, st);  // c8k: the fused call's split-K, same bits
@@ -977,8 +1116,12 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     if (wide) {
       dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
     } else {
-      dsk::gemv_fp8(oq, os, R, w.wqb, w.sqb, kQ, kQLora, q, c8k, st);
-      if (idx_src(L)) dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
+      if (w.wqb_x) dsk::gemv_fp8x_bf16(oq, os, R, w.wqb_x, w.sqb, kQ, kQLora, q, c8k, st);
+      else dsk::gemv_fp8(oq, os, R, w.wqb, w.sqb, kQ, kQLora, q, c8k, st);
+      if (idx_src(L)) {
+        if (w.ix_wqb_x) dsk::gemv_fp8x_bf16(oq, os, R, w.ix_wqb_x, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
+        else dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
+      }
     }
     loop::lora_add_bf16(q, o, ll->wq_b, loop_st.lora_mid, R, st);
   } else if (lx & 1) {
@@ -1027,7 +1170,25 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
       dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, norm_nt(c8k, R));
       dsk::gemv_mxf4(oq, os, R, w.wqb_4, w.sqb_4, kQ, kQLora, q, dsk::GemvCfg{1, 2, 5}, st);
     }
-    if (idx_src(L)) dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
+    if (idx_src(L)) {
+      if (w.ix_wqb_x) dsk::gemv_fp8x_bf16(oq, os, R, w.ix_wqb_x, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
+      else dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
+    }
+  } else if (w.wqb_x && (!idx_src(L) || w.ix_wqb_x)) {
+    const dsk::Fp8xSeg qxseg[2] = {{w.wqb_x, w.sqb, q, kQ}, {w.ix_wqb_x, w.ix_sqb, iqpre, kIdxQ}};
+    static const bool wqb_unfused = [] {
+      const char* e = getenv("DSGB10_FP8X_FAST_WK");
+      if (e && e[0]) return !(e[0] == '0' && !e[1]);
+      const char* ne = getenv("DSGB10_NORM_EXACT");
+      return !(ne && atoi(ne) != 0);
+    }();
+    if (wqb_unfused || (R > dsk::kLowRows && unfused16())) {
+      const int nnt = (R <= dsk::kLowRows) ? (32 * c8k.wn * c8k.wk) : norm_nt(c8k, R);
+      dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, nnt);
+      dsk::gemv_fp8x_multi_bf16(oq, os, R, qxseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
+    } else {
+      dsk::gemv_fp8x_norm_bf16(qa, w.q_norm, kNormEps, R, qxseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
+    }
   } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, norm_nt(c8k, R));
     dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
@@ -1094,6 +1255,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     if (wide) {
       const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
       dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
+    } else if (w.wob_x) {
+      dsk::gemv_fp8x_bf16(oq, os, R, w.wob_x, w.sob, kDim, kOPart, part, c8, st);
     } else {
       dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
     }
@@ -1201,6 +1364,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     }
     if (R <= kDecodeRows && (dec_fp4 & 2) && w.wob_4)
       dsk::gemv_mxf4(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, dsk::GemvCfg{1, 1, 8}, st);
+    else if (w.wob_x)
+      dsk::gemv_fp8x_bf16(oq, os, R, w.wob_x, w.sob, kDim, kOPart, part, c8, st);
     else
       dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
   }
@@ -1254,18 +1419,29 @@ void Model::Impl::l2pf(int win, int L, int R, int n_colls) {
   const bool ob4 = ((fp4_lo && (dec_fp4 & 2)) || (fp4_w && (wide_fp4 & (2 | 16)))) && w.wob_4;
   const bool sh4 = ((fp4_lo && (dec_fp4 & 1)) || (fp4_w && (wide_fp4 & 8))) && w.moe.sh_w1_4;
   const bool g8 = (((R <= kDecodeRows) && dec_gate == 1) || (fp4_w && (wide_fp4 & 4))) && w.gate_8;
+  const bool solo = R <= kDecodeRows;
+  const bool qa_x = solo && w.wqa_x && w.wkv_x;
+  const bool qb_x = solo && !qb4 && w.wqb_x && (!idx_src(L) || w.ix_wqb_x);
+  const bool ixb_x = solo && idx_src(L) && w.ix_wqb_x && (qb4 || qb_x);
+  const bool ob_x = solo && !ob4 && w.wob_x;
+  const bool g8_x = solo && g8 && w.gate_8x;
+  const bool g16_x = solo && !g8 && (w.gate_bf16x != nullptr);
   const dsk::L2pfTarget t[dsk::kL2pfTargets] = {
-      {{w.wqa, w.sqa, w.wkv, w.skv},
-       {(size_t)kQaPart * kDim, s8(kQaPart, kDim), (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},
-      {{qb4 ? w.wqb_4 : w.wqb, qb4 ? w.sqb_4 : w.sqb, w.ix_wqb, w.ix_sqb},
-       {qb4 ? (size_t)kQ * kQLora / 2 : (size_t)kQ * kQLora, qb4 ? (size_t)kQ * kQLora / 32 : s8(kQ, kQLora), ix,
+      {{qa_x ? w.wqa_x : w.wqa, w.sqa, qa_x ? w.wkv_x : w.wkv, w.skv},
+       {qa_x ? w.wqa_x_bytes : (size_t)kQaPart * kDim, s8(kQaPart, kDim),
+        qa_x ? w.wkv_x_bytes : (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},
+      {{qb4 ? w.wqb_4 : (qb_x ? w.wqb_x : w.wqb), qb4 ? w.sqb_4 : w.sqb, ixb_x ? w.ix_wqb_x : w.ix_wqb, w.ix_sqb},
+       {qb4 ? (size_t)kQ * kQLora / 2 : (qb_x ? w.wqb_x_bytes : (size_t)kQ * kQLora),
+        qb4 ? (size_t)kQ * kQLora / 32 : s8(kQ, kQLora), ixb_x ? w.ix_wqb_x_bytes : ix,
         ix ? s8(kIdxQ, kQLora) : 0}},
       {{oa4 ? w.woa_4 : w.woa, oa4 ? w.soa_4 : w.soa},
        {oa4 ? (size_t)kOPart * kWoaK / 2 : (size_t)kOPart * kWoaK, oa4 ? (size_t)kOPart * kWoaK / 32 : s8(kOPart, kWoaK)}},
-      {{ob4 ? w.wob_4 : w.wob, ob4 ? w.sob_4 : w.sob},
-       {ob4 ? (size_t)kDim * kOPart / 2 : (size_t)kDim * kOPart, ob4 ? (size_t)kDim * kOPart / 32 : s8(kDim, kOPart)}},
-      {{g8 ? w.gate_8 : w.gate, g8 ? w.gate_8s : nullptr},
-       {g8 ? (size_t)kExperts * kDim : (size_t)kExperts * kDim * 2,
+      {{ob4 ? w.wob_4 : (ob_x ? w.wob_x : w.wob), ob4 ? w.sob_4 : w.sob},
+       {ob4 ? (size_t)kDim * kOPart / 2 : (ob_x ? w.wob_x_bytes : (size_t)kDim * kOPart),
+        ob4 ? (size_t)kDim * kOPart / 32 : s8(kDim, kOPart)}},
+      {{g8 ? (g8_x ? w.gate_8x : w.gate_8) : (g16_x ? w.gate_bf16x : w.gate), g8 ? w.gate_8s : nullptr},
+       {g8 ? (g8_x ? w.gate_8x_bytes : (size_t)kExperts * kDim)
+            : (g16_x ? w.gate_bf16x_bytes : (size_t)kExperts * kDim * 2),
         g8 ? (size_t)(kExperts / 32) * (kDim / 32) : 0}},
       // the shared expert (FP8 or MXFP4 when DSGB10_DEC_FP4 bit 1 is set)
       {{sh4 ? w.moe.sh_w1_4 : w.moe.sh_w1, sh4 ? w.moe.sh_s1_4 : w.moe.sh_s1,
@@ -1289,8 +1465,10 @@ void Model::Impl::loop_shared_expert(int L, int M, const bf16* y_in, const uint8
   if (M > loop_st.scratch_cap) loop::ensure_scratch(loop_st, M);
   const LayerW& w = lw[L];
   if (!prefill_sp && M <= kDecodeRows) {
-    dsk::gemv_fp8(yq_in, ys_in, M, w.moe.sh_w1, w.moe.sh_s1, kInterPart, kDim, loop_st.sh_g1, c8, st);
-    dsk::gemv_fp8(yq_in, ys_in, M, w.moe.sh_w3, w.moe.sh_s3, kInterPart, kDim, loop_st.sh_g3, c8, st);
+    if (w.sh_w1x) dsk::gemv_fp8x_bf16(yq_in, ys_in, M, w.sh_w1x, w.moe.sh_s1, kInterPart, kDim, loop_st.sh_g1, c8, st);
+    else dsk::gemv_fp8(yq_in, ys_in, M, w.moe.sh_w1, w.moe.sh_s1, kInterPart, kDim, loop_st.sh_g1, c8, st);
+    if (w.sh_w3x) dsk::gemv_fp8x_bf16(yq_in, ys_in, M, w.sh_w3x, w.moe.sh_s3, kInterPart, kDim, loop_st.sh_g3, c8, st);
+    else dsk::gemv_fp8(yq_in, ys_in, M, w.moe.sh_w3, w.moe.sh_s3, kInterPart, kDim, loop_st.sh_g3, c8, st);
   } else {
     const dsk::Fp8Seg sh13[2] = {{w.moe.sh_w1, w.moe.sh_s1, loop_st.sh_g1, kInterPart},
                                  {w.moe.sh_w3, w.moe.sh_s3, loop_st.sh_g3, kInterPart}};
@@ -1316,7 +1494,8 @@ void Model::Impl::loop_shared_expert(int L, int M, const bf16* y_in, const uint8
   loop::swiglu_clamp_bf16(loop_st.sh_g1, loop_st.sh_g3, loop_st.sh_act, M * kInterPart, st);
   dsk::act_quant(loop_st.sh_act, M, kInterPart, loop_st.sh_q, loop_st.sh_s, st);
   if (!prefill_sp && M <= kDecodeRows) {
-    dsk::gemv_fp8(loop_st.sh_q, loop_st.sh_s, M, w.moe.sh_w2, w.moe.sh_s2, kDim, kInterPart, shout, c8, st);
+    if (w.sh_w2x) dsk::gemv_fp8x_bf16(loop_st.sh_q, loop_st.sh_s, M, w.sh_w2x, w.moe.sh_s2, kDim, kInterPart, shout, c8, st);
+    else dsk::gemv_fp8(loop_st.sh_q, loop_st.sh_s, M, w.moe.sh_w2, w.moe.sh_s2, kDim, kInterPart, shout, c8, st);
   } else {
     const dsk::Fp8Seg sh2{w.moe.sh_w2, w.moe.sh_s2, shout, kDim};
     dsk::gemm_fp8_p(loop_st.sh_q, loop_st.sh_s, M, &sh2, 1, kInterPart, st);
@@ -1373,6 +1552,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   if (ll) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     if (wide) dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
+    else if (w.gate_bf16x) dsk::gemv_bf16x(y, R, w.gate_bf16x, kExperts, kDim, gl, nullptr, cgate, st);
     else dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
     dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
     bf16* shout = dsk::moe_prefill_shout(moe_pws, R, kExperts);
@@ -1407,7 +1587,11 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     else
       dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
   } else if (R <= kDecodeRows && dec_gate == 1 && w.gate_8) {
-    if (R > dsk::kLowRows && unfused16()) {
+    if (w.gate_8x && (R <= dsk::kLowRows || unfused16())) {
+      const int nnt = (R <= dsk::kLowRows) ? (32 * cgate.wn * cgate.wk) : norm_nt(cgate, R);
+      dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, nnt);
+      dsk::gemv_fp8x_f32(y, R, w.gate_8x, w.gate_8s, kExperts, kDim, gl, cgate, st);
+    } else if (R > dsk::kLowRows && unfused16()) {
       dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
       dsk::gemv_fp8w_f32(y, R, w.gate_8, w.gate_8s, kExperts, kDim, gl, cgate, st);
     } else {
@@ -1415,7 +1599,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     }
   } else if (R > dsk::kLowRows && unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
-    dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
+    if (w.gate_bf16x) dsk::gemv_bf16x(y, R, w.gate_bf16x, kExperts, kDim, gl, nullptr, cgate, st);
+    else dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
+  } else if (w.gate_bf16x) {
+    dsk::gemv_bf16x_norm(yraw, w.ffn_norm, kNormEps, R, w.gate_bf16x, kExperts, kDim, gl, nullptr, cgate, st, yq, ys);
   } else {
     dsk::gemv_bf16_norm(yraw, w.ffn_norm, kNormEps, R, w.gate, kExperts, kDim, gl, nullptr, cgate, st, yq, ys);
   }
@@ -3184,7 +3371,10 @@ void Model::Impl::cert_head(int R) {
   const int R_even = (R + 1) & ~1;
   if (R_even < 2 || (R_even & 1) || R_even > kCertRows) die("model: a certified body of %d rows", R);
   dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
-  dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+  if (cert.h8x)
+    dsk::gemv_fp8x_f32(hfin, R, cert.h8x, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+  else
+    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
   attn::launch(k_cert_lo, dim3(R_even), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
                (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale,
                (const ops::StepIn*)in_d, cert.sampled);
@@ -3346,6 +3536,14 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   cert.B = dalloc<float>(kVocabPart);
   CUDA_CHECK(cudaMemcpy(cert.B, B.data(), (size_t)kVocabPart * 4, cudaMemcpyHostToDevice));
   cert.h8 = q, cert.h8s = s;
+  if (fp8x_on) {
+    if (try_fp8x_encode(cert.h8, kVocabPart, kDim, &cert.h8x, &cert.h8x_bytes) && rank == 0) {
+      const double raw_mib = ((size_t)kVocabPart * kDim) / 1048576.0;
+      const double coded_mib = cert.h8x_bytes / 1048576.0;
+      std::printf("model: rank 0: DSGB10_FP8X=1: coded cert.h8 (%.1f -> %.1f MiB, %.1f%% saved, 0 bit errors)\n",
+                  raw_mib, coded_mib, 100.0 * (raw_mib - coded_mib) / raw_mib);
+    }
+  }
   const int cap_rows = cert.wide ? kMaxRows : kCertRows;
   cert.check = getenv("DSGB10_CERT_CHECK") && atoi(getenv("DSGB10_CERT_CHECK")) != 0;
   cert.clog = dalloc<float>((size_t)(cert.wide && cert.check ? kMaxRows : kCertRows) * kVocabPart);

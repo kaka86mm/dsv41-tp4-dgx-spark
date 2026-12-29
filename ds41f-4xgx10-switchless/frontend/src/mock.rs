@@ -11,6 +11,7 @@ use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, 
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,7 +34,20 @@ pub struct MockConfig {
 type Sessions = Arc<Mutex<HashMap<u64, Vec<u32>>>>;
 
 pub async fn run(cfg: MockConfig) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(&cfg.socket);
+    match std::fs::symlink_metadata(&cfg.socket) {
+        Ok(meta) => {
+            if meta.file_type().is_socket() {
+                std::fs::remove_file(&cfg.socket)?;
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a socket", cfg.socket.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let listener = UnixListener::bind(&cfg.socket)?;
     {
         use std::os::unix::fs::PermissionsExt;

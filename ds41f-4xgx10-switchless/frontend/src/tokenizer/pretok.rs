@@ -193,7 +193,8 @@ fn split2<'a>(s: &'a str, emit: &mut impl FnMut(&'a str)) {
 /// The full pre-tokeniser: calls `emit` for every piece, in order.
 pub fn pretokenize<'a>(s: &'a str, emit: &mut impl FnMut(&'a str)) {
     // Pattern 1: runs of \p{N} cut into chunks of at most three chars, each isolated; the text
-    // between them goes on to pattern 2.
+    // between them goes on to pattern 2. Number chunks cannot match pattern 3:
+    // even its optional prefix would need a following letter or mark. Emit the gap directly.
     let mut gap_start = 0usize;
     let mut chunk_start = 0usize;
     let mut chunk_len = 0usize;
@@ -205,19 +206,19 @@ pub fn pretokenize<'a>(s: &'a str, emit: &mut impl FnMut(&'a str)) {
                 }
                 chunk_start = i;
             } else if chunk_len == 3 {
-                split3(&s[chunk_start..i], emit);
+                emit(&s[chunk_start..i]);
                 chunk_start = i;
                 chunk_len = 0;
             }
             chunk_len += 1;
         } else if chunk_len > 0 {
-            split3(&s[chunk_start..i], emit);
+            emit(&s[chunk_start..i]);
             chunk_len = 0;
             gap_start = i;
         }
     }
     if chunk_len > 0 {
-        split3(&s[chunk_start..], emit);
+        emit(&s[chunk_start..]);
     } else if gap_start < s.len() {
         split2(&s[gap_start..], emit);
     }
@@ -231,6 +232,22 @@ mod tests {
         let mut v = Vec::new();
         pretokenize(s, &mut |p| v.push(p));
         v
+    }
+
+    #[test]
+    fn isolated_numbers_are_pattern_three_gaps() {
+        assert_eq!(pieces("1234567"), ["123", "456", "7"]);
+        assert_eq!(pieces("x1.23y"), ["x", "1", ".", "23", "y"]);
+        assert_eq!(pieces("中٣४Ⅶ½a"), ["中", "٣४Ⅶ", "½", "a"]);
+        for &(lo, hi, flags) in CLASS_RANGES {
+            if flags & N == 0 { continue; }
+            for c in (lo..=hi).filter_map(char::from_u32) {
+                let s = format!("{c}1{c}");
+                let mut reference = Vec::new();
+                split3(&s, &mut |p| reference.push(p));
+                assert_eq!(pieces(&s), reference);
+            }
+        }
     }
 
     #[test]

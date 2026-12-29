@@ -86,7 +86,8 @@ impl Submit {
     pub fn image_spans(&self) -> Result<Vec<(u32, u32, u64)>, String> {
         let Some(part) = &self.images else { return Ok(Vec::new()) };
         let n = u32::from_le_bytes(part.get(..4).ok_or("image part too short")?.try_into().unwrap()) as usize;
-        let table = part.get(4..4 + 16 * n).ok_or("image part too short")?;
+        let end = n.checked_mul(16).and_then(|x| x.checked_add(4)).ok_or("image part too large")?;
+        let table = part.get(4..end).ok_or("image part too short")?;
         let mut spans = Vec::with_capacity(n);
         let mut end = 0usize;
         for t in table.chunks_exact(16) {
@@ -355,7 +356,8 @@ impl Frame {
                 let logprobs = if flags & TOK_LOGPROBS != 0 { Some((0..n).map(|_| r.f32()).collect::<Result<Vec<_>, _>>()?) } else { None };
                 let top = if flags & TOK_TOP != 0 {
                     let k = n_top(req_id) as usize;
-                    Some((0..n * k).map(|_| Ok((r.u32()?, r.f32()?))).collect::<Result<Vec<_>, String>>()?)
+                    let count = n.checked_mul(k).ok_or("bad length")?;
+                    Some((0..count).map(|_| Ok((r.u32()?, r.f32()?))).collect::<Result<Vec<_>, String>>()?)
                 } else {
                     None
                 };

@@ -55,6 +55,13 @@ struct LayerW {
   // Wave 4C (DSGB10_DEC_FP4): optional decode-only L3 MXFP4 copies (M <= kLowRows)
   const uint8_t *wqb_4 = nullptr, *sqb_4 = nullptr, *woa_4 = nullptr, *soa_4 = nullptr;
   const uint8_t *wob_4 = nullptr, *sob_4 = nullptr;
+  // DSGB10_FP8X / DSGB10_GATE_BF16X: optional lossless bit-exact compressed decode weights (owned in Impl::fp8x_allocs)
+  const uint8_t *wqa_x = nullptr, *wkv_x = nullptr, *wqb_x = nullptr, *ix_wqb_x = nullptr;
+  const uint8_t *wob_x = nullptr, *gate_8x = nullptr, *gate_bf16x = nullptr;
+  const uint8_t *e_wkv_x = nullptr, *sh_w1x = nullptr, *sh_w3x = nullptr, *sh_w2x = nullptr;
+  size_t wqa_x_bytes = 0, wkv_x_bytes = 0, wqb_x_bytes = 0, ix_wqb_x_bytes = 0;
+  size_t wob_x_bytes = 0, gate_8x_bytes = 0, gate_bf16x_bytes = 0, e_wkv_x_bytes = 0;
+  size_t sh_w1x_bytes = 0, sh_w3x_bytes = 0, sh_w2x_bytes = 0;
   const bf16 *q_norm, *kv_norm, *attn_norm, *ffn_norm;
   const float* sink;
   // compressor (kv sources): this rank's 128 rows of wkv / wgate, the norm, the index key projection
@@ -166,6 +173,16 @@ struct Model::Impl {
   int dec_fp4 = 0;   // DSGB10_DEC_FP4 bitmask: 1=sh, 2=wob, 4=woa, 8=wqb
   int dec_gate = 0;  // Wave 5C: DSGB10_DEC_GATE=1 (FP8 L1 decode router gate, L2..38)
   int wide_fp4 = 0;  // Wave 6A: DSGB10_WIDE_FP4 bitmask: 1=wqb, 2=wob(+fp8 woa), 4=gate_8, 8=sh, 16=mxf4 woa
+  // DSGB10_FP8X lossless FP8 codec state (bounded by DSGB10_FP8X_MAX_MIB, default 2048 MiB/rank)
+  bool fp8x_on = false;
+  bool gate_bf16x_on = false;
+  size_t fp8x_max_bytes = (size_t)2048 << 20;
+  size_t fp8x_used_bytes = 0;
+  size_t fp8x_raw_total = 0;
+  size_t fp8x_coded_total = 0;
+  int fp8x_coded_cnt = 0;
+  std::vector<uint8_t*> fp8x_allocs;
+  bool try_fp8x_encode(const uint8_t* W8, int N, int K, const uint8_t** X_out, size_t* bytes_out = nullptr);
   uint32_t* dense_scratch;  // index_dense's counters and histograms (zero between launches)
   uint16_t *keys, *bkeys, *topkey[kIdxSlots], *poolkey;
   int *topk[kIdxSlots], *pool, *ridx;
@@ -278,6 +295,8 @@ struct Model::Impl {
     int force = 0;        // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
     float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
     const uint8_t *h8 = nullptr, *h8s = nullptr;  // the FP8 copy and its scales (dspark's)
+    const uint8_t* h8x = nullptr;                // optional lossless FP8X copy of h8 (DSGB10_FP8X=1)
+    size_t h8x_bytes = 0;
     float *B = nullptr, *Bw8 = nullptr, *clog = nullptr, *xn = nullptr, *xd = nullptr, *htile = nullptr, *logits2 = nullptr;
     dsk::CertWideRow* wrow = nullptr;
     uint64_t *cand64 = nullptr, *mask2d = nullptr;

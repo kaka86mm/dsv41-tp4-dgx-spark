@@ -640,7 +640,8 @@ uint64_t run_id(const Args& a) {
       "DSGB10_PF_IDX_PERSIST_SB", "DSGB10_PF_IDX_STRIDED", "DSGB10_PF_IDX_STRIDED_MIN",
       "DSGB10_PF_IDX_NTHRESH", "DSGB10_PF_MHC_PARTS",
       "DSGB10_PF_MOE_AT", "DSGB10_PF_MOE_AT_AUTO", "DSGB10_PF_IDX_PRUNE", "DSGB10_PF_IDX_MODE",
-      "DSGB10_PF_ZERO_ON_CONSUME", "DSGB10_PF_REPLAY_FP4"};
+      "DSGB10_PF_ZERO_ON_CONSUME", "DSGB10_PF_REPLAY_FP4",
+      "DSGB10_FP8X", "DSGB10_GATE_BF16X", "DSGB10_FP8X_MAX_MIB", "DSGB10_FP8X_FAST_WK", "DSGB10_FP8X_SKIP_QA"};
   for (const char* name : kRunEnv) {
     h = keepfile::fnv(name, std::strlen(name), h);
     const char* v = std::getenv(name);
@@ -1097,7 +1098,7 @@ int main(int argc, char** argv) {
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
-    const size_t cache = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
+    const size_t cache = (a.no_engram || !store) ? 0 : store->lazy_cache_bytes();
     const size_t d_avail = dfree > margin + cache ? dfree - margin - cache : 0;
     const uint64_t cap_bytes = ram_cap_gib > 0.0 ? (uint64_t)(ram_cap_gib * gib) : 0ull;
     const uint64_t mine[3] = {dfree, avail,

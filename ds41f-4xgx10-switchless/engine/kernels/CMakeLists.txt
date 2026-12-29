@@ -17,10 +17,10 @@ target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(dsk_kernels PUBLIC ${CMAKE_DL_LIBS})
 
 add_executable(test_kernels tests/test_kernels.cu)
-target_link_libraries(test_kernels dsk_kernels)
+target_link_libraries(test_kernels dsk_kernels dsattn)
 
 add_executable(bench_kernels tests/bench_kernels.cu)
-target_link_libraries(bench_kernels dsk_kernels)
+target_link_libraries(bench_kernels dsk_kernels dsattn)
 
 # the prefill attention side (M5, part 2), checked against engine/attn's kernels and reference cases
 add_executable(test_pure_fp8_port tests/test_pure_fp8_port.cu)
@@ -38,4 +38,4 @@ target_link_libraries(bench_chain dsk_kernels dsattn)
 
 # lossless weight compression benches (docs/engine.md; stack5.md): bench only
 add_executable(bench_wcomp tests/bench_wcomp.cu)
-target_link_libraries(bench_wcomp dsk_kernels)
+target_link_libraries(bench_wcomp dsk_kernels dsattn)

@@ -144,7 +144,8 @@ uint64_t bf16x_check(const uint8_t* X, const uint8_t* W, int N, int K, cudaStrea
 void gemv_bf16x(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, float* yf, __nv_bfloat16* yb, GemvCfg cfg,
                 cudaStream_t st);
 void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N, int K,
-                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st);
+                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st, uint8_t* q_out = nullptr,
+                     uint8_t* qs_out = nullptr);
 // stack4 (the certified head): gemv_bf16x_norm (mt 2, M <= 8, fp32 out) for the CTAs (cfg.wn * 16 output rows each) whose
 // byte of mask is non-zero: those outputs are gemv_bf16x_norm's bits; the other CTAs touch nothing.
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
@@ -502,5 +503,29 @@ void l2pf_tune_env(int rank);
 void l2pf_tune_poll();
 void l2pf_tune_tick();  // every 8th call polls (a decode step's launch, on every rank)
 bool l2pf_tuned();
+
+// ---- Bit-exact lossless FP8 (e4m3) dense weight codec (w5c_codec.cuh + gemv_fp8.cu) ----
+// Encodes tile_fp8-laid-out W [N][K] (N % 8 == 0, K % 64 == 0) into a compressed buffer X (cudaMalloc'd,
+// *bytes; *raw verbatim fallback tiles; synchronous). fp8x_check counts 16-byte lane segments where decoded
+// X differs from W (0 = bit-exact). gemv_fp8x_f32 computes gemv_fp8w_f32's exact fp32 bits while streaming X.
+uint8_t* fp8x_encode(const uint8_t* W, int N, int K, size_t* bytes, int* raw, cudaStream_t st);
+uint64_t fp8x_check(const uint8_t* X, const uint8_t* W, int N, int K, cudaStream_t st);
+void gemv_fp8x_f32(const __nv_bfloat16* x, int M, const uint8_t* X, const uint8_t* S, int N, int K, float* yf,
+                   GemvCfg cfg, cudaStream_t st);
+
+// ---- Bit-exact MXFP8 x FP8X -> BF16 decode GEMVs (implemented in kernels/gemv_fp4.cu) ----
+struct Fp8xSeg {
+  const uint8_t* X;
+  const uint8_t* S;
+  __nv_bfloat16* y;
+  int N;
+};
+void gemv_fp8x_bf16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* X, const uint8_t* S, int N, int K,
+                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st);
+void gemv_fp8x_multi_bf16(const uint8_t* xq, const uint8_t* xs, int M, const Fp8xSeg* segs, int nseg, int K,
+                          GemvCfg cfg, cudaStream_t st);
+void gemv_fp8x_norm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const Fp8xSeg* segs,
+                         int nseg, int K, GemvCfg cfg, cudaStream_t st, __nv_bfloat16* y_out = nullptr,
+                         uint8_t* q_out = nullptr, uint8_t* qs_out = nullptr);
 
 }  // namespace dsk

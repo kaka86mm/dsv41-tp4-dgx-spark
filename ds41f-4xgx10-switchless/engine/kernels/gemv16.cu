@@ -137,7 +137,7 @@ __device__ __forceinline__ uint4 ldg_bf16x(uint32_t h, const uint8_t* r, const u
   uint4 v;
   asm volatile(
       "{\n\t.reg .pred p;\n\tsetp.lt.s32 p, %4, 0;\n\t"
-      "@p ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%5], %8;\n\t"
+      "@p ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%5], %8;\n\t"
       "@!p ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%6], %8;\n\t"
       "@!p ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %2, [%7], %8;\n\t}"
       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -368,11 +368,13 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
     }
   };
 
+  // Dual-weight register preload (pre2) before pdl_wait() (0-bit identical; inspired by https://github.com/blaesus/dsgx10).
   load(ba, sa, p0);
+  if (p0 + KU < p1) load(bb, sb, p0 + KU);
   if constexpr (NORM && FMT != kBF16X) {
     if ((lane & 7) == 0) {
-      const int p_end = min(p1, p0 + KU + 16);
-      for (int p = p0 + KU; p < p_end; ++p)
+      const int p_end = min(p1, p0 + 2 * KU + 16);
+      for (int p = p0 + 2 * KU; p < p_end; ++p)
 #pragma unroll
         for (int i = 0; i < MT; ++i)
           asm volatile("prefetch.global.L2 [%0];" :: "l"(wrow[i] + p * 512));
@@ -388,11 +390,11 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
     __syncthreads();  // read before the partial sums reuse red
   }
   for (int p = p0; p < p1; p += 2 * KU) {
-    if (p + KU < p1) load(bb, sb, p + KU);
     comp(ba, sa, p);
     if (p + KU >= p1) break;
     if (p + 2 * KU < p1) load(ba, sa, p + 2 * KU);
     comp(bb, sb, p + KU);
+    if (p + 3 * KU < p1) load(bb, sb, p + 3 * KU);
   }
 
   if constexpr (!CC) {
@@ -1261,9 +1263,9 @@ void gemv_bf16x(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, f
 }
 
 void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N, int K,
-                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st) {
+                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st, uint8_t* q_out, uint8_t* qs_out) {
   if (M < 1 || M > kMaxRows || cfg.wn * cfg.wk > 16 || K % 256) die("gemv_bf16x_norm: unsupported call M=%d K=%d", M, K);
-  const NormIn nin{x, norm_w, eps, nullptr, nullptr, nullptr};
+  const NormIn nin{x, norm_w, eps, nullptr, q_out, qs_out};
   if (M > kLowRows) {
     switch (cfg.mt) {
       case 1: launch16<kBF16X, 1, false, true, kMaxRows>(nullptr, M, X, nullptr, N, K, N, yf, yb, nullptr, nullptr, cfg, st, nin); break;

@@ -417,7 +417,7 @@ impl App {
             }
         }
         // fallback only if /dev/urandom is unavailable: splitmix64 over time and a counter
-        let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
+        let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
             ^ self.counter.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E3779B97F4A7C15);
         let mut s = String::new();
         while s.len() < n {
@@ -541,7 +541,7 @@ fn body_limit<S: Clone + Send + Sync + 'static>(routes: Router<S>, max: usize) -
 }
 
 pub(crate) fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 pub(crate) fn error(status: StatusCode, kind: &str, msg: impl Into<String>) -> Response {
@@ -1039,7 +1039,7 @@ const EFFORT_LEVELS: &[(&str, Option<i64>)] = &[
 ];
 
 fn invalid_effort(v: &Value) -> String {
-    format!("invalid reasoning_effort {v}; allowed values: none, minimal, low, medium, high, xhigh, ultra, max, or a number from 1 to 100")
+    format!("invalid reasoning_effort {v}; allowed values: off, none, minimal, low, medium, high, xhigh, ultra, max, or a number from 1 to 100")
 }
 
 /// A request's own `thinking` field, the on/off switch other OpenAI-compatible servers take:
@@ -1072,6 +1072,9 @@ pub fn effort_budget(v: Option<&Value>, default: i64) -> Result<i64, String> {
         None | Some(Value::Null) => Ok(default),
         Some(Value::String(s)) => {
             let t = s.trim().to_ascii_lowercase();
+            if t == "off" {
+                return Ok(0);
+            }
             if let Some((_, budget)) = EFFORT_LEVELS.iter().find(|(name, _)| *name == t) {
                 return Ok(budget.unwrap_or(default));
             }
@@ -1431,6 +1434,7 @@ pub(crate) fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, Strin
     let switch = |v: Option<&'_ Value>| v.filter(|v| !v.is_null()).map(|v| truthy(Some(v)));
     let switches = [
         field_or_extra(r, extra, "thinking").map(thinking_switch).transpose()?.flatten(),
+        switch(field_or_extra(r, extra, "enable_thinking")),
         switch(ctk.and_then(|c| c.get("thinking"))),
         switch(ctk.and_then(|c| c.get("enable_thinking"))),
         switch(reasoning.and_then(|c| c.get("enabled"))),
@@ -1779,9 +1783,14 @@ impl Gen {
                             continue;
                         }
                         self.kept = self.ids.len();
-                        let tb = self.app.tok.token_bytes(id);
-                        self.gen_bytes.extend_from_slice(tb);
-                        self.gen_ends.push(self.gen_bytes.len());
+                        let track_gen = self.app.cfg.loop_guard.is_some();
+                        let tb = if track_gen || self.want_logprobs { Some(self.app.tok.token_bytes(id)) } else { None };
+                        if track_gen {
+                            if let Some(tb) = tb {
+                                self.gen_bytes.extend_from_slice(tb);
+                                self.gen_ends.push(self.gen_bytes.len());
+                            }
+                        }
                         if self.stop_ids.contains(&id) {
                             // a stop id ends the output; its text is not part of the answer
                             self.flush(out);
@@ -1809,6 +1818,7 @@ impl Gen {
                                     }
                                 }
                             }
+                            let tb = tb.expect("want_logprobs implies token bytes were fetched");
                             self.logprobs_queue.push_back((
                                 TokenLogprob {
                                     token: String::from_utf8_lossy(tb).into_owned(),
@@ -1946,7 +1956,7 @@ impl Gen {
                         usage.completion,
                         finish.as_str(),
                         ttft,
-                        if total > ttft { usage.completion as f64 / (total - ttft) } else { 0.0 }
+                        if total > ttft && usage.completion > 1 { (usage.completion - 1) as f64 / (total - ttft) } else { 0.0 }
                     );
                     return Some(Ok((finish, usage)));
                 }
@@ -2375,7 +2385,7 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(parser_mode, p.tools),
+        parser: StreamParser::with_options(parser_mode, p.tools, p.ignore_eos),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -2505,7 +2515,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(parser_mode, p.tools),
+        parser: StreamParser::with_options(parser_mode, p.tools, p.ignore_eos),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -2720,6 +2730,20 @@ fn stream(app: Arc<App>, mut p: Prepared, req: Value, start: StreamStart) -> Res
                             prev.push_str(&s);
                         } else {
                             coalesced.push(StreamDelta::Content(s));
+                        }
+                    }
+                    StreamDelta::ToolCallArgs { index, delta } => {
+                        let merged = match coalesced.last_mut() {
+                            Some(StreamDelta::ToolCallArgs { index: prev_index, delta: prev_delta })
+                                if *prev_index == index =>
+                            {
+                                prev_delta.push_str(&delta);
+                                true
+                            }
+                            _ => false,
+                        };
+                        if !merged {
+                            coalesced.push(StreamDelta::ToolCallArgs { index, delta });
                         }
                     }
                     other => coalesced.push(other),
@@ -2988,7 +3012,7 @@ pub(crate) mod tests {
             r["reasoning_effort"] = bad;
             r["chat_template_kwargs"] = json!({"thinking": false});
             let error = prepare(&cfg(), &r).err().expect("invalid API effort must fail even with thinking off");
-            assert!(error.contains("allowed values: none, minimal, low, medium, high, xhigh, ultra, max"));
+            assert!(error.contains("allowed values: off, none, minimal, low, medium, high, xhigh, ultra, max"));
         }
         let mut r = request();
         r["reasoning_effort"] = json!("none");
@@ -3235,7 +3259,7 @@ pub(crate) mod tests {
                     }
                     let _ = main_rule(&cfg, &r); // main answered it
                     let e = prepare(&cfg, &r).err().unwrap_or_else(|| panic!("{r} must be refused"));
-                    assert!(e.starts_with("invalid reasoning_effort ") && e.contains("allowed values: none, minimal, low, medium, high, xhigh, ultra, max"), "{e}");
+                    assert!(e.starts_with("invalid reasoning_effort ") && e.contains("allowed values: off, none, minimal, low, medium, high, xhigh, ultra, max"), "{e}");
                 }
             }
         }
@@ -3251,6 +3275,28 @@ pub(crate) mod tests {
         r["reasoning_effort"] = json!(" None ");
         assert_eq!(main_rule(&cfg_thinking(), &r).0, true);
         assert_eq!(prepare(&cfg_thinking(), &r).unwrap().mode, ThinkingMode::Chat);
+    }
+
+    #[test]
+    fn top_level_enable_thinking_and_off_effort() {
+        let with = |cfg: &ServerConfig, extra: Value| {
+            let mut r = request();
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            prepare(cfg, &r)
+        };
+        // top-level enable_thinking acts like chat_template_kwargs.enable_thinking
+        assert_eq!(with(&cfg(), json!({"enable_thinking": true})).unwrap().mode, ThinkingMode::Thinking);
+        assert_eq!(with(&cfg_thinking(), json!({"enable_thinking": false})).unwrap().mode, ThinkingMode::Chat);
+        assert_eq!(
+            with(&cfg_thinking(), json!({"enable_thinking": true, "thinking": false})).unwrap().mode,
+            ThinkingMode::Chat
+        );
+        assert_eq!(with(&cfg(), json!({"enable_thinking": false, "reasoning_effort": "high"})).unwrap().mode, ThinkingMode::Chat);
+        // reasoning_effort "off" is accepted as an alias for "none"
+        assert_eq!(effort_budget(Some(&json!("off")), 75).unwrap(), 0);
+        assert_eq!(effort_budget(Some(&json!(" OFF ")), 75).unwrap(), 0);
+        assert_eq!(with(&cfg_thinking(), json!({"reasoning_effort": "off"})).unwrap().mode, ThinkingMode::Chat);
+        assert_eq!(with(&cfg(), json!({"reasoning_effort": "off", "thinking": true})).unwrap().mode, ThinkingMode::Chat);
     }
 
     #[test]

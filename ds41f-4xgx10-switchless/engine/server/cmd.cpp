@@ -374,11 +374,12 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       ++e.sampled, ++u;
       toks.push_back(t);
       if (cs) cs->feed(t);
-      if (ctl_any(o)) stop = true, e.why = kEndCancel;
+      if (ctl_nonpause(o)) stop = true, e.why = kEndCancel;
       for (int k = 0; !stop && k < c.n_stop; ++k)
         if (t == c.stop[k]) stop = true, e.why = kEndStop;
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
+    if (!stop && ctl_pause(o)) stop = true, e.why = kEndPause;
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
     if (!stop && cs && e.sampled >= enter_after && cs->ready(enter)) {
       // copy drafts (DSGB10_COPY_SW): the step queued behind this one runs and its tokens count; the change comes after it
@@ -393,7 +394,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const int F = o.pos0 + o.rows - 1, H = o.pos0 + u;
     bool next_ran = false;
     // (copy drafts: not at a change of step kind: the other loop's first row is that token)
-    if (stop && i + 1 == launched && H > F && H <= feed && !(sw_on && e.why == kEndSwitch)) {  // the step that feeds the last token
+    if (stop && i + 1 == launched && H > F && H <= feed && !(sw_on && e.why == kEndSwitch) &&
+        e.why != kEndPause) {  // the step that feeds the last token
       verify(H), ++launched;
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
@@ -610,7 +612,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
   std::vector<BatchEnd> end(n);
   // per entry: its steps launched, its row in the last step launched, sampling (live) or with its last
   // row still queued (ending)
-  const bool no_ahead = (c.flags & kCmdLoop) != 0;
+  const bool no_ahead = !c.ahead || (c.flags & kCmdLoop) != 0;
   std::vector<int> launched(n, 0), last_row(n, -1);
   std::vector<int32_t> next_tok(n);
   for (int k = 0; k < n; ++k) next_tok[k] = e[k].token;
@@ -994,10 +996,13 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // first token is the entry's last real one (nx's, at nx.pos0); then what the source predicts after it: the rows
     // of the step running (run_rows: all may be accepted) and this step's drafts.
     if (copy && !given && (S == 1 || kn.shared > 0)) {  // DSGB10_COPY_SHARED=0 keeps shared steps as they are
+      const int eff_match = S > 1 ? kn.shared_match : kn.match;
+      const int eff_mode  = S > 1 ? kn.shared_mode  : kn.mode;
+      const int eff_n0    = S > 1 ? kn.shared_n0    : kn.n0;
       int cand[model::ops::kMaxSess], nc = 0;
       for (int j = 0; j < n; ++j) {
         const int k = (j + n_launch) % n;
-        if (b.on[k] && !ending[k] && src[k] && src[k]->ready(kn.match) && (ext || end[k].sampled >= kn.mintok)) cand[nc++] = k;
+        if (b.on[k] && !ending[k] && src[k] && src[k]->ready(eff_match) && (ext || end[k].sampled >= kn.mintok)) cand[nc++] = k;
       }
       nc = std::min(nc, (int)model::ops::kCopyWin);
       const int rows_all = std::min(S == 1 ? kn.rows : kn.shared, m.spec_batch_rows());
@@ -1006,7 +1011,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       int off = 0, nw = 0;
       for (int j = 0; j < nc; ++j) {
         const int k = cand[j];
-        const int width = std::min(src[k]->width, std::max(1, (eff_rows - S) / nc));
+        const int w_src = (S > 1 && src[k]->steps == 0) ? eff_n0 : src[k]->width;
+        const int max_per_sess = std::max(1, std::min(std::min(kn.rows, m.spec_batch_rows()), 128) - 1);
+        const int width = std::min(std::min(w_src, max_per_sess), std::max(1, (eff_rows - S) / nc));
         const int a = ahead ? run_rows[k] : 0;
         const int room = std::min(model::ops::kCopyTok / nc, model::ops::kCopyTok - off);
         const int want = std::min(1 + a + width, room);
@@ -1014,7 +1021,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         b.copy_tok[off] = nx[k].tok[0];
         const int got = 1 + src[k]->window(b.copy_tok + off + 1, want - 1);
         if (got < 2 + a) continue;  // nothing past the step running
-        b.copy[nw++] = model::ops::CopyWin{k, nx[k].pos0, off, got, width, kn.mode};
+        b.copy[nw++] = model::ops::CopyWin{k, nx[k].pos0, off, got, width, eff_mode};
         off += got;
         bound = std::max(bound, nx[k].pos0 + a + width);
       }
@@ -1098,7 +1105,12 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         ++d.rows_hist[std::min(sr - 1, kD)];
       }
       if (s.ncopy[k] > 0) {  // a copy step: its width from here on; the drafts' rate is the draft module's alone
-        src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));
+        int s_on = 0;
+        for (int j = 0; j < n; ++j) s_on += (s.on[j] != 0);
+        const bool is_shared_step = (s_on > 1);
+        const int max_cw =
+            std::max(1, std::min(std::min(kn.rows, is_shared_step ? kn.shared : kn.rows), std::min(m.spec_batch_rows(), 128)) - 1);
+        if (src[k]) src[k]->copied(sr - 1, er - 1, max_cw, is_shared_step ? kn.shared_n0 : kn.n0);
         ++d.copy_steps, d.copy_rows += sr - 1, d.copy_acc += er - 1;
       } else {
         if (i > 0) rate[k].add(c, er, sr);
@@ -1115,7 +1127,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         ++d.sampled, ++u, ++stats.emitted;
         toks[k].push_back(t);
         if (src[k]) src[k]->feed(t);
-        if (solo ? ctl_any(o) : ctl_slot(o, e[k].slot)) stop = true, d.why = kEndCancel;
+        if (solo ? ctl_nonpause(o) : ctl_slot(o, e[k].slot)) stop = true, d.why = kEndCancel;
         for (int q2 = 0; !stop && q2 < e[k].n_stop; ++q2)
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
@@ -1181,10 +1193,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       late_rows(q.back());
     }
     bool snap_near = false;
-    if (copy && kn.rows >= 65 && c.snap_every > 0) {
+    const int max_sess_rows = std::min(std::min(kn.rows, m.spec_batch_rows()), 128);
+    if (copy && max_sess_rows >= 65) {
       for (int k = 0; k < n && !snap_near; ++k) {
         if (!on_now(k) || next_snap[k] == INT32_MAX) continue;
-        if (next_snap[k] <= nx[k].pos0 + kn.rows + 16) snap_near = true;
+        if (next_snap[k] <= nx[k].pos0 + max_sess_rows + 16) snap_near = true;
       }
     }
     if (c.ahead && !sw_exit && q.size() == 1 && fits() && !snap_near) launch(false, true);
