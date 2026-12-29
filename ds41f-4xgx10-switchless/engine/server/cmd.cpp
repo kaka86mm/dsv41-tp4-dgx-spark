@@ -380,8 +380,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
         if (t == c.stop[k]) stop = true, e.why = kEndStop;
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
-    if (!stop && (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, e.why = kEndPause;
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
+    if (!stop && (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, e.why = kEndPause;
     if (!stop && cs && e.sampled >= enter_after && cs->ready(enter)) {
       // copy drafts (DSGB10_COPY_SW): the step queued behind this one runs and its tokens count; the change comes after it
       // (if the source still matches then), with nothing queued
@@ -404,6 +404,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       wd.arm("spec_wait_queued", i, c.pos0, &m);
       const model::SampleOut& q = m.wait(first + i + 1);
       wd.started = 0;
+      if (!sw_on) ++e.steps;  // P2-8: count the waited queued step in max_steps budgeting (COPY_SW=1 unchanged)
       e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + kD));
       next_ran = true;
     }
@@ -597,6 +598,7 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     for (int k = 0; !stop && k < c.n_stop; ++k)
       if (t == c.stop[k]) stop = true, e.why = kEndStop;
     if (!stop && i + 1 >= c.max_new) stop = true, e.why = kEndLength;
+    if (!stop && !may_run(i + 1)) stop = true, e.why = kEndContext;
     if (!stop && (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, e.why = kEndPause;
     if (!stop && i + 1 >= launched) stop = true, e.why = kEndContext;
     if (stop) {
@@ -719,6 +721,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
       if (ctl_slot(o, e[k].slot)) stop(k, kEndCancel);
       else if (std::find(e[k].stop, e[k].stop + e[k].n_stop, t) != e[k].stop + e[k].n_stop) stop(k, kEndStop);
       else if (x.sampled >= e[k].max_new) stop(k, kEndLength);
+      else if (!may_run(k, x.sampled)) stop(k, kEndContext);  // no room for its next step
       else if (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps)) stop(k, kEndPause);  // one that ends here ends, not pauses
       else if (no_ahead ? !may_run(k, launched[k]) : launched[k] <= x.sampled) stop(k, kEndContext);  // no room for its next step
     }
@@ -1150,8 +1153,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
       }
-      if (!stop && (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, d.why = kEndPause;
       if (!stop && nx[k].pos0 >= pos_end[k]) stop = true, d.why = kEndContext;
+      if (!stop && (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, d.why = kEndPause;
       // positions p0 .. F hold their final KV; the history now ends at H
       F[k] = p0 + er - 1, H[k] = p0 + u;
       if (!stop) {

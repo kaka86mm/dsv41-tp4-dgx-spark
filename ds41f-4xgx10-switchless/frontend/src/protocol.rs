@@ -577,6 +577,7 @@ mod tests {
             };
             let b = Frame::Done(d.clone()).encode();
             assert_eq!(b.len(), 8 + 56 + 1);
+            assert_eq!(u32::from_le_bytes(b[8 + 52..8 + 56].try_into().unwrap()), prefilled_tokens);
             assert_eq!(Frame::decode(T_DONE, &b[8..], |_| 0).unwrap(), Frame::Done(d));
         }
         let t = Tokens { req_id: 2, ids: vec![5, 6], logprobs: Some(vec![-0.5, -1.0]), top: Some(vec![(5, -0.5), (6, -1.0)]) };

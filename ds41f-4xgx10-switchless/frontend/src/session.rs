@@ -162,6 +162,38 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     i
 }
 
+/// Whether spans are sorted by start and mutually disjoint (zero-length spans allowed).
+fn is_sorted_disjoint(spans: &[(usize, usize)]) -> bool {
+    spans.windows(2).all(|w| w[0].1 <= w[1].0 && w[0].0 <= w[0].1)
+        && spans.last().map_or(true, |&(a, b)| a <= b)
+}
+
+/// `(inside, edge)` for a token-end byte offset `e`: whether `e` lies strictly inside a span,
+/// or coincides with a span boundary. Exact equivalent of the linear scan for sorted disjoint
+/// spans, in O(log n) via `partition_point`.
+fn span_flags(spans: &[(usize, usize)], sorted_disjoint: bool, e: usize) -> (bool, bool) {
+    if sorted_disjoint {
+        let idx = spans.partition_point(|&(a, _)| a <= e);
+        let mut inside = false;
+        let mut edge = false;
+        if idx > 0 {
+            let (a, b) = spans[idx - 1];
+            inside |= a < e && e < b;
+            edge |= a == e || b == e;
+        }
+        if idx < spans.len() {
+            let (a, b) = spans[idx];
+            edge |= a == e || b == e;
+        }
+        (inside, edge)
+    } else {
+        (
+            spans.iter().any(|&(a, b)| a < e && e < b),
+            spans.iter().any(|&(a, b)| a == e || b == e),
+        )
+    }
+}
+
 /// Common byte prefix of two prompts, clamped so it never splits a UTF-8 character or a marked
 /// control-token span, and stops at the first differing span start (so control tokens and literal
 /// text of the same spelling can never be spliced together).
@@ -715,11 +747,15 @@ impl SessionTable {
                             &owned_sess
                         }
                     };
+                    let inc_sorted = is_sorted_disjoint(spans);
+                    let sess_sorted = is_sorted_disjoint(sess_spans);
                     let mut k = s.ends.partition_point(|&e| e <= n);
                     while k > 0 {
                         let e = s.ends[k - 1];
-                        let inside = spans.iter().chain(sess_spans.iter()).any(|&(a, b)| a < e && e < b);
-                        let span_edge = spans.iter().chain(sess_spans.iter()).any(|&(a, b)| a == e || b == e);
+                        let (in_inc, edge_inc) = span_flags(spans, inc_sorted, e);
+                        let (in_sess, edge_sess) = span_flags(sess_spans, sess_sorted, e);
+                        let inside = in_inc || in_sess;
+                        let span_edge = edge_inc || edge_sess;
                         let newline_boundary = e > 0
                             && e < text.len()
                             && text.as_bytes()[e - 1] == b'\n'
@@ -743,6 +779,7 @@ impl SessionTable {
                     }
                     let mut cut = (0usize, 0usize);
                     let sess_spans = s.special_spans.as_deref().unwrap_or(&[]);
+                    let sess_sorted = is_sorted_disjoint(sess_spans);
                     for (a, e) in tok.added_spans(text) {
                         if a > shared {
                             break;
@@ -750,7 +787,7 @@ impl SessionTable {
                         for p in [a, e] {
                             if p <= shared
                                 && p > cut.0
-                                && !sess_spans.iter().any(|&(x, y)| x < p && p < y)
+                                && !span_flags(sess_spans, sess_sorted, p).0
                             {
                                 if let Ok(k) = s.ends.binary_search(&p) {
                                     cut = (p, k + 1);
@@ -837,6 +874,15 @@ impl SessionTable {
         false
     }
 
+    /// Whether the session already holds prompt state (not a brand-new placeholder).
+    pub(crate) fn is_existing(&self, session_id: u64, is_images: bool) -> bool {
+        if is_images {
+            self.img_sessions.get(&session_id).is_some_and(|s| !s.ids.is_empty() || !s.spans.is_empty())
+        } else {
+            self.sessions.get(&session_id).is_some_and(|s| !s.ids.is_empty() || !s.text.is_empty())
+        }
+    }
+
     /// Record what the session holds after a request: the prompt and the generated ids.
     pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
         let pf = Self::prepare_finish(prompt_text, prompt_ids, generated, None, tok);
@@ -893,25 +939,27 @@ impl SessionTable {
         special_spans: Option<Vec<(usize, usize)>>,
         tok: &Tokenizer,
     ) -> Option<PreparedFinish> {
-        let mut k = prefilled.min(prompt_ids.len());
-        if k == 0 {
+        let k_orig = prefilled.min(prompt_ids.len());
+        if k_orig == 0 {
             return None;
+        }
+        let mut full_ends = Vec::with_capacity(k_orig);
+        let mut at = 0usize;
+        for &id in &prompt_ids[..k_orig] {
+            at += tok.token_bytes(id).len();
+            full_ends.push(at);
         }
         if prompt_text.is_empty() {
             return Some(PreparedFinish {
                 text: String::new(),
-                ids: prompt_ids[..k].to_vec(),
-                ends: Vec::new(),
+                ids: prompt_ids[..k_orig].to_vec(),
+                ends: full_ends,
                 prompt_len: 0,
                 special_spans: None,
             });
         }
-        let mut ends = Vec::with_capacity(k);
-        let mut at = 0usize;
-        for &id in &prompt_ids[..k] {
-            at += tok.token_bytes(id).len();
-            ends.push(at);
-        }
+        let mut k = k_orig;
+        let mut ends = full_ends.clone();
         let mut byte_end = ends[k - 1];
         while k > 0 {
             byte_end = ends[k - 1];
@@ -923,16 +971,28 @@ impl SessionTable {
             }
             k -= 1;
         }
-        if k == 0 || byte_end == 0 {
-            return None;
+        if k > 0
+            && byte_end > 0
+            && tok.decode_bytes(&prompt_ids[..k]).as_slice() == &prompt_text.as_bytes()[..byte_end]
+        {
+            ends.truncate(k);
+            let text = prompt_text[..byte_end].to_string();
+            let special_spans = special_spans.map(|v| v.into_iter().filter(|&(_, e)| e <= byte_end).collect());
+            return Some(PreparedFinish { text, ids: prompt_ids[..k].to_vec(), ends, prompt_len: byte_end, special_spans });
         }
-        if tok.decode_bytes(&prompt_ids[..k]).as_slice() != &prompt_text.as_bytes()[..byte_end] {
-            return None;
+        // Lossy raw token-id prompt (e.g. non-UTF-8 bytes in /v1/completions): the decoded bytes
+        // never equal `prompt_text` verbatim, but keeping the ids with non-zero `ends` lets
+        // `plan_ids` reuse the partial session safely (text-based matching skips it).
+        if String::from_utf8_lossy(&tok.decode_bytes(prompt_ids)) == prompt_text {
+            return Some(PreparedFinish {
+                text: String::new(),
+                ids: prompt_ids[..k_orig].to_vec(),
+                ends: full_ends,
+                prompt_len: 0,
+                special_spans: None,
+            });
         }
-        ends.truncate(k);
-        let text = prompt_text[..byte_end].to_string();
-        let special_spans = special_spans.map(|v| v.into_iter().filter(|&(_, e)| e <= byte_end).collect());
-        Some(PreparedFinish { text, ids: prompt_ids[..k].to_vec(), ends, prompt_len: byte_end, special_spans })
+        None
     }
 
     pub fn commit_finish(&mut self, session_id: u64, pf: PreparedFinish) {
@@ -1049,6 +1109,7 @@ impl SessionTable {
 
     /// Keep the longest whole-image prefix of a request cancelled mid-prefill: a split image span
     /// is never retained. Returns the number of prompt ids kept (0 when nothing can be kept).
+    /// Returning 0 leaves `s.busy == true`; callers must follow with `cancel_plan_images`.
     pub fn finish_images_partial(
         &mut self,
         session_id: u64,
@@ -1056,12 +1117,22 @@ impl SessionTable {
         spans: &[ImageSpanKey],
         prefilled: usize,
     ) -> usize {
+        if !self.img_sessions.contains_key(&session_id) {
+            return 0;
+        }
         let mut k = prefilled.min(prompt_ids.len());
-        for sp in spans {
-            let start = sp.start as usize;
-            let end = start + sp.rows as usize;
-            if start < k && k < end {
-                k = start;
+        loop {
+            let mut changed = false;
+            for sp in spans {
+                let start = sp.start as usize;
+                let end = start.saturating_add(sp.rows as usize);
+                if start < k && k < end {
+                    k = start;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
         if k == 0 {
@@ -1070,7 +1141,7 @@ impl SessionTable {
         let kept_spans: Vec<ImageSpanKey> = spans
             .iter()
             .copied()
-            .filter(|sp| sp.start as usize + sp.rows as usize <= k)
+            .filter(|sp| (sp.start as usize).saturating_add(sp.rows as usize) <= k)
             .collect();
         self.finish_images(session_id, &prompt_ids[..k], &kept_spans, &[]);
         k
@@ -2176,11 +2247,8 @@ mod tests {
         assert!(pf.text.is_empty());
         assert_eq!(pf.ids, &raw_ids[..11]);
         assert_eq!(pf.prompt_len, 0);
-        assert!(pf.ends.is_empty());
+        assert_eq!(pf.ends.len(), 11, "raw-token partial keeps ends for plan_ids reuse");
 
-        if !std::path::Path::new("/proc/self").exists() {
-            return; // save/load checks /proc/self (Linux production host)
-        }
         let (text, spans) = build_prompt(&[
             ("<｜begin▁of▁sentence｜>", true),
             ("<｜System｜>", true),
@@ -2205,6 +2273,21 @@ mod tests {
         t.commit_finish(sid, pf);
         assert!(!t.sessions[&sid].busy);
 
+        // In-place reuse of the partial prefix and GLP isolation work on every host.
+        let pending = t.plan_begin(&text, Some(&spans), &tok, false);
+        assert_eq!(pending.session_id, sid, "in-place reuse of the partial prefix");
+        assert_eq!(pending.base_session_id, 0);
+        assert_eq!(pending.reused, k);
+        assert!(pending.reused > 0);
+        let glp = t.plan_begin(&text, Some(&spans), &tok, true);
+        assert_ne!(glp.session_id, sid);
+        assert_eq!(glp.reused, 0);
+
+        if !std::path::Path::new("/proc/self").exists() {
+            return; // save/load checks /proc/self (Linux production host)
+        }
+        assert!(t.cancel_plan(sid) == false, "existing session stays");
+        assert!(t.cancel_plan(glp.session_id), "empty GLP placeholder removed");
         let dir = std::env::temp_dir().join(format!("dsfront-partial-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
@@ -2213,11 +2296,9 @@ mod tests {
         let mut u = SessionTable::new(8, 1 << 20);
         assert_eq!(u.load(&path, &tok, 3600), Ok(1));
         let pending = u.plan_begin(&text, Some(&spans), &tok, false);
-        assert_eq!(pending.session_id, sid, "in-place reuse of the partial prefix");
+        assert_eq!(pending.session_id, sid, "in-place reuse after save/load");
         assert_eq!(pending.base_session_id, 0);
         assert_eq!(pending.reused, k);
-        assert!(pending.reused > 0);
-        // GLP isolation: a GLP request never shares KV with a base session
         let glp = u.plan_begin(&text, Some(&spans), &tok, true);
         assert_ne!(glp.session_id, sid);
         assert_eq!(glp.reused, 0);
@@ -2254,6 +2335,77 @@ mod tests {
         let (plan3, _) = t3.plan_images(ids.clone(), &spans0, false);
         assert_eq!(t3.finish_images_partial(plan3.session_id, &ids, &spans0, 7), 0);
         assert!(t3.img_sessions[&plan3.session_id].ids.is_empty());
+    }
+
+    #[test]
+    fn span_flags_matches_linear_scan() {
+        let cases: Vec<Vec<(usize, usize)>> = vec![
+            vec![],
+            vec![(0, 10), (10, 20), (20, 30)],
+            vec![(0, 10), (10, 10), (10, 20)], // zero-length span at an edge
+            vec![(5, 5), (5, 12)],
+            vec![(3, 9)],
+            vec![(10, 20), (0, 8)], // unsorted fallback
+            vec![(0, 12), (4, 9)],  // overlapping fallback
+        ];
+        for spans in cases {
+            let sorted = is_sorted_disjoint(&spans);
+            for e in 0..=32 {
+                let expected = (
+                    spans.iter().any(|&(a, b)| a < e && e < b),
+                    spans.iter().any(|&(a, b)| a == e || b == e),
+                );
+                assert_eq!(span_flags(&spans, sorted, e), expected, "spans={spans:?} e={e}");
+                assert_eq!(span_flags(&spans, false, e), expected, "linear spans={spans:?} e={e}");
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_partial_finish_lossy_raw_ids_reuse() {
+        let tok = toy_tokenizer();
+        // Non-UTF-8 raw token IDs as /v1/completions can send: byte b -> id b + 10.
+        let raw_bytes: Vec<u8> = (0..100).map(|i| if i % 7 == 0 { 0xff } else { b'a' + (i % 26) as u8 }).collect();
+        let prompt_ids: Vec<u32> = raw_bytes.iter().map(|&b| b as u32 + 10).collect();
+        let prompt_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+        let prefilled = 80;
+        let pf = SessionTable::prepare_partial_finish(&prompt_text, &prompt_ids, prefilled, None, &tok).unwrap();
+        assert!(pf.text.is_empty(), "lossy raw-token session keeps ids only");
+        assert_eq!(pf.ids, &prompt_ids[..prefilled]);
+        assert_eq!(pf.ends.len(), prefilled);
+        assert_eq!(pf.prompt_len, 0);
+
+        let mut t = SessionTable::new(8, 1 << 20);
+        let (plan, _) = t.plan_ids(prompt_ids.clone(), false);
+        let sid = plan.session_id;
+        t.commit_finish(sid, pf);
+        assert!(!t.sessions[&sid].busy);
+        let (plan2, _) = t.plan_ids(prompt_ids, false);
+        assert_eq!(plan2.session_id, sid, "partial raw-token session reused in place");
+        assert_eq!(plan2.reused, prefilled);
+        assert!(plan2.reused > 0);
+        assert!(plan2.shared >= MIN_SHARED, "non-zero ends give shared_bytes >= MIN_SHARED");
+    }
+
+    #[test]
+    fn finish_images_partial_missing_session_and_unsorted_overlapping_spans() {
+        let ids: Vec<u32> = (0..40).map(|i| 10 + i).collect();
+        let mut t = SessionTable::new(8, 1 << 20);
+        assert_eq!(t.finish_images_partial(999, &ids, &[], 20), 0, "missing session is a no-op");
+
+        // Unsorted and overlapping spans: a single pass could leave k inside an earlier span.
+        let spans = vec![
+            ImageSpanKey { start: 15, rows: 6, hash: 2 }, // 15..21
+            ImageSpanKey { start: 5, rows: 4, hash: 1 },  // 5..9
+            ImageSpanKey { start: 7, rows: 12, hash: 3 }, // 7..19 (overlaps 5..9 and 15..21)
+        ];
+        let (plan, _) = t.plan_images(ids.clone(), &spans, false);
+        let sid = plan.session_id;
+        assert_eq!(t.finish_images_partial(sid, &ids, &spans, 18), 5);
+        let s = &t.img_sessions[&sid];
+        assert_eq!(s.ids, &ids[..5]);
+        assert!(s.spans.is_empty());
+        assert!(!s.busy);
     }
 
 }

@@ -63,6 +63,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -138,12 +139,14 @@ void read_live_pd_yield(int& y_chunk, int& y_steps, int& y_admit) {
   }();
   static const int env_admit = [] {
     const char* e = std::getenv("DSGB10_PF_YIELD_ADMIT_MAX_TOK");
-    return e ? std::clamp(std::atoi(e), 0, 16384) : 0;
+    return e ? std::clamp(std::atoi(e), 0, 4096) : 0;
   }();
   static const char* pf_path = std::getenv("DSGB10_PD_POLICY_FILE");
   static double last_chk = 0.0;
   static time_t last_mt_sec = 0;
   static long last_mt_nsec = -1;
+  static off_t last_size = -1;
+  static ino_t last_ino = 0;
   static int c_chunk = env_chunk;
   static int c_steps = env_steps;
   static int c_admit = env_admit;
@@ -159,11 +162,14 @@ void read_live_pd_yield(int& y_chunk, int& y_steps, int& y_admit) {
       const time_t mt_sec = st_buf.st_mtim.tv_sec;
       const long mt_nsec = st_buf.st_mtim.tv_nsec;
 #endif
-      if (mt_sec != last_mt_sec || mt_nsec != last_mt_nsec) {
+      if (mt_sec != last_mt_sec || mt_nsec != last_mt_nsec || st_buf.st_size != last_size ||
+          st_buf.st_ino != last_ino) {
         std::ifstream ifs(pf_path);
         if (ifs.is_open()) {
           last_mt_sec = mt_sec;
           last_mt_nsec = mt_nsec;
+          last_size = st_buf.st_size;
+          last_ino = st_buf.st_ino;
           std::string line, mode;
           int burst = 1, mins = 1;
           bool has_chunk = false, has_steps = false, has_admit = false;
@@ -174,36 +180,63 @@ void read_live_pd_yield(int& y_chunk, int& y_steps, int& y_admit) {
             while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
             if (a > 0 || b < s.size()) s = s.substr(a, b - a);
           };
+          auto parse_int = [](const std::string& s, int& out) -> bool {
+            errno = 0;
+            char* end = nullptr;
+            const long v = std::strtol(s.c_str(), &end, 10);
+            if (end == s.c_str()) return false;
+            while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+            if (*end != '\0') return false;
+            if (errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
+            out = (int)v;
+            return true;
+          };
           while (std::getline(ifs, line)) {
-            if (line.empty() || line[0] == '#') continue;
-            auto eq = line.find('=');
+            const auto hash = line.find('#');
+            if (hash != std::string::npos) line.resize(hash);
+            trim(line);
+            if (line.empty()) continue;
+            const auto eq = line.find('=');
             if (eq == std::string::npos) continue;
             std::string k = line.substr(0, eq), v = line.substr(eq + 1);
             trim(k);
             trim(v);
-            if (k == "mode") mode = v;
-            else if (k == "burst_steps") burst = std::clamp(std::atoi(v.c_str()), 1, 64);
-            else if (k == "min_steps") mins = std::max(0, std::atoi(v.c_str()));
-            else if (k == "yield_chunk") has_chunk = true, ov_chunk = std::max(0, std::atoi(v.c_str()));
-            else if (k == "yield_steps") has_steps = true, ov_steps = std::clamp(std::atoi(v.c_str()), 1, 64);
-            else if (k == "yield_admit_max_tok")
-              has_admit = true, ov_admit = std::clamp(std::atoi(v.c_str()), 0, 16384);
+            if (k == "mode") {
+              mode = v;
+              continue;
+            }
+            if (k != "burst_steps" && k != "min_steps" && k != "yield_chunk" && k != "yield_steps" &&
+                k != "yield_admit_max_tok")
+              continue;
+            int iv = 0;
+            if (!parse_int(v, iv)) {
+              std::printf("serve: pd-policy ignoring invalid %s=%s\n", k.c_str(), v.c_str());
+              continue;
+            }
+            if (k == "burst_steps") burst = std::clamp(iv, 1, 64);
+            else if (k == "min_steps") mins = std::max(0, iv);
+            else if (k == "yield_chunk") has_chunk = true, ov_chunk = std::max(0, iv);
+            else if (k == "yield_steps") has_steps = true, ov_steps = std::clamp(iv, 1, 64);
+            else has_admit = true, ov_admit = std::clamp(iv, 0, 4096);
           }
           if (mode == "prefill") { c_chunk = 0; c_steps = 1; c_admit = 0; }
           else if (mode == "auto") { c_chunk = 16384; c_steps = 2; c_admit = 4096; }
           else if (mode == "decode") { c_chunk = 8192; c_steps = 3; c_admit = 4096; }
-          else if (mode == "custom") { c_chunk = (mins > 0 ? 16384 : 0); c_steps = std::max(1, burst); c_admit = env_admit; }
+          else if (mode == "custom") { c_chunk = (mins > 0 ? 16384 : 0); c_steps = std::max(1, burst); c_admit = (mins > 0 ? env_admit : 0); }
           else { c_chunk = env_chunk; c_steps = env_steps; c_admit = env_admit; }
           if (has_chunk) c_chunk = ov_chunk;
           if (has_steps) c_steps = ov_steps;
           if (has_admit) c_admit = ov_admit;
+          if (c_chunk == 0) c_admit = 0;
           std::printf("serve: pd-policy reload mode=%s pf_yield_chunk=%d pf_yield_steps=%d pf_yield_admit=%d\n",
                       mode.c_str(), c_chunk, c_steps, c_admit);
         }
       }
-    } else if (last_mt_nsec != -1) {
+    } else if (last_mt_nsec != -1 || last_size != -1) {
       last_mt_sec = 0;
       last_mt_nsec = -1;
+      last_size = -1;
+      last_ino = 0;
       c_chunk = env_chunk;
       c_steps = env_steps;
       c_admit = env_admit;
@@ -752,6 +785,7 @@ struct Flight {
   double paused_s = 0, resume_s = 0, dec_s = 0;  // waiting in turn, resuming (to each first token), decoding
   int slices = 0, decoded = 0, batched = 0;  // runs; tokens decoded, of them in batches
   int prefilled = 0;                 // prompt positions actually computed by go() / try_batch_start() (0: none)
+  bool had_session = false;          // go() started with the session already held (in-place cancel sync)
   DecodeEnd de;                      // the slices' drafts, summed
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
   double t_done = 0;                 // DSGB10_END_EARLY: when its DONE went out inside its run (0: not yet), and its reason
@@ -1639,7 +1673,14 @@ class Server {
         Session* target = find(rq.h.session_id);
         if (!target && rq.h.base_session_id) target = find(rq.h.base_session_id);
         if (target && m_.state_info(target->h).on_disk) {
-          if (unspilled < unspill_cap && m_.state_bytes() < budget_) {
+          // P2-9: under a total new-token cap, never unspill a request that cannot be admitted even cold
+          // (n > max_total_tok) or warm (its best common prefix still leaves n - p > max_total_tok).
+          bool skip_unspill = false;
+          if (max_total_tok > 0 && n > max_total_tok) {
+            const int p = std::min(lcp(target->hist, rq.prompt), n - 1);
+            skip_unspill = n - p > max_total_tok;
+          }
+          if (!skip_unspill && unspilled < unspill_cap && m_.state_bytes() < budget_) {
             unspill(rq, rq.prompt, rq.spans, false);
             ++unspilled;
           }
@@ -1751,7 +1792,7 @@ class Server {
             const int new_len = n - epl.q;
             const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
             if (epl.how != kCold && epl.q > 0 && new_len >= 1 && new_len <= max_tok &&
-                (plan_dec_ok(*ex, epl) || ced_ok)) {
+                (!(min_n == 1 && bp_packed) || new_len <= bp_max_len) && (plan_dec_ok(*ex, epl) || ced_ok)) {
               pl = epl;
               warm_ok = true;
             }
@@ -1808,7 +1849,8 @@ class Server {
                   const bool fly_base = flying_.count(h.base_session_id) != 0;
                   const bool base_ok = !fly_base || (fpl.how == kSnap && m_.state_info(src->h).saved >= fpl.q);
                   if (bp_warm && n <= kBatchWarmMaxCtx && base_ok && fpl.q > 0 &&
-                      new_len >= 1 && new_len <= max_tok && (plan_dec_ok(*src, fpl) || ced_ok)) {
+                      new_len >= 1 && new_len <= max_tok &&
+                      (!(min_n == 1 && bp_packed) || new_len <= bp_max_len) && (plan_dec_ok(*src, fpl) || ced_ok)) {
                     pl = fpl;
                     src_id = h.base_session_id;
                     warm_fork = true;
@@ -2317,6 +2359,7 @@ class Server {
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);
+    if (!resume) f.had_session = (S != nullptr);
     Session* src = S;
     uint64_t src_id = h.session_id;
     if (!S && h.base_session_id) src = find(h.base_session_id), src_id = h.base_session_id;
@@ -2621,7 +2664,7 @@ class Server {
           break;
         }
         // Tier 2B: admit newly arrived short requests (CED requires next chunk >= kReplay so prefill_batch resetting ced_end=-1 is safe)
-        if (pf_admit_max_tok > 0 && (!ced || n - pos >= kReplay)) {
+        if (pf_yield_chunk > 0 && pf_admit_max_tok > 0 && (!ced || n - pos >= kReplay)) {
           drain_io();
           sweep();
           if (Io::cancelled(f.rq)) {
@@ -2629,8 +2672,9 @@ class Server {
             break;
           }
           drain_admissible_wait(std::min<int>((int)slot_.size(), model::ops::kMaxSess));
-          if (!ready_.empty()) {
-            try_batch_start(pf_admit_max_tok, /*min_n=*/1, /*pin_sid=*/h.session_id, /*max_total_tok=*/pf_admit_max_tok);
+          const int eff_admit = std::min(pf_admit_max_tok, std::min(batch_prefill_opts().max_len, m_.prefill_cap()));
+          if (eff_admit > 0 && !ready_.empty()) {
+            try_batch_start(eff_admit, /*min_n=*/1, /*pin_sid=*/h.session_id, /*max_total_tok=*/eff_admit);
           }
         }
         // Tier 2A: deterministic speculative decode burst (full DSpark/CopySam drafting, c.ahead=1)
@@ -3295,11 +3339,19 @@ class Server {
     Session* S = (h.flags & fe::kFlagKeep) && !released ? find(h.session_id) : nullptr;
     uint32_t prefilled_kept = 0;
     const int min_keep = cancel_keep_min_tok();
-    if (why == fe::kCancelled && f.out.empty() && S && min_keep > 0 && f.prefilled >= min_keep &&
-        (int)S->hist.size() >= f.prefilled) {
-      const model::Model::StateInfo si0 = m_.state_info(S->h);
-      if (S->slot >= 0 || !si0.snaps.empty() || si0.end_pos >= f.prefilled)
-        prefilled_kept = (uint32_t)f.prefilled;
+    const bool stopping_cancel = (why == fe::kCancelled && Io::stopping(f.rq));
+    if (stopping_cancel && f.out.empty()) {
+      S = nullptr;  // done() turns a stopping cancel into kError with prefilled_tokens=0: never keep or spill it
+    } else if (why == fe::kCancelled && !stopping_cancel && f.out.empty() && S && min_keep > 0 && f.prefilled > 0 &&
+               (int)S->hist.size() >= f.prefilled) {
+      const int eff_min = f.had_session ? 1 : min_keep;
+      const int probe_n = std::max(f.prefilled, (int)h.n_prompt);
+      const int probe_q = choose(*S, S->slot >= 0, f.prefilled, probe_n, /*allow_disk=*/false, /*resume=*/false).q;
+      if (probe_q >= eff_min) {
+        prefilled_kept = (uint32_t)probe_q;
+      } else if (f.had_session) {
+        S = nullptr;  // in-place session with no reusable prefix: release so dsfront stays in sync
+      }
     }
     if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, "", prefilled_kept);
     Io::forget(f.rq);
