@@ -1454,17 +1454,17 @@ class Server {
   // partial unspill (DSGB10_PARTIAL_UNSPILL=1, default): inspect the common prefix before touching SSD
   // — skip disk reads completely on cold starts, and trim discarded tail pages on disk before reading
   // when continuing an own session from an earlier snapshot.
-  void unspill(const Request& rq, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans,
+  bool unspill(const Request& rq, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans,
                bool allow_drop) {
-    if (Io::cancelled(rq)) return;
+    if (Io::cancelled(rq)) return false;
     const fe::SubmitHeader& h = rq.h;
     Session* S = find(h.session_id);
     Session* x = S;
     uint64_t id = h.session_id;
     if (!x && h.base_session_id) x = find(h.base_session_id), id = h.base_session_id;
-    if (!x) return;
+    if (!x) return false;
     const model::Model::StateInfo si = m_.state_info(x->h);
-    if (!si.on_disk) return;
+    if (!si.on_disk) return false;
     static const bool partial_on = [] {
       const char* e = std::getenv("DSGB10_PARTIAL_UNSPILL");
       return !e || !*e || std::atoi(e) != 0;
@@ -1495,7 +1495,7 @@ class Server {
       }
       const Plan pre_pl = reuse_src ? choose(*x, false, p, n, /*allow_disk=*/true) : Plan{};
       if (pre_pl.how == kCold) {
-        if (!allow_drop) return;  // leave go() to validate and drop cleanly
+        if (!allow_drop) return false;  // leave go() to validate and drop cleanly
         if (x == S) {
           state({{kStDrop, x->h, 0, 0}});
           x->pe_snap = -1;
@@ -1504,7 +1504,7 @@ class Server {
         }
         std::printf("serve: session %016llx cold-skip disk unspill (%.1f MiB skipped, common prefix %d)\n",
                     (unsigned long long)id, si.disk_bytes / 1048576.0, p);
-        return;
+        return true;
       }
       if (allow_drop && x == S && pre_pl.how == kSnap) {
         const int drop_at = std::max(pre_pl.q, pre_pl.snap);
@@ -1531,6 +1531,7 @@ class Server {
       std::printf("serve: session %016llx unspill deferred (store full)\n", (unsigned long long)id);
     }
     forget_evicted();
+    return false;
   }
 
   // The earliest position a restart of s could start from (its snapshots, its end), for the log; -1:
@@ -2355,7 +2356,7 @@ class Server {
     Turn resumed;
     Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
     forget_evicted();
-    unspill(f.rq, prompt, f.rq.spans, true);
+    const bool cold_skipped = unspill(f.rq, prompt, f.rq.spans, true);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);
@@ -2388,8 +2389,9 @@ class Server {
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
     if (reuse_src && m_.state_info(src->h).on_disk) {
-      std::printf("serve: req %llu: unspill failed (store full), falling back to cold prefill\n",
-                  (unsigned long long)h.req_id);
+      if (!cold_skipped)
+        std::printf("serve: req %llu: unspill failed (store full), falling back to cold prefill\n",
+                    (unsigned long long)h.req_id);
       reuse_src = false;
     }
     int p = reuse_src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
