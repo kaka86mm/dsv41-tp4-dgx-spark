@@ -1466,6 +1466,7 @@ void Ring::Impl::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
 // balance 1:1 across the two adjacent links; reduce-scatter relays stay on the other domain,
 // which then carries part A plus the relay while B has the first one to itself.
 void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_t op) {
+  if (n > L.cap) die("comm: relay nbytes %u exceeds ring cap %zu", n, L.cap);
   static_assert(kOpp0b == kOpp0a + 1 && kOpp1b == kOpp1a + 1, "opp a/b flags must be neighbours");
   const int p = seq % kSlots;
   const Seg r = relay_seg(op, rank, to_prev_side, n, opt.rs_slow_pct);
@@ -1493,6 +1494,7 @@ void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_
 
 void Ring::Impl::post_relay_slices(bool to_prev_side, uint64_t seq, uint32_t n, uint32_t op, int s_beg, int s_end,
                                    int ns) {
+  if (n > L.cap) die("comm: relay_slices nbytes %u exceeds ring cap %zu", n, L.cap);
   const int p = seq % kSlots;
   const Seg r = relay_seg(op, rank, to_prev_side, n, opt.rs_slow_pct);
   const uint8_t* src_base = base + (to_prev_side ? L.from_next[p] : L.from_prev[p]);

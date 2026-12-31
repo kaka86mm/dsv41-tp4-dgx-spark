@@ -3737,6 +3737,9 @@ void Model::set_engram(const engram::HashMap* map, engram::Store* store) {
   d_->emap = map;
   d_->store = store;
 }
+void Model::engram_trim_cache() {
+  if (d_->store) d_->store->clear_cache();
+}
 uint64_t Model::launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink) {
   return d_->launch(R, pos0, tokens, sp, flags, sink);
 }

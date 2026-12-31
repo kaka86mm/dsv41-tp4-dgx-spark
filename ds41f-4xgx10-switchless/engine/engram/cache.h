@@ -487,6 +487,7 @@ struct RowCache {
   void clear() {
     if (use_s3fifo) s3.clear();
     else clk.clear();
+    if (data && nslots > 0) madvise(data, nslots * kSlotBytes, MADV_DONTNEED);
   }
   const uint8_t* find(uint64_t key) {
     const uint32_t s = use_s3fifo ? s3.find(key) : clk.find(key);

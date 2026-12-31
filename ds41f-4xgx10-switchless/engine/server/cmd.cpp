@@ -106,6 +106,7 @@ void apply_state(model::Model& m, const StateOp& o) {
 
 void apply_ops(model::Model& m, const Cmd& c) {
   if (c.slot >= 0) m.use_slot(c.slot);
+  if (c.n_ops < 0 || c.n_ops > kMaxOps) die("cmd: invalid n_ops %d", c.n_ops);
   std::vector<int> pin;
   for (int i = 0; i < c.n_ops; ++i) {
     pin.push_back(c.ops[i].h);
@@ -163,6 +164,7 @@ struct GlpScope {
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
   LoopScope _ls(m, c.flags);
   GlpScope _gs(m, c.flags);
+  if (c.n_snaps < 0 || c.n_snaps > kMaxSnaps) die("cmd: invalid n_snaps %d", c.n_snaps);
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
   static const bool early_next = [] {
     const char* e = std::getenv("DSGB10_PF_ENGRAM_EARLY_NEXT");
@@ -1251,6 +1253,7 @@ void cluster_mem_reply(model::Model& m, comm::Ring& ring, uint64_t threshold_byt
   uint64_t avail = host_mem_available();
   if (force_drop || (threshold_bytes > 0 && avail > 0 && avail < threshold_bytes)) {
     m.state_disk_drop_cache();
+    m.engram_trim_cache();
     malloc_trim(0);
     avail = host_mem_available();
   }
@@ -1268,6 +1271,7 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       CUDA_CHECK(cudaProfilerStart());
       prof = true;
     }
+    if (c.n_ops < 0 || c.n_ops > kMaxOps) die("cmd: invalid n_ops %d", c.n_ops);
     bool disk_op = false;
     for (int i = 0; i < c.n_ops; ++i)
       if (c.ops[i].op == kStKeep || c.ops[i].op == kStSpill || c.ops[i].op == kStUnspill) {
@@ -1285,7 +1289,8 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     } else if (c.op == kCmdDecode) {
       decode_loop(m, c, wd, nullptr);
     } else if (c.op == kCmdBatch || c.op == kCmdSpecBatch) {
-      std::vector<BatchEntry> e(c.n);
+      if (c.n < 0 || c.n > model::kMaxSlots) die("cmd: invalid batch n %d", c.n);
+      std::vector<BatchEntry> e((size_t)c.n);
       bcast_payload(ring, e.data(), e.size() * sizeof(BatchEntry), rank);
       if (c.op == kCmdSpecBatch) spec_batch_loop(m, c, e, wd, nullptr);
       else batch_loop(m, c, e, wd, nullptr);
@@ -1300,7 +1305,8 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       bcast_tf(ring, c, e, t, rank);
       batch_prefill_packed(m, c, e, t, wd, nullptr);
     } else if (c.op == kCmdTokens) {
-      std::vector<int32_t> t(c.n);
+      if (c.n < 0 || c.n > (2 << 20)) die("cmd: invalid token count %d", c.n);
+      std::vector<int32_t> t((size_t)c.n);
       bcast_payload(ring, t.data(), t.size() * 4, rank);
       if (c.delta) {  // copy drafts (DSGB10_COPY_DELTA): this rank's history below pos0 is rank 0's, or the matchers part
         const std::vector<int32_t>& hh = m.history(m.slot());
@@ -1310,17 +1316,25 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       }
       m.set_tokens(c.pos0, c.n, t.data());
       if (c.n > 0) m.engram_prefetch_tokens(m.slot(), c.pos0, t.data(), std::min(c.n, 2048));
-      std::vector<int32_t> pr(std::max(0, c.n_pred));  // copy drafts: the request's prediction
-      if (c.n_pred > 0) bcast_payload(ring, pr.data(), pr.size() * 4, rank);
+      const int n_pred = std::clamp(c.n_pred, 0, 1 << 18);
+      std::vector<int32_t> pr((size_t)n_pred);  // copy drafts: the request's prediction
+      if (n_pred > 0) bcast_payload(ring, pr.data(), pr.size() * 4, rank);
       set_prediction(m.slot(), pr.data(), (int)pr.size());
     } else if (c.op == kCmdImages) {
       if (c.n <= 0) {
         m.set_images(0, nullptr, nullptr, nullptr);
       } else {
-        std::vector<int32_t> lh(2 * c.n);
+        if (c.n > 1024) die("cmd: invalid image span count %d", c.n);
+        std::vector<int32_t> lh((size_t)(2 * c.n));
         bcast_payload(ring, lh.data(), lh.size() * 4, rank);
         size_t rows = 0;
-        for (int i = 0; i < c.n; ++i) rows += lh[c.n + i] - lh[i];
+        for (int i = 0; i < c.n; ++i) {
+          const int64_t span = (int64_t)lh[c.n + i] - (int64_t)lh[i];
+          if (span < 0) die("cmd: invalid image span [%d, %d)", lh[i], lh[c.n + i]);
+          const size_t span_rows = (size_t)span;
+          if (span_rows > 131072 || rows > 131072 - span_rows) die("cmd: image rows overflow");
+          rows += span_rows;
+        }
         std::vector<uint16_t> img(rows * 5120);
         bcast_payload(ring, img.data(), img.size() * 2, rank);
         m.set_images(c.n, lh.data(), lh.data() + c.n, img.data());

@@ -201,7 +201,7 @@ class Store {
   StoreStats stats() const;
   size_t lazy_cache_bytes() const;
   std::string debug_str() const;  // approximate while requests are in flight
-  void clear_cache();        // drop every cached row (between benchmarks); call when idle
+  void clear_cache();        // drop every cached row and return its physical pages via madvise(MADV_DONTNEED); call when idle
   const Split& split() const;
 
   struct Impl;

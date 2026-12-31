@@ -199,12 +199,14 @@ freeze() {  # the binaries as they are now, here, and the fleet file beside the 
 }
 BOXES=0
 freeze_boxes() {  # the frozen engine and fleet file on every worker, once, before the engine's first
-  local w       # start: with the ring, since while a job holds it the boxes are the job's
+  local w q_rh q_name       # start: with the ring, since while a job holds it the boxes are the job's
   if [ "$MOCK" = 1 ] || [ "$BOXES" = 1 ]; then return 0; fi
+  printf -v q_rh '%q' "$RH"
+  printf -v q_name '%q' "$NAME"
   for w in "${WS[@]}"; do
-    "${SSH[@]}" "$w" "mkdir -p $RH/bin $RH/logs" 6>&- 8>&- 9>&- &&
+    "${SSH[@]}" "$w" "mkdir -p $q_rh/bin $q_rh/logs" 6>&- 8>&- 9>&- &&
       scp -q -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ControlMaster=no -o ControlPath=none "$H/bin/$NAME" "$w:$RH/bin/$NAME.new" 6>&- 8>&- 9>&- &&
-      "${SSH[@]}" "$w" "cat > $RH/bin/fleet.conf.new && mv -f $RH/bin/$NAME.new $RH/bin/$NAME && mv -f $RH/bin/fleet.conf.new $RH/bin/fleet.conf" 6>&- 8>&- 9>&- < "$H/bin/fleet.conf" || {
+      "${SSH[@]}" "$w" "cat > $q_rh/bin/fleet.conf.new && mv -f $q_rh/bin/$q_name.new $q_rh/bin/$q_name && mv -f $q_rh/bin/fleet.conf.new $q_rh/bin/fleet.conf" 6>&- 8>&- 9>&- < "$H/bin/fleet.conf" || {
       log "copying the binary to $w failed"
       return 1
     }
@@ -316,10 +318,21 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     return 1
   fi
   ARGS="--mode serve --socket $SOCK --disk-tag service --keep-gib ${KEEP_GIB:-4} --store-ram-gib ${STORE_RAM_GIB:-4} --session-margin-gib ${SESSION_MARGIN_GIB:-6.5} --store-min-avail-gib ${STORE_MIN_AVAIL_GIB:-6.0} $EARGS"
+  local q_rh q_name q_ld q_args="" _arg _qa
+  local -a _args_arr=()
+  printf -v q_rh '%q' "$RH"
+  printf -v q_name '%q' "$NAME"
+  q_ld=""
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then printf -v q_ld 'env LD_LIBRARY_PATH=%q ' "$LD_LIBRARY_PATH"; fi
+  read -r -a _args_arr <<< "$ARGS"
+  for _arg in "${_args_arr[@]}"; do
+    printf -v _qa '%q' "$_arg"
+    q_args="$q_args$_qa "
+  done
   r=1
   for w in "${WS[@]}"; do
     old=$(for ((i = KEEP - 1; i >= 1; i--)); do echo -n "$i "; done)
-    "${SSH[@]}" "$w" "echo 0 > /proc/self/oom_score_adj 2>/dev/null || true; cd $RH && f=logs/rank.$r.log && if [ -s \$f ]; then for i in $old; do [ -f \$f.\$i ] && mv -f \$f.\$i \$f.\$((i + 1)); done; mv -f \$f \$f.1; fi; setsid nohup ${LD_LIBRARY_PATH:+env LD_LIBRARY_PATH=\"$LD_LIBRARY_PATH\"} bin/$NAME --rank $r $ARGS >> \$f 2>&1 < /dev/null &" 6>&- 8>&- 9>&- ||
+    "${SSH[@]}" "$w" "echo 0 > /proc/self/oom_score_adj 2>/dev/null || true; cd $q_rh && f=logs/rank.$r.log && if [ -s \$f ]; then for i in $old; do [ -f \$f.\$i ] && mv -f \$f.\$i \$f.\$((i + 1)); done; mv -f \$f \$f.1; fi; setsid nohup ${q_ld}bin/$q_name --rank $r $q_args >> \$f 2>&1 < /dev/null &" 6>&- 8>&- 9>&- ||
       {
         log "starting rank $r on $w failed"
         reap_all 0

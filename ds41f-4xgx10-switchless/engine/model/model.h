@@ -195,6 +195,8 @@ class Model {
   size_t code_head(int* raw_tiles = nullptr);
   // The Engram row store of this rank (owned by the caller).
   void set_engram(const engram::HashMap* map, engram::Store* store);
+  // Release cold Engram hot-RAM pages back to Linux (madvise MADV_DONTNEED) under memory pressure.
+  void engram_trim_cache();
   // Session slots (Options::slots). From now on the eager paths (prefill chunks, the state operations,
   // snapshots) act on slot s, and the steps launched have their rows in slot s. Every rank must make the
   // same calls. Slot 0 at the start.

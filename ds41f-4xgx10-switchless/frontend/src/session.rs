@@ -884,9 +884,10 @@ impl SessionTable {
     }
 
     /// Record what the session holds after a request: the prompt and the generated ids.
-    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
+    /// Returns any idle sessions evicted to stay within `max_sessions` / `max_tokens`.
+    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) -> Vec<u64> {
         let pf = Self::prepare_finish(prompt_text, prompt_ids, generated, None, tok);
-        self.commit_finish(session_id, pf);
+        self.commit_finish(session_id, pf)
     }
 
     /// Build what the session will hold outside the table lock.
@@ -995,8 +996,10 @@ impl SessionTable {
         None
     }
 
-    pub fn commit_finish(&mut self, session_id: u64, pf: PreparedFinish) {
-        let Some(s) = self.sessions.get_mut(&session_id) else { return };
+    /// Commit a prepared finish and return any idle sessions evicted to respect `max_tokens` /
+    /// `max_sessions`.
+    pub fn commit_finish(&mut self, session_id: u64, pf: PreparedFinish) -> Vec<u64> {
+        let Some(s) = self.sessions.get_mut(&session_id) else { return Vec::new() };
         let old = s.ids.len();
         let new = pf.ids.len();
         s.text = pf.text;
@@ -1006,7 +1009,7 @@ impl SessionTable {
         s.special_spans = pf.special_spans;
         s.busy = false;
         self.total_tokens = self.total_tokens.saturating_sub(old).saturating_add(new);
-        let _ = self.evict(session_id, 0);
+        self.evict(session_id, 0)
     }
 
     /// Encode only the suffix outside the table lock and assemble the final `Plan`.

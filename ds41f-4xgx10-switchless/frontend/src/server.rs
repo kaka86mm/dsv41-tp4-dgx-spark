@@ -1972,7 +1972,15 @@ impl Gen {
                         let is_existing = self.app.sessions.lock().unwrap_or_else(|e| e.into_inner())
                             .is_existing(self.session_id, self.img_spans.is_some());
                         let eff_min = if is_existing { 1 } else { min_keep };
-                        if prefilled == 0
+                        if is_existing && prefilled == 0 {
+                            // Engine may have discarded the in-place session (probe_q == 0):
+                            // abandon + release so frontend and engine state cannot diverge.
+                            self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).abandon(self.session_id);
+                            if self.app.engine.epoch() == self.submit_epoch {
+                                self.app.engine.release(self.session_id);
+                            }
+                            rguard.disarm();
+                        } else if prefilled == 0
                             || prefilled > self.prompt_ids.len()
                             || (!is_existing && min_keep == 0)
                             || prefilled < eff_min
@@ -1993,7 +2001,8 @@ impl Gen {
                                 }).await;
                                 if self.app.engine.epoch() == self.submit_epoch {
                                     if let Ok(pf) = pf {
-                                        self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+                                        let evicted = self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+                                        release_evicted(&self.app, self.submit_epoch, evicted);
                                         rguard.disarm();
                                     }
                                 }
@@ -2015,7 +2024,8 @@ impl Gen {
                                 }).await;
                                 if self.app.engine.epoch() == self.submit_epoch {
                                     if let Ok(Some(pf)) = pf {
-                                        self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+                                        let evicted = self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+                                        release_evicted(&self.app, self.submit_epoch, evicted);
                                         rguard.disarm();
                                     }
                                 }
@@ -2033,7 +2043,8 @@ impl Gen {
                             self.special_spans.take().map(Arc::unwrap_or_clone),
                             &self.app.tok,
                         );
-                        self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+                        let evicted = self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+                        release_evicted(&self.app, self.submit_epoch, evicted);
                     }
                     // cached is the reused prefix of the prompt, not an extra counter: sparkDash
                     // derives prefill as prompt - cached, so clamp instead of letting it exceed.
@@ -2281,6 +2292,17 @@ impl Drop for ReaperGuard {
     }
 }
 
+/// Release sessions evicted by `commit_finish`, but only in the epoch where the request was
+/// submitted so a stale completion never frees a session belonging to a newer engine.
+fn release_evicted(app: &App, submit_epoch: u64, evicted: Vec<u64>) {
+    if evicted.is_empty() || app.engine.epoch() != submit_epoch {
+        return;
+    }
+    for sid in evicted {
+        app.engine.release(sid);
+    }
+}
+
 /// Async tail of `Gen::drop` for a cancelled request with a large prompt: wait briefly for the
 /// engine's Done(prefilled_tokens) after Cancel, then keep the prefix snapshot instead of dropping
 /// the session. `ReaperGuard` guarantees the session is un-busied on every exit path.
@@ -2347,10 +2369,24 @@ async fn reap_abandoned(
                 .await;
                 if app.engine.epoch() == submit_epoch {
                     if let Ok(pf) = pf {
-                        app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(sid, pf);
+                        let evicted = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(sid, pf);
+                        release_evicted(&app, submit_epoch, evicted);
                         rguard.disarm();
                     }
                 }
+            }
+        }
+        Some(d) if d.reason == DoneReason::Cancelled && d.prefilled_tokens == 0 => {
+            let is_existing = app.sessions.lock().unwrap_or_else(|e| e.into_inner())
+                .is_existing(sid, img_spans.is_some());
+            if is_existing {
+                // Engine may have discarded the in-place session (probe_q == 0): abandon + release
+                // so dsfront never retains a stale entry after engine-side eviction.
+                app.sessions.lock().unwrap_or_else(|e| e.into_inner()).abandon(sid);
+                if app.engine.epoch() == submit_epoch {
+                    app.engine.release(sid);
+                }
+                rguard.disarm();
             }
         }
         Some(d) if d.reason == DoneReason::Cancelled
@@ -2390,7 +2426,8 @@ async fn reap_abandoned(
                     }
                     if let Ok(Some(pf)) = pf {
                         let kept_k = pf.ids.len();
-                        app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(sid, pf);
+                        let evicted = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(sid, pf);
+                        release_evicted(&app, submit_epoch, evicted);
                         eprintln!(
                             "req {req_id} session {sid}: cancelled mid-prefill, kept {kept_k}/{prompt_len} prefix tokens"
                         );
@@ -2411,7 +2448,9 @@ impl Drop for Gen {
         self.app.engine.cancel(self.req_id);
         if self.ids.is_empty() {
             let min_keep = self.app.cancel_keep_min_tok();
-            if min_keep > 0 && self.prompt_ids.len() >= min_keep {
+            let is_existing = self.app.sessions.lock().unwrap_or_else(|e| e.into_inner())
+                .is_existing(self.session_id, self.img_spans.is_some());
+            if min_keep > 0 && (self.prompt_ids.len() >= min_keep || is_existing) {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     // Wait briefly for the engine's Done(prefilled_tokens) after Cancel, then keep
                     // the prefix snapshot instead of dropping the session. `_pass` and `rows_held`
@@ -2444,7 +2483,7 @@ impl Drop for Gen {
                 let mut t = self.app.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 if self.img_spans.is_some() { t.cancel_plan_images(self.session_id) } else { t.cancel_plan(self.session_id) }
             };
-            if removed {
+            if removed && self.app.engine.epoch() == self.submit_epoch {
                 self.app.engine.release(self.session_id);
             }
             return;
@@ -2461,7 +2500,8 @@ impl Drop for Gen {
                 self.special_spans.take().map(Arc::unwrap_or_clone),
                 &self.app.tok,
             );
-            self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+            let evicted = self.app.sessions.lock().unwrap_or_else(|e| e.into_inner()).commit_finish(self.session_id, pf);
+            release_evicted(&self.app, self.submit_epoch, evicted);
         }
     }
 }
@@ -5057,6 +5097,10 @@ pub(crate) mod tests {
         drop(gen1);
         assert_eq!(app.sessions.lock().unwrap().len(), 1);
 
+        // min_keep == 0: direct cancel_plan path keeps the existing in-place session.
+        // The default min_keep > 0 path (reaper + abandon/release on Cancelled(0)) is covered by
+        // existing_session_cancelled_with_zero_prefilled_is_abandoned_and_released.
+        app.set_cancel_keep_min_tok(0);
         let mut p2 = prepare(&app.cfg, &request()).unwrap();
         let pass = app.gate.enter(&app.engine).await.unwrap();
         let gen2 = start_mut(&app, &mut p2, pass).await.unwrap();
@@ -6465,6 +6509,142 @@ pub(crate) mod tests {
             assert!(!busy);
             assert_eq!(ids.len(), 5, "existing session keeps a small prefilled prefix");
         }
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn commit_finish_releases_evicted_sessions() {
+        let tok = synthetic_tokenizer();
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([ScriptReply::wait()])));
+        let (sock, log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let mut c = cfg();
+        c.max_cache_tokens = 10;
+        let app = App::new(c, tok.clone(), engine.clone());
+        let submit_epoch = engine.epoch();
+
+        // Three busy 5-token sessions fit over the token budget because eviction only picks idle ones.
+        let (p1, _) = app.sessions.lock().unwrap().plan_ids(tok.encode("aaaaa"), false);
+        let (p2, _) = app.sessions.lock().unwrap().plan_ids(tok.encode("bbbbb"), false);
+        let (p3, _) = app.sessions.lock().unwrap().plan_ids(tok.encode("ccccc"), false);
+        let pf1 = SessionTable::prepare_finish("aaaaa", &p1.ids, &[], None, &tok);
+        assert!(app.sessions.lock().unwrap().commit_finish(p1.session_id, pf1).is_empty(),
+            "the just-finished session is protected from eviction");
+        let pf2 = SessionTable::prepare_finish("bbbbb", &p2.ids, &[], None, &tok);
+        assert!(app.sessions.lock().unwrap().commit_finish(p2.session_id, pf2).is_empty());
+        let pf3 = SessionTable::prepare_finish("ccccc", &p3.ids, &[], None, &tok);
+        let evicted = app.sessions.lock().unwrap().commit_finish(p3.session_id, pf3);
+        assert_eq!(evicted, vec![p1.session_id], "oldest idle session evicted");
+
+        release_evicted(&app, submit_epoch, evicted);
+        for _ in 0..200 {
+            if log.lock().unwrap().releases.contains(&p1.session_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(log.lock().unwrap().releases, vec![p1.session_id], "evicted session released");
+
+        // A stale submit epoch must not emit a Release into the current engine.
+        release_evicted(&app, submit_epoch + 1, vec![p2.session_id]);
+        tokio::task::yield_now().await;
+        assert_eq!(log.lock().unwrap().releases, vec![p1.session_id], "stale epoch suppressed");
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn existing_session_cancelled_with_zero_prefilled_is_abandoned_and_released() {
+        let tok = synthetic_tokenizer();
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            ScriptReply::tokens(vec![tok.encode("a")[0]], DoneReason::Stop),
+            ScriptReply::tokens(vec![tok.encode("a")[0]], DoneReason::Stop),
+            ScriptReply::cancel_with_prefilled(0),
+        ])));
+        let (sock, log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine.clone());
+        let submit_epoch = engine.epoch();
+
+        // Establish an existing in-place session.
+        let mut p = prepare(&app.cfg, &large_request()).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let mut gen = start_mut(&app, &mut p, pass).await.unwrap();
+        let sid = gen.session_id;
+        let mut out = Vec::new();
+        loop {
+            match gen.next(&mut out).await {
+                None => out.clear(),
+                Some(Ok(_)) => break,
+                Some(Err(e)) => panic!("{e}"),
+            }
+        }
+        drop(gen);
+        assert!(app.sessions.lock().unwrap().is_existing(sid, false));
+
+        // reap_abandoned: Cancelled(0) on an existing session abandons + releases it.
+        let prompt_ids = tok.encode(&"x".repeat(64));
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(EngineEvent::Done(crate::protocol::Done {
+            req_id: 1,
+            reason: DoneReason::Cancelled,
+            prompt_tokens: prompt_ids.len() as u32,
+            cached_tokens: 0,
+            completion_tokens: 0,
+            queue_us: 0,
+            prefill_us: 0,
+            decode_us: 0,
+            prefilled_tokens: 0,
+            error: String::new(),
+        })).await.unwrap();
+        drop(tx);
+        reap_abandoned(app.clone(), rx, sid, 1, submit_epoch, 16, prompt_ids, Arc::from(""), None, None).await;
+        assert!(app.sessions.lock().unwrap().test_session(sid).is_none(), "stale session abandoned");
+        for _ in 0..200 {
+            if log.lock().unwrap().releases.contains(&sid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(log.lock().unwrap().releases.contains(&sid), "Release emitted for abandoned session");
+
+        // Gen::drop must spawn the reaper for an existing session even when prompt_ids.len() < min_keep.
+        let mut p2 = prepare(&app.cfg, &large_request()).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let mut gen2 = start_mut(&app, &mut p2, pass).await.unwrap();
+        let sid2 = gen2.session_id;
+        let mut out2 = Vec::new();
+        loop {
+            match gen2.next(&mut out2).await {
+                None => out2.clear(),
+                Some(Ok(_)) => break,
+                Some(Err(e)) => panic!("{e}"),
+            }
+        }
+        drop(gen2);
+        assert!(app.sessions.lock().unwrap().is_existing(sid2, false));
+
+        let mut p3 = prepare(&app.cfg, &large_request()).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let gen3 = start_mut(&app, &mut p3, pass).await.unwrap();
+        assert_eq!(gen3.session_id, sid2, "reused the existing session in place");
+        app.set_cancel_keep_min_tok(1000);
+        assert!(gen3.prompt_ids.len() < app.cancel_keep_min_tok());
+        drop(gen3);
+        for _ in 0..200 {
+            if app.sessions.lock().unwrap().test_session(sid2).is_none()
+                && log.lock().unwrap().releases.contains(&sid2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(app.sessions.lock().unwrap().test_session(sid2).is_none(),
+            "Gen::drop reaper abandoned the existing session");
+        assert!(log.lock().unwrap().releases.contains(&sid2),
+            "Gen::drop reaper released the existing session after Cancelled(0)");
         eng_handle.abort();
         let _ = std::fs::remove_file(&sock);
     }
