@@ -34,9 +34,10 @@ constexpr int kMaxSessRows = 8;
 constexpr int kMaxSpecEnts = 8;
 // Physical session units (Options::big_slots): a slot of the full context is kUnitMul units of the small
 // slots' size laid end to end, so every kernel's slot * stride addressing stays uniform (a slot table holds
-// units, the server's slots stay logical: cancel bits, Cmd::live).
+// units, the server's slots stay logical: cancel bits, Cmd::live). At max_ctx=1048576, small slots are
+// 131072 (128K) tokens, 1 unit each; big slots are 8 units = 1M tokens.
 constexpr int kMaxUnits = 256;
-constexpr int kUnitMul = 32;
+constexpr int kUnitMul = 8;
 
 // attention, per rank
 constexpr int kQLora = 1280, kQaPart = kQLora / kRanks;  // wq_a: 320 rows per rank

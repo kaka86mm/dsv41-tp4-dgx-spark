@@ -678,6 +678,28 @@ bool end_early() {
   return v;
 }
 
+int parse_small_slot_headroom(const char* e) {
+  if (!e) return 4096;
+  char* end = nullptr;
+  errno = 0;
+  const long x = std::strtol(e, &end, 10);
+  if (end == e) return 0;
+  while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+  if (*end != '\0' || x <= 0) return 0;
+  if (errno == ERANGE && x > 0) return 1 << 20;
+  return (int)std::min<long>(x, 1L << 20);
+}
+
+int small_slot_headroom() {
+  static const int v = [] {
+    const char* e = getenv("DSGB10_SMALL_SLOT_HEADROOM");
+    const int x = parse_small_slot_headroom(e);
+    if (e) std::printf("serve: DSGB10_SMALL_SLOT_HEADROOM=%d\n", x);
+    return x;
+  }();
+  return v;
+}
+
 // Wave 4A/4D: Unified batch-prefill env options (parsed once, shared by coalesce_ready and try_batch_start).
 struct BatchPrefillOpts {
   int max_tok = 0, min_n = 9;
@@ -790,6 +812,7 @@ struct Flight {
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
   double t_done = 0;                 // DSGB10_END_EARLY: when its DONE went out inside its run (0: not yet), and its reason
   uint32_t why_done = 0;
+  bool need_big = false;             // promoted from small slot after hitting kEndContext < max_ctx
 };
 
 // b's drafts and steps added to a's (a request's decode slices)
@@ -881,6 +904,11 @@ class Server {
     uint64_t coalesced_req = 0;
     while (!g_stop) {
       sweep();
+      if (const int pw = promoted_waiting_count(); pw > 0 && pick_slot({}, o_.max_ctx) >= 0) {
+        run();
+        need_decode_turn = false;
+        if (promoted_waiting_count() < pw) continue;
+      }
       if (bp.max_tok > 0) {
         drain_admissible_wait(std::min<int>((int)slot_.size(), model::ops::kMaxSess));
         drain_io();
@@ -1455,7 +1483,7 @@ class Server {
   // — skip disk reads completely on cold starts, and trim discarded tail pages on disk before reading
   // when continuing an own session from an earlier snapshot.
   bool unspill(const Request& rq, const std::vector<int32_t>& prompt, const std::vector<fe::ImageSpan>& spans,
-               bool allow_drop) {
+               bool allow_drop, bool resume = false) {
     if (Io::cancelled(rq)) return false;
     const fe::SubmitHeader& h = rq.h;
     Session* S = find(h.session_id);
@@ -1493,7 +1521,7 @@ class Server {
         for (const fe::ImageSpan& sp : spans)
           if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
       }
-      const Plan pre_pl = reuse_src ? choose(*x, false, p, n, /*allow_disk=*/true) : Plan{};
+      const Plan pre_pl = reuse_src ? choose(*x, false, p, n, /*allow_disk=*/true, resume) : Plan{};
       if (pre_pl.how == kCold) {
         if (!allow_drop) return false;  // leave go() to validate and drop cleanly
         if (x == S) {
@@ -1634,7 +1662,8 @@ class Server {
     forget_evicted();
     if (flying_.count(rq.h.session_id)) return held_.push_back(std::move(rq));
     const auto it = sess_.find(rq.h.session_id);
-    const int need = need_clamped(rq);
+    const int need = admit_need(rq);
+    if (needs_big_slot(need) && avail_big_for_new() <= 0) return wait_.push_back(std::move(rq));
     if ((it == sess_.end() || it->second.slot < 0 || !fits(it->second.slot, need)) && pick_slot({}, need) < 0)
       return wait_.push_back(std::move(rq));
     start(std::move(rq));
@@ -1659,6 +1688,9 @@ class Server {
       Plan pl{};
     };
     forget_evicted();
+    const int promo_big = promoted_waiting_count();
+    const int avail_big = avail_big_for_new();
+    int picked_big = 0;
     std::vector<char> own_res(slot_.size(), 0);
     std::vector<char> ref_src_slot(slot_.size(), 0);
     const size_t scan_lim = std::min<size_t>(ready_.size(), (size_t)cap_n * 2);
@@ -1687,7 +1719,8 @@ class Server {
           }
         }
         if (Session* ex = find(rq.h.session_id)) {
-          if (!flying_.count(rq.h.session_id) && ex->slot >= 0 && fits(ex->slot, need_clamped(rq)))
+          if (!flying_.count(rq.h.session_id) && ex->slot >= 0 && fits(ex->slot, admit_need(rq)) &&
+              !(promo_big > 0 && is_big_slot(ex->slot) && avail_big <= 0))
             own_res[ex->slot] = 1;
         } else if (rq.h.base_session_id != 0) {
           if (Session* src = find(rq.h.base_session_id)) {
@@ -1773,7 +1806,8 @@ class Server {
         for (const int32_t t : rq.prompt)
           if (t < 0 || t >= model::kVocab) { ok = false; break; }
       }
-      const int need = ok ? need_clamped(rq) : 0;
+      const int need = ok ? admit_need(rq) : 0;
+      if (ok && needs_big_slot(need) && picked_big >= avail_big) ok = false;
       uint64_t src_id = 0;
       bool is_existing = false, src_live = false;
       Plan pl{};
@@ -1783,7 +1817,8 @@ class Server {
         Session* src = ex ? ex : (h.base_session_id ? find(h.base_session_id) : nullptr);
         if (ex) {
           is_existing = true;
-          src_live = (ex->slot >= 0 && !used_slot[ex->slot] && fits(ex->slot, need));
+          src_live = (ex->slot >= 0 && !used_slot[ex->slot] && fits(ex->slot, need) &&
+                      !(is_big_slot(ex->slot) && promo_big > 0 && picked_big >= avail_big));
           const uint32_t h_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
           bool warm_ok = false;
           if (bp_warm && ex->mode_flags == h_mode && n <= kBatchWarmMaxCtx && !m_.state_info(ex->h).on_disk) {
@@ -1888,6 +1923,7 @@ class Server {
         first_batch_glp = (h.flags & fe::kFlagGlp) != 0;
       }
       used_slot[s] = 1;
+      if (is_big_slot(s)) ++picked_big;
       seen_sid.insert(h.session_id);
       if (h.base_session_id != 0 && h.base_session_id != h.session_id) seen_base.insert(h.base_session_id);
       cands.push_back(Cand{std::move(rq), s, need, src_id, is_existing, src_live, pl});
@@ -2356,7 +2392,7 @@ class Server {
     Turn resumed;
     Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
     forget_evicted();
-    const bool cold_skipped = unspill(f.rq, prompt, f.rq.spans, true);
+    const bool cold_skipped = unspill(f.rq, prompt, f.rq.spans, true, resume);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);
@@ -2369,7 +2405,7 @@ class Server {
     // the session's own slot. A fork takes its base's when no request of the base is in flight: the base's
     // state goes to the store, and the fork goes on from it in place. A base in flight keeps its slot; its
     // state goes to the store, and the fork starts from there in a slot of its own.
-    const int need = need_clamped(f.rq);
+    const int need = flight_need(f);
     int s = S ? S->slot : -1;
     if (s >= 0 && !fits(s, need)) {  // a small slot: the session moves to a big one
       persist_slot(s, true);
@@ -2829,7 +2865,6 @@ class Server {
   static int need_of(const Request& rq) {
     return (int)std::min<int64_t>((int64_t)rq.prompt.size() + rq.h.max_new_tokens, INT32_MAX / 2);
   }
-  int need_of(const Flight& f) const { return std::min(need_of(f.rq), o_.max_ctx); }
   int need_clamped(const Request& rq) const { return std::min(need_of(rq), o_.max_ctx);
   }
   bool fits(int s, int need) const { return need <= m_.slot_ctx(s); }
@@ -2840,12 +2875,50 @@ class Server {
   }
   bool is_big_slot(int s) const { return m_.slot_ctx(s) > small_slot_ctx(); }
   bool needs_big_slot(int need) const { return need > small_slot_ctx(); }
+  bool has_big_slots() const { return small_slot_ctx() < o_.max_ctx; }
+  int admit_need(const Request& rq) const {
+    if (small_slot_headroom() <= 0 || !has_big_slots() || (rq.h.flags & fe::kFlagLoop)) return need_clamped(rq);
+    const int64_t lazy = (int64_t)rq.prompt.size() + std::min<int64_t>(rq.h.max_new_tokens, small_slot_headroom());
+    return (int)std::min<int64_t>(lazy, o_.max_ctx);
+  }
+  int flight_need(const Flight& f) const {
+    if (f.need_big) return o_.max_ctx;
+    const int cur = (int)std::min<int64_t>((int64_t)f.rq.prompt.size() + (int64_t)f.out.size(), o_.max_ctx);
+    return std::max(admit_need(f.rq), cur);
+  }
+  int promoted_waiting_count() const {
+    if (!has_big_slots()) return 0;
+    const int sc = small_slot_ctx();
+    int n = 0;
+    for (const Flight& f : rot_) {
+      const int need = flight_need(f);
+      if (need <= sc) continue;
+      const auto x = sess_.find(f.rq.h.session_id);
+      if (x == sess_.end() || x->second.slot < 0 || !fits(x->second.slot, need)) ++n;
+    }
+    return n;
+  }
+  int avail_big_for_new() const {
+    int avail = 0;
+    for (int s = 0; s < (int)slot_.size(); ++s)
+      if (is_big_slot(s) && (!slot_[s] || !flying_.count(slot_[s]))) ++avail;
+    if (o_.slice > 0) {
+      for (const Flight& f : rot_) {
+        const auto x = sess_.find(f.rq.h.session_id);
+        if (x != sess_.end() && x->second.slot >= 0 && is_big_slot(x->second.slot) &&
+            !needs_big_slot(flight_need(f)))
+          ++avail;
+      }
+    }
+    return std::max(0, avail - promoted_waiting_count());
+  }
   bool big_waiting() const {
+    if (promoted_waiting_count() > 0) return true;
     const int sc = small_slot_ctx();
     for (const Request& rq : wait_)
-      if (!flying_.count(rq.h.session_id) && need_clamped(rq) > sc) return true;
+      if (!flying_.count(rq.h.session_id) && admit_need(rq) > sc) return true;
     for (const Request& rq : ready_)
-      if (!flying_.count(rq.h.session_id) && need_clamped(rq) > sc) return true;
+      if (!flying_.count(rq.h.session_id) && admit_need(rq) > sc) return true;
     return false;
   }
   // A slot for a session that holds none, among those that hold `need` positions (with big slots, the small
@@ -2883,7 +2956,7 @@ class Server {
         const int s = x->second.slot;
         if (sz == 0 && is_big_slot(s)) continue;
         // Bug #13: never time-slice-evict an in-flight scarce big session to NVMe
-        if (is_big_slot(s) && needs_big_slot(need_clamped(it->rq))) continue;
+        if (is_big_slot(s) && needs_big_slot(flight_need(*it))) continue;
         return s;
       }
     }
@@ -2892,7 +2965,8 @@ class Server {
   bool can_admit_request(const Request& rq) const {
     if (flying_.count(rq.h.session_id)) return false;
     const auto it = sess_.find(rq.h.session_id);
-    const int need = need_clamped(rq);
+    const int need = admit_need(rq);
+    if (needs_big_slot(need) && avail_big_for_new() <= 0) return false;
     if (it != sess_.end() && it->second.slot >= 0 && fits(it->second.slot, need)) return true;
     return pick_slot({}, need) >= 0;
   }
@@ -2924,25 +2998,27 @@ class Server {
       for (const Flight& f : rot_) {
         const auto x = sess_.find(f.rq.h.session_id);
         if (x == sess_.end() || x->second.slot < 0) continue;
-        if (is_big_slot(x->second.slot) && !needs_big_slot(need_clamped(f.rq))) ++avail_big;
+        if (is_big_slot(x->second.slot) && !needs_big_slot(flight_need(f))) ++avail_big;
       }
       avail_small = cap_n;
     }
+    const int promo_big = promoted_waiting_count();
+    avail_big = std::max(0, avail_big - promo_big);
     int pulled_big = 0, pulled_small = 0;
     for (auto it = wait_.begin(); it != wait_.end() && (int)ready_.size() < cap_n;) {
       if (!can_admit_request(*it)) {
         ++it;
         continue;
       }
-      const int need = need_clamped(*it);
+      const int need = admit_need(*it);
       const auto sx = sess_.find(it->h.session_id);
       const bool own_live = sx != sess_.end() && sx->second.slot >= 0 && fits(sx->second.slot, need);
       if (needs_big_slot(need)) {
-        if (!own_live && pulled_big >= avail_big) {
+        if ((!own_live || promo_big > 0) && pulled_big >= avail_big) {
           ++it;
           continue;
         }
-        if (!own_live) ++pulled_big;
+        if (!own_live || promo_big > 0) ++pulled_big;
       } else {
         if (!own_live && pulled_small >= avail_small) {
           ++it;
@@ -2980,6 +3056,19 @@ class Server {
     std::set<uint64_t> keep;
     if (pin_sid != 0) keep.insert(pin_sid);
     std::deque<Flight> later;  // big_slots / loop isolation
+    if (yield_steps == 0 && has_big_slots()) {
+      const int sc = small_slot_ctx();
+      std::deque<Flight> prio, rest;
+      for (Flight& f : rot_) {
+        const int need = flight_need(f);
+        const auto x = sess_.find(f.rq.h.session_id);
+        const bool big_wait = need > sc && (x == sess_.end() || x->second.slot < 0 || !fits(x->second.slot, need));
+        (big_wait ? prio : rest).push_back(std::move(f));
+      }
+      rot_.clear();
+      for (Flight& f : prio) rot_.push_back(std::move(f));
+      for (Flight& f : rest) rot_.push_back(std::move(f));
+    }
     bool have_loop_mode = false, want_loop = false;
     while (fl.size() < slot_.size() && !rot_.empty()) {
       Flight f = std::move(rot_.front());
@@ -2990,7 +3079,7 @@ class Server {
         continue;
       }
       const auto it = sess_.find(f.rq.h.session_id);
-      const int need = need_clamped(f.rq);
+      const int need = flight_need(f);
       Session* S = it != sess_.end() ? &it->second : nullptr;
       const bool have_slot = S && S->slot >= 0 && fits(S->slot, need);
       bool live = have_slot;
@@ -3021,13 +3110,36 @@ class Server {
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns, yield_steps);
     else decode_batch(fl, turns, why, yield_steps);
     std::vector<Flight> paused;
+    std::vector<Flight> promoted;
     for (size_t k = 0; k < fl.size(); ++k) {
       fl[k].t_paused = now_s();
-      if (why[k] == kPaused) paused.push_back(std::move(fl[k]));
-      else if (why[k] == kTurn) rot_.push_back(std::move(fl[k]));
-      else finish(fl[k], why[k]);
+      Session* S = find(fl[k].rq.h.session_id);
+      const bool in_small = S && S->slot >= 0 && m_.slot_ctx(S->slot) < o_.max_ctx;
+      const int cur_len = (int)(fl[k].rq.prompt.size() + fl[k].out.size());
+      const bool hit_small_limit =
+          why[k] == fe::kContext || ((why[k] == kPaused || why[k] == kTurn) && in_small && cur_len > m_.slot_ctx(S->slot));
+      const bool promote = hit_small_limit && !fl[k].need_big && fl[k].t_done <= 0 &&
+                           in_small && has_big_slots() &&
+                           (int)fl[k].out.size() < (int)fl[k].rq.h.max_new_tokens &&
+                           cur_len < o_.max_ctx;
+      if (promote) {
+        fl[k].need_big = true;
+        const int old_ctx = m_.slot_ctx(S->slot);
+        persist_slot(S->slot, true);
+        forget_evicted();
+        std::printf("serve: req %llu promoting from small slot (%d) to big slot (%d) at pos %d\n",
+                    (unsigned long long)fl[k].rq.h.req_id, old_ctx, o_.max_ctx, cur_len);
+        promoted.push_back(std::move(fl[k]));
+      } else if (why[k] == kPaused) {
+        paused.push_back(std::move(fl[k]));
+      } else if (why[k] == kTurn) {
+        rot_.push_back(std::move(fl[k]));
+      } else {
+        finish(fl[k], why[k]);
+      }
     }
     for (auto it = paused.rbegin(); it != paused.rend(); ++it) rot_.push_front(std::move(*it));
+    for (auto it = promoted.rbegin(); it != promoted.rend(); ++it) rot_.push_front(std::move(*it));
   }
 
   // Session S's history for a run that feeds the flight's next token at pos: the positions before it (one
@@ -3176,7 +3288,7 @@ class Server {
     auto wait_wants_freed = [&](int max_ctx) -> bool {
       if (max_ctx <= 0) return false;
       for (const Request& rq : wait_)
-        if (!flying_.count(rq.h.session_id) && need_clamped(rq) <= max_ctx) return true;
+        if (!flying_.count(rq.h.session_id) && admit_need(rq) <= max_ctx) return true;
       return false;
     };
     auto end_now = [&](Flight& f, uint32_t reason) {
@@ -3184,6 +3296,7 @@ class Server {
       f.t_done = now_s(), f.why_done = reason;
       ++gone;
     };
+    const bool promo_waiting = promoted_waiting_count() > 0;
     const OnBatch cb = [&](int k, const model::SampleOut& o, int row) {
       Flight& f = fl[k];
       samples[k].push_back(o.row[row].token);
@@ -3195,7 +3308,7 @@ class Server {
         m_.set_ctl(ctl[0], ctl[1], ctl[2], ctl[3]);
         freed_max_ctx = std::max(freed_max_ctx, m_.slot_ctx(e[k].slot));
         if (early && f.t_done <= 0) end_now(f, fe::kCancelled);  // its tokens stop here; the run's end says cancelled too
-        if (!(ctl[3] & kCtlPauseHi) && yield_steps == 0 && (io_.submit_waiting() || !ready_.empty() || wait_adm || wait_wants_freed(freed_max_ctx))) {
+        if (!(ctl[3] & kCtlPauseHi) && yield_steps == 0 && (io_.submit_waiting() || !ready_.empty() || wait_adm || wait_wants_freed(freed_max_ctx) || (promo_waiting && freed_max_ctx >= o_.max_ctx))) {
           ctl[3] |= kCtlPauseHi;
           m_.set_ctl(ctl[0], ctl[1], ctl[2], ctl[3]);
         }
@@ -3208,12 +3321,15 @@ class Server {
       // a new request pauses the batch when it can have a slot; one waiting for a slot only pauses when an
       // admissible request is already in wait_ or a finishing flight frees a slot big enough for a waiting request
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
-      const bool ends_ctx = ends || (int)(f.rq.prompt.size() + f.out.size()) >= e[k].limit;
+      const int cur_len = (int)(f.rq.prompt.size() + f.out.size());
+      const bool ends_ctx = ends || cur_len >= e[k].limit;
+      const bool hit_promote = !ends && cur_len > e[k].limit && e[k].limit < o_.max_ctx;
       if (ends_ctx) freed_max_ctx = std::max(freed_max_ctx, m_.slot_ctx(e[k].slot));
-      if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
+      if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);
       const bool want_io = (io_.submit_waiting() || !ready_.empty()) && (ends_ctx || gone > 0 || freed_max_ctx > 0 || admissible());
       const bool want_wait = !wait_.empty() && (wait_adm || wait_wants_freed(freed_max_ctx));
-      if (!(ctl[3] & kCtlPauseHi) && yield_steps == 0 && (want_io || want_wait)) {
+      const bool want_promo = hit_promote || (promo_waiting && freed_max_ctx >= o_.max_ctx);
+      if (!(ctl[3] & kCtlPauseHi) && yield_steps == 0 && (want_io || want_wait || want_promo)) {
         ctl[3] |= kCtlPauseHi;
         m_.set_ctl(ctl[0], ctl[1], ctl[2], ctl[3]);
       }
@@ -3469,6 +3585,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0,
               o.min_avail_bytes / 1073741824.0, o.max_hist_bytes / 1048576.0);
   end_early();  // its line in the start log
+  small_slot_headroom();
   Server s(m, ring, wd, o, io, budget);
   s.load_kept();
   s.loop();
