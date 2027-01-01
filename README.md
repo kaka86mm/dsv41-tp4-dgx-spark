@@ -8,7 +8,7 @@
   <img alt="Release" src="https://img.shields.io/github/v/release/kaka86mm/dsv41-tp4-dgx-spark?style=flat-square&label=release&labelColor=0f172a&color=10b981"/>
   <img alt="Model" src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-0f172a?style=flat-square&labelColor=0f172a&color=a78bfa"/>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76b900?style=flat-square&labelColor=0f172a"/>
-  <img alt="Prefill" src="https://img.shields.io/badge/cold%20prefill%2084K-16,390%20tok%2Fs%20(100%25%20Pure--FP8)-2563eb?style=flat-square&labelColor=0f172a"/>
+  <img alt="Prefill" src="https://img.shields.io/badge/cold%20prefill%20lossless-up%20to%2018.2K%20tok%2Fs%20(Pure--FP8)-2563eb?style=flat-square&labelColor=0f172a"/>
   <img alt="Decode Lossless" src="https://img.shields.io/badge/lossless%20decode-92.4%20C1%20%7C%20441.7%20C16%20%7C%20930.0%20C64-16a34a?style=flat-square&labelColor=0f172a"/>
   <img alt="Decode Speed" src="https://img.shields.io/badge/speed%20decode-113.5%20C1%20%7C%20449.2%20C16%20%7C%201,119.3%20C64-f59e0b?style=flat-square&labelColor=0f172a"/>
   <img alt="APIs" src="https://img.shields.io/badge/APIs-OpenAI%20%7C%20Responses%20%7C%20Anthropic%20%7C%20GLP--40-0891b2?style=flat-square&labelColor=0f172a"/>
@@ -26,27 +26,28 @@
 
 - **One CUDA 13.5 Full-LTO Binary, Two Verified Production Modes (`ops/pico-prod/pico-ctl.sh switch {lossless|speed}`)**:
   - **`lossless` (Default — 100% Target Pure-FP8 + BF16 TP/L2 Reduction + GLP-40)**:
-    - **84K Cold Prefill + Needle**: **`16,390 tok/s`** (`84,057` tokens in `5.13 s`, `cached=0`, exact Needle-in-a-Haystack pass) via lossless `attn_p32_v2_kernel<kOutFmt=1>` + `attn_p_v35` + `k_moe_down_l2_v5` + scoped Persisting-L2 pinning (`DSGB10_PF_L2_PIN=1`).
+    - **Lossless Cold Prefill Waves 1–5**: Up to **`18.2K tok/s`** via `ATTN32=5` auto HalfRegQ, warp-specialized `96×192×64` `k_moe_up_v8_pipe` (`PF_UP_V2=8`) + `P43A`, decoupled single-strip `AT=10` dnRS + HQ `evict_first`, CUDA 13.5 cuBLASLt + 4-ring bulk Engram, persistent SB256 indexer, mHC `v5<NP>`, plus lossless `DSGB10_FP8X=1` (`14.8–15.7%` saved, 0 bit errors) and `DSGB10_GATE_BF16X=1` (`22.7%` saved, 0 bit errors). (Earlier v1.0.0 baseline: **`16,390 tok/s`** 84K cold prefill + exact Needle pass.)
     - **Decode (`T=0.0, bg=0`)**: **`92.4 tok/s`** C1 Base (`96.6` engine), **`93.5 tok/s`** C1 GLP-40 (`0%` steering penalty), **`413–441.7 tok/s`** C16 (`81.96 ms/step`), and **`930.0 tok/s`** C64 (`126.07 ms/step`, flat `116–126 ms` across `R=128..176`, zero serial resume stalls).
   - **`speed` (High-Concurrency Wave 4 MXFP4 + `FUSED_MOE_R8=1` + `OEA=2,24,9`)**:
     - **Decode (`T=0.0, bg=0`)**: **`104.1–113.5 tok/s`** C1 (`R=1: 14.58 ms`), **`449.2 tok/s`** C16 (`66.3–73.1 ms/step`), and **`1,119.3 tok/s`** C64 (`117.8 ms/step`).
 - **Dual-Model Runtime GLP-40 Steering (`glp_spec_v3`, Zero Base Overhead)**:
   - Loads a 30-layer GLP v3 GGUF projector (`hc_fold_pre_engram`) with mandatory **SHA-256 fail-closed verification** and 4-rank parity checks at startup (`engine/model/glp.{h,cu}`).
   - Single-pass 640-thread vectorized PDL CUDA kernels masked per request by `kFlagGlp` / `kSampGlp`; base model (`deepseek-v4.1-flash`) and steered model (`deepseek-v4.1-flash-weightless`) are switched dynamically by model name on all 4 APIs with **strict `SessionTable` prefix-cache & KV isolation** and homogeneous batch-prefill separation.
-- **Hardened 4-Protocol Rust Frontend (`dsfront`, `172/172` Unit Tests PASS)**:
+- **Hardened 4-Protocol Rust Frontend (`dsfront`, `221/221` Unit Tests PASS: `219 lib + 2 bin`)**:
   - Full OpenAI `/v1/chat/completions`, legacy `/v1/completions`, **OpenAI `/v1/responses`** (including Codex built-ins, `apply_patch` incremental custom tool streaming, bounded per-App GLP-isolated `previous_response_id` history, `store: false`, `GET`/`DELETE`), and **Anthropic `/v1/messages`** (adaptive thinking, `signature_delta`, `output_config`, incremental `input_json_delta`, error `tool_result` + image blocks, SSE ping, image-aware `/count_tokens`).
-  - Hardened DSML `StreamParser` (`V41_1214` linear-time grounding spans, incomplete-call recovery, verbatim `namespace::` tool names), bind-before-load graceful drain, 60 s SSE write timeouts, and full **Vision/Video SSRF (IPv4/IPv6 + pinned-IP HTTP client) & decompression-bomb defense**.
-- **224 Slots + `1M` Context + `io_uring` SSD Tiering (`6.68 GB/s` Cross-Restart Unspill)**:
-  - High-QD `io_uring` KV spill + on-demand **partial unspill** (`DSGB10_PARTIAL_UNSPILL=1`) with fail-closed checksum & non-destructive rollback.
-  - Verified live cross-restart `--keep-gib` reload: `115` kept sessions restored in `19.2 ms`, `62.7 MiB` unspilled from NVMe in `9.8 ms` (`6.68 GB/s`), `99.9%` prompt cache hit (`19,839 / 19,859` tokens), Turn-2 TTFT `0.22 s`.
-- **ConnectX-7 Hardware ASIC Hairpin (`DSGB10_RING_DIRECT=3`) + Multi-QP Cut-Through RDMA Ring**:
-  - `rqp=2`, `kSlots=4`, `ro=1(hw=1)`, `nslice_ax=16`, `nslice_rs=4`, `rslack=2`, `cut=8192`, `rsbal=1` — **0 dropped packets / 0 software-forwarded packets** in hardware `tc flower` ASIC hairpin, managed by hardened `cx7-hairpin.service` + `cx7-tx-tag.service` with automatic preflight healing in `service.sh`.
+  - Non-string DSML tool-call streaming (`JsonRawStream` incremental lexer with safe JSON closure & `PARAM_CLOSE` holdback), OpenAI SSE empty-delta data keepalive (`DSGB10_SSE_DATA_KEEPALIVE_S=15`) with pinned `next_stream` & hoisted `Sleep`, vision sidecar auto-wiring (`DSGB10_VISION_ADDR=auto` + `--max-body-mb 64`), hardened `StreamParser` (`V41_1214` linear-time grounding spans, incomplete-call recovery, verbatim `namespace::` tool names), bind-before-load graceful drain, 60 s SSE write timeouts, and full **Vision/Video SSRF (IPv4/IPv6 + pinned-IP HTTP client) & decompression-bomb defense**.
+- **`9×1M + 16×128K` Dynamic Slot Promotion (`25` Slots / `88` Units), P/D Coexistence & `io_uring` SSD Tiering**:
+  - Restored `kUnitMul=8` (`128K` small slots) with `DSGB10_SMALL_SLOT_HEADROOM=4096` lazy admission and lossless seamless `128K -> 1M` promotion on slot limit (livelock-free priority scheduling, `kTurn`/`kPaused` handling, per-batch `try_batch_start` big-slot accounting, `unspill(resume)` forwarding).
+  - Full-strength P/D coexistence: deterministic `max_steps` speculative decode bursts (`DSGB10_PF_YIELD_CHUNK=16384`, `STEPS=2`), mid-prefill short-prompt admission (`ADMIT_MAX_TOK=4096`), cancelled-mid-prefill prefix preservation (`DSGB10_CANCEL_KEEP_MIN_TOK=16384`, RAII `ReaperGuard`), and hot-reloadable `DSGB10_PD_POLICY_FILE`.
+  - S3-FIFO/CLOCK Engram `RowCache` with `/proc/meminfo` RAM clamp & `MADV_DONTNEED` trim, plus high-QD `io_uring` KV spill & partial unspill (`6.68 GB/s` cross-restart unspill, `99.9%` prompt cache hit, Turn-2 TTFT `0.22 s`).
+- **Zero-Drop Hybrid ConnectX-7 Hardware ASIC Hairpin (`DSGB10_RING_DIRECT=3`, `DIRECT_MAX=262144`) + Multi-QP Cut-Through RDMA Ring**:
+  - Watermark-gated relay-first `proxy_loop`, monotonic out-of-order CQE bitmask, strict RT-throttle `SCHED_FIFO` guard, `rqp=2`, `kSlots=4`, `ro=2(hw=1)`, `nslice_ax=16`, `nslice_rs=4`, `rslack=2`, `cut=8192`, `rsbal=1` — **`0` `out_of_buffer` across all 16 ports**, managed by `cx7-hairpin.service` + `cx7-tx-tag.service` with automatic preflight healing in `service.sh`.
 
 ---
 
 ## Real Benchmarks (4× NVIDIA DGX Spark GB10, CUDA 13.5 Full-LTO)
 
-All numbers below were measured live on 4× NVIDIA DGX Spark (`sm_121a`, 128 GiB LPDDR5X/node, 224 slots + 1×1M slot, GLP-40 armed, `T=0.0`, `thinking=false`, `bg=0->0` unless noted).
+All numbers below are the v1.0.0 baseline measured live on 4× NVIDIA DGX Spark (`sm_121a`, 128 GiB LPDDR5X/node, 224 slots + 1×1M slot, GLP-40 armed, `T=0.0`, `thinking=false`, `bg=0->0` unless noted). In `v1.1.0`, defaults moved to **`25` slots (`9×1M + 16×128K`, `88` units)** with lazy small-slot admission + dynamic promotion, Wave 1–5 lossless cold prefill reaches up to **`18.2K tok/s`**, and `dsfront` passes **`221/221`** tests (`219 lib + 2 bin`).
 
 ### 1. `lossless` Mode (Default — 100% Target Pure-FP8 + BF16 Reduction + GLP-40)
 
@@ -96,9 +97,9 @@ Before releasing `v1.0.0`, every layer underwent a full adversarial review, fix,
 
 | Path | Role |
 |---|---|
-| `ops/pico-prod/` | **Primary unified production stack** (`pico-ctl.sh`, `serve-prod.sh`, `verify_*.py`): targets `DeepSeek-V4.1-Flash-1214` (CUDA 13.5 Full-LTO, `224` slots, port `8000`, atomic `lossless`/`speed` switching, optional GLP-40). Set `DSGB10_ENCODING=1017` if serving an older `1017` checkpoint. |
+| `ops/pico-prod/` | **Primary unified production stack** (`pico-ctl.sh`, `serve-prod.sh`, `verify_*.py`): targets `DeepSeek-V4.1-Flash-1214` (CUDA 13.5 Full-LTO, `25` slots = `9×1M + 16×128K` with dynamic promotion, port `8000`, atomic `lossless`/`speed` switching, optional GLP-40, auto-wired vision sidecar). Set `DSGB10_ENCODING=1017` if serving an older `1017` checkpoint. |
 | `ds41f-4xgx10-switchless/engine/` | Hardened C++/CUDA `sm_121a` TP4 engine (`dsgb10_rank`) and GPU unit tests. |
-| `ds41f-4xgx10-switchless/frontend/` | Hardened 4-protocol Rust frontend (`dsfront`, `172/172` unit tests). |
+| `ds41f-4xgx10-switchless/frontend/` | Hardened 4-protocol Rust frontend (`dsfront`, `221/221` unit tests). |
 | `networking/` | ConnectX-7 hardware ASIC hairpin kit (`cx7_tx_tag.c`, `generate-hairpin-conf.sh`, `setup-nic-hairpin.sh`, `cx7-hairpin.service`, `cx7-tx-tag.service`). |
 | `cfmlp_1214_w1g.bin` | Calibrated `1214` speculative draft confidence MLP table (`5.5 KB`, auto-detected and synced to all 4 ranks by `pico-ctl.sh`). |
 | `build.sh`, `start.sh`, `prepare-weights.sh`, `.env.example` | Preserved upstream Bonelli scripts (`1017` / port `8888` / `126` slots); use `prepare-weights.sh` for checkpoint conversion, and `ops/pico-prod/` for serving the unified `1214` stack. |
@@ -178,8 +179,8 @@ All live verification scripts auto-detect `/v1/models` and cleanly skip GLP-only
 python3 ops/pico-prod/verify_api_hardening.py      # OpenAI, Responses, Anthropic, Vision SSRF checks
 python3 ops/pico-prod/verify_layer3.py lossless    # GLP batch prefill (if armed), Engram isolation, 84K needle, C1/C16/C64
 
-# Rust frontend unit tests (172 tests, runs on any host without GPUs)
-(cd ds41f-4xgx10-switchless/frontend && cargo test --lib)
+# Rust frontend unit tests (221 tests: 219 lib + 2 bin, runs on any host without GPUs)
+(cd ds41f-4xgx10-switchless/frontend && cargo test)
 
 # GPU kernel & runtime unit tests (on a GB10 sm_121a node)
 cd ds41f-4xgx10-switchless/engine
