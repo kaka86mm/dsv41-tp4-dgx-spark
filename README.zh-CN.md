@@ -33,13 +33,13 @@
 - **双模型运行时 GLP-40 破甲控制（`glp_spec_v3`，Base 路径零开销）**：
   - 启动时 4 机一致加载 30 层 GLP v3 GGUF 投影矩阵（`hc_fold_pre_engram`），强制 **SHA-256 fail-closed 校验**（`engine/model/glp.{h,cu}`）。
   - 单遍 640 线程向量化 PDL CUDA 核，按请求级 `kFlagGlp` / `kSampGlp` 掩码生效；通过模型名（`deepseek-v4.1-flash` vs `deepseek-v4.1-flash-weightless`）在四个 API 端点实时切换，前端 `SessionTable` 与后端 `batch_prefill` 严格按 GLP 标志隔离，绝不串缓存。
-- **生产加固四协议 Rust 前端（`dsfront`，`221/221` 单测全过：`219 lib + 2 bin`）**：
+- **生产加固四协议 Rust 前端（`dsfront`，`236/236` 单测全过：`234 lib + 2 bin`）**：
   - 完整对齐 OpenAI `/v1/chat/completions`、`/v1/completions`、**OpenAI `/v1/responses`**（支持 Codex 内置工具、`apply_patch` 增量流式自定义工具、按 App 隔离有界 `previous_response_id` 历史、`store: false`、`GET`/`DELETE`）与 **Anthropic `/v1/messages`**（自适应 thinking、`signature_delta`、`output_config`、增量 `input_json_delta`、错误 `tool_result` 与图片块、SSE ping、计图 `/count_tokens`）。
-  - 支持非字符串 DSML tool-call 增量流式透传（`JsonRawStream`）、OpenAI SSE 空 `delta: {}` 数据保活（`DSGB10_SSE_DATA_KEEPALIVE_S=15`，pinned `next_stream` + 外层复用 `Sleep`）、视觉 sidecar 自动探测（`DSGB10_VISION_ADDR=auto` + `--max-body-mb 64`）、线性时间 `V41_1214` 解析器、先绑定端口再加载与优雅排空、60s SSE 写超时、完整 **Vision/Video IPv4/IPv6 固定 IP SSRF 防护与解压缩炸弹防护**。
+  - 懒稀疏视觉传输（`FLAG_IMAGES_SPARSE=256` / `kNeedImages=5` 全量回退重传、`ImageMetaCache` 上限 `4096` 与流式 SHA-256 键）配合 `vision_encoder.py` 2 GiB SHA-256 LRU 缓存（`VISION_CACHE_MIB=2048`，`11/11` 单测）、默认 `--max-cache-tokens 67108864` 与锁外 `shrink_to_fit()`、非字符串 DSML tool-call 增量流式透传（`JsonRawStream`）、OpenAI SSE 空 `delta: {}` 数据保活（`DSGB10_SSE_DATA_KEEPALIVE_S=15`，pinned `next_stream` + 外层复用 `Sleep`）、视觉 sidecar 自动探测（`DSGB10_VISION_ADDR=auto` + `--max-body-mb 64`）、线性时间 `V41_1214` 解析器、先绑定端口再加载与优雅排空、60s SSE 写超时、完整 **Vision/Video IPv4/IPv6 固定 IP SSRF 防护与解压缩炸弹防护**。
 - **`9×1M + 16×128K` 动态升槽（`25` 槽 / `88` 单元）、P/D 混推与 `io_uring` SSD 分层**：
-  - 恢复 `kUnitMul=8`（`128K` 小槽），启用 `DSGB10_SMALL_SLOT_HEADROOM=4096` 懒准入与 `128K -> 1M` 无缝无损动态升槽（防活锁优先调度、`kTurn`/`kPaused` 越界处理、`try_batch_start` 逐候选大槽核算、`unspill(resume)` 透传）。
-  - 全强度 P/D 混推：`max_steps` 确定性投机解码爆发（`DSGB10_PF_YIELD_CHUNK=16384`、`STEPS=2`）、prefill 中途短请求准入（`ADMIT_MAX_TOK=4096`）、中途取消前缀保留（`DSGB10_CANCEL_KEEP_MIN_TOK=16384` + RAII `ReaperGuard`）及热更新 `DSGB10_PD_POLICY_FILE`。
-  - S3-FIFO/CLOCK 双模 Engram `RowCache`（含 `/proc/meminfo` RAM 上限钳制与 `MADV_DONTNEED` 回收）+ 高队列深度 `io_uring` SSD 部分回载（跨重启 `6.68 GB/s`，`99.9%` 命中，二轮 `0.22 s`）。
+  - 恢复 `kUnitMul=8`（`128K` 小槽），启用 `DSGB10_SMALL_SLOT_HEADROOM=4096` 懒准入与 `128K -> 1M` 无缝无损动态升槽（防活锁优先调度、`kTurn`/`kPaused` 越界处理、`try_batch_start` 逐候选大槽核算、`unspill(resume)` 透传），以及基于现网 26.4h 实测拟合的无损宽解码参数（`DSGB10_WIDE_S=4`、`DSGB10_WIDE_PIPE_MIN=24`、`DSGB10_WIDE_COST=18.0,3.35,41.5,1.72,64,0.65,0.025`）。
+  - 全强度 P/D 混推：`max_steps` 确定性投机解码爆发（`DSGB10_PF_YIELD_CHUNK=16384`、`STEPS=2`）、Tier 2B prefill 中途热短请求准入（`try_admit_short_warm`、`ADMIT_MAX_TOK=4096`）与图后 `clear_imgs` 恢复让步、中途取消前缀保留（`DSGB10_CANCEL_KEEP_MIN_TOK=16384` + RAII `ReaperGuard`）及热更新 `DSGB10_PD_POLICY_FILE`。
+  - 重启快照锚点（`DSGB10_SNAP_ANCHORS=1`，保留 `8K/16K/32K` 窗口锚点）、S3-FIFO/CLOCK 双模 Engram `RowCache`（含 `/proc/meminfo` RAM 上限钳制与 `MADV_DONTNEED` 回收）+ 高队列深度 `io_uring` SSD 部分回载（跨重启 `6.68 GB/s`，`99.9%` 命中，二轮 `0.22 s`）。
 - **零丢包混合 ConnectX-7 硬件 ASIC Hairpin（`DSGB10_RING_DIRECT=3`, `DIRECT_MAX=262144`）+ 多 QP Cut-Through RDMA 环**：
   - 水位门控 relay-first `proxy_loop`、单调乱序 CQE 位图、严格 RT-throttle `SCHED_FIFO` 守卫，配合 `rqp=2`、`kSlots=4`、`ro=2(hw=1)`、`nslice_ax=16`、`nslice_rs=4`、`rslack=2`、`cut=8192`、`rsbal=1` — 16 端口 **`out_of_buffer=0`**，配套 `cx7-hairpin.service` + `cx7-tx-tag.service` 与启动前自愈。
 
@@ -47,7 +47,7 @@
 
 ## 实测性能总表（4× NVIDIA DGX Spark GB10，CUDA 13.5 Full-LTO）
 
-以下为 v1.0.0 基线 4 机现网实测（`sm_121a`，单机 128 GiB 统一内存，224 槽 + 1×1M 槽，GLP-40 常驻就绪，`T=0.0`，`thinking=false`，`bg=0->0`）。在 **`v1.1.0`** 中，默认拓扑调整为 **`25` 槽（`9×1M + 16×128K`，`88` 单元）** 并启用懒准入 + 动态升槽，Wave 1–5 无损冷预填最高达 **`18.2K tok/s`**，`dsfront` 单测增至 **`221/221`**（`219 lib + 2 bin`）。
+以下为 v1.0.0 基线 4 机现网实测（`sm_121a`，单机 128 GiB 统一内存，224 槽 + 1×1M 槽，GLP-40 常驻就绪，`T=0.0`，`thinking=false`，`bg=0->0`）。在 **`v1.1.0–v1.2.0`** 中，默认拓扑调整为 **`25` 槽（`9×1M + 16×128K`，`88` 单元）** 并启用懒准入 + 动态升槽，Wave 1–5 无损冷预填最高达 **`18.2K tok/s`**，`v1.2.0` 新增稀疏视觉 + 2 GiB SHA-256 LRU 缓存、无损宽解码调优（`WIDE_S=4`、`WIDE_PIPE_MIN=24`、`WIDE_COST=18.0,3.35,41.5,1.72,64,0.65,0.025`）、Tier 2B `try_admit_short_warm` + 图后恢复让步、`DSGB10_SNAP_ANCHORS=1` 与 `--max-cache-tokens 67108864`，`dsfront` 单测增至 **`236/236`**（`234 lib + 2 bin`；`vision_encoder` **`11/11`**）。
 
 ### 1. `lossless` 模式（默认 — 100% Target Pure-FP8 + BF16 归约 + GLP-40）
 
@@ -90,7 +90,7 @@
 |---|---|
 | `ops/pico-prod/` | **主生产启停与验收套件**（`pico-ctl.sh`、`serve-prod.sh`、`verify_*.py`）：默认适配 `DeepSeek-V4.1-Flash-1214`（CUDA 13.5 Full-LTO、`25` 槽位 = `9×1M + 16×128K` 动态升槽、端口 `8000`、`lossless`/`speed` 原子切换、可选 GLP-40、视觉 sidecar 自动探测）。若部署旧版 `1017` 权重，设置 `DSGB10_ENCODING=1017`。 |
 | `ds41f-4xgx10-switchless/engine/` | 加固版 C++/CUDA `sm_121a` TP4 推理引擎（`dsgb10_rank`）与 GPU 单测。 |
-| `ds41f-4xgx10-switchless/frontend/` | 加固版四协议 Rust 前端（`dsfront`，`221/221` 单测）。 |
+| `ds41f-4xgx10-switchless/frontend/` | 加固版四协议 Rust 前端（`dsfront`，`236/236` 单测）。 |
 | `networking/` | ConnectX-7 硬件 ASIC Hairpin 套件（`cx7_tx_tag.c`、`generate-hairpin-conf.sh`、`setup-nic-hairpin.sh`、`cx7-hairpin.service`、`cx7-tx-tag.service`）。 |
 | `cfmlp_1214_w1g.bin` | 面向 `1214` 校准的单流投机置信度 MLP 表（`5.5 KB`，`pico-ctl.sh` 启动前自动同步至 4 机）。 |
 | `build.sh`、`start.sh`、`prepare-weights.sh`、`.env.example` | 保留的上游 Bonelli 根目录脚本（面向旧版 `1017` / 端口 `8888` / `126` 槽）；权重转换可使用 `prepare-weights.sh`，日常服务请统一使用 `ops/pico-prod/`。 |
@@ -159,8 +159,11 @@ GLP_FILE=none DSGB10_RING_DIRECT=0 ./ops/pico-prod/pico-ctl.sh start
 python3 ops/pico-prod/verify_api_hardening.py
 python3 ops/pico-prod/verify_layer3.py lossless
 
-# Rust 前端单元测试（221 项：219 lib + 2 bin，无 GPU 主机亦可运行）
+# Rust 前端单元测试（236 项：234 lib + 2 bin，无 GPU 主机亦可运行）
 (cd ds41f-4xgx10-switchless/frontend && cargo test)
+
+# 视觉编码器 LRU 缓存与行数限制单测（11 项，需 PyTorch）
+python3 -m unittest ds41f-4xgx10-switchless/tools/vision/test_encoder_limits.py
 
 # GPU 算子与运行时单元测试（GB10 sm_121a 节点执行）
 cd ds41f-4xgx10-switchless/engine

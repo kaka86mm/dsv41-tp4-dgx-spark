@@ -1,3 +1,13 @@
+# Changes in `dsv41-tp4-dgx-spark` (v1.2.0, 2027-01-02)
+
+Four 100%-lossless production optimizations driven by 26.4h live load analysis (zero precision changes, verified live on 4× DGX Spark):
+- **Lazy Sparse Vision Transfer (`FLAG_IMAGES_SPARSE=256` / `kNeedImages=5`) & Vision Encoder SHA-256 LRU Cache**: `dsfront` plans sessions before calling the vision encoder using a bounded `ImageMetaCache` (cap `4096`) and streaming FIPS 180-4 SHA-256 keys (computed in `spawn_blocking`, matching `vision_encoder.py` fetch precedence), omitting already-cached image spans (`<= plan.reused`) on the wire and transparently retrying dense on engine `kNeedImages` (with RAII `ReaperGuard` cleanup & early row-cap rejection). `vision_encoder.py` adds a thread-safe 2 GiB bounded SHA-256 `OrderedDict` LRU cache (`--cache-mib` / `VISION_CACHE_MIB`, default `2048`, `0` disables, hit-path `max_rows` enforcement without CUDA sync; `11/11` unit tests). Live verified on 4× DGX Spark: same-session follow-up `encoder 0 ms, skipped 1/1 cached`; cross-session same PNG `0 ms [cache hit]`; `kNeedImages` dense retry `200 OK`.
+- **Calibrated Lossless Wide-Decode Tuning (`r=16` Cliff Fix)**: Updated `ops/pico-prod/serve-prod.sh` (`lossless` mode only, zero precision changes) with `DSGB10_WIDE_S=4`, `DSGB10_WIDE_PIPE_MIN=24`, and `DSGB10_WIDE_COST=18.0,3.35,41.5,1.72,64,0.65,0.025` fitted to 26.4h live lossless step latencies (`R=16: 71.6ms, R=20: 73.8ms, R=24: 82.4ms, R=32: 99.8ms, R=48: 126.6ms, R=64: 146.9ms`).
+- **Tier 2B Mid-Prefill Short-Warm Admission & Post-Image Yield Resume**: Added `try_admit_short_warm()` in `serve.cpp` (admits up to 2 in-RAM warm requests within cumulative `eff_admit` budget regardless of total ctx up to 1M, preserving per-session FIFO via `blocked_sid`, big-slot protection via `extra_bw`, and removing redundant `kCmdTokens` re-broadcasts) plus post-image `clear_imgs` clearing `kCmdImages(n=0)` once `pos >= img_end` so subsequent text chunks resume Tier 2A/2B yields.
+- **Restart Snapshot Anchors (`DSGB10_SNAP_ANCHORS=1`) & Frontend Memory Bounding**: `keep_snap_impl` (64-bit math, synced in `snap_test.py`) preserves `8K/16K/32K` window anchors for short/mid forks; `dsfront` adds `--max-cache-tokens 67108864` default in `serve-prod.sh`, moves `shrink_to_fit()` out of the session mutex (`prepare_finish`/`prepare_partial_finish`), and reaches **`236/236`** passing tests (`234 lib + 2 bin`, verified on Linux & macOS; live cluster `0 restarts`, 16/16 RoCE `out_of_buffer=0`, `MemAvailable 9.78–12.84 GiB`).
+
+---
+
 # Changes in `dsv41-tp4-dgx-spark` (v1.1.0, 2027-01-01)
 
 Production concurrency, P/D coexistence, lossless cold-prefill waves 1–5, zero-drop hybrid RoCEv2 ring, and `dsfront` streaming upgrades (17 commits since `v1.0.1`):
