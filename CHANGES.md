@@ -1,3 +1,12 @@
+# Changes in `dsv41-tp4-dgx-spark` (v1.2.1, 2027-01-02)
+
+Adversarial review hardening backported from `tu95/sparking` PRs #4, #5, and #6 (zero precision changes, all `pico-w4` features preserved):
+- **Engine P/D Warm-Admit & Zero-Copy Vision (`serve.cpp`)**: Added `can_yield_after` so `c.next` zeroes before Tier 2B admission (`rot_.empty() && pf_admit_max_tok > 0`) and on the final image-crossing chunk (avoiding wasted Engram prefetch); triggered post-image yields immediately once `clear_imgs` clears; added `pick_slot(..., allow_evict_rot=false)` so `try_admit_short_warm()` selects only free/idle slots and never evicts active `rot_` decoders; relaxed `images(rq, q)` zero-copy slicing to any contiguous suffix offset; and saved `f.pl = pre_pl` on pre-probe `kNeedImages` (C++20 ASan/UBSan harness ALL PASS; full Linux/CUDA `nvcc` build deferred to GB10 deploy).
+- **Vision Encoder Chunked TCP Streaming (`vision_encoder.py`, `test_encoder_limits.py`)**: `handle()` now returns `list[bytes]` and `H.handle()` streams per-image buffers via `sendall`, avoiding up to ~400 MiB contiguous `b"".join(blobs)` copies per multi-image request (`VISION_CACHE_MIB=2048` kept); added mixed hit/miss prompt-order cap and chunked wire-concatenation tests (**`12/12`** unit tests OK).
+- **Rust `dsfront` Vision & SSE Hardening (`vision.rs`, `server.rs`)**: Tightened `inline_data_payload` to case-sensitive `data:` and `inline_record_key` to strict single-field exclusivity rejecting empty strings (preventing cache poisoning from ambiguous records); guarded `too_many_rows` rewrites so lower encoder `--max-rows` caps stay verbatim when `cached_rows == 0`; threaded `submit_epoch` through `start_images()` with a pre-`plan_images` restart check and `release_evicted()`; evicted all `need_extra` keys on metadata mismatch; hardened SSE keepalive disconnect/envelope assertions and added focused regression tests (**`240/240`**: `238 lib + 2 bin`).
+
+---
+
 # Changes in `dsv41-tp4-dgx-spark` (v1.2.0, 2027-01-02)
 
 Four 100%-lossless production optimizations driven by 26.4h live load analysis (zero precision changes, verified live on 4× DGX Spark):
