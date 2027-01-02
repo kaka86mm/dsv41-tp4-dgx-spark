@@ -95,9 +95,11 @@ class RowLimitTests(unittest.TestCase):
         self.assertEqual(self.enc.p.parse_args([]).max_rows, 40000)  # dsfront --max-image-rows
 
     def test_rows_up_to_the_cap_pass(self):
-        out, data = self.enc.handle({"images": [image(30), image(30), image(40)]})
+        out, blobs = self.enc.handle({"images": [image(30), image(30), image(40)]})
         self.assertEqual([i["rows"] for i in out], [30, 30, 40])
-        self.assertEqual(len(data), 100 * 8 * 2)
+        self.assertEqual(len(blobs), 3)
+        self.assertEqual([len(b) for b in blobs], [30 * 8 * 2, 30 * 8 * 2, 40 * 8 * 2])
+        self.assertEqual(sum(len(b) for b in blobs), 100 * 8 * 2)
 
     def test_rows_over_the_cap_stop_at_the_image_that_crosses_it(self):
         with self.assertRaises(self.enc.TooManyRows) as e:
@@ -143,6 +145,10 @@ class RowLimitTests(unittest.TestCase):
             hdr, data = ask({"images": [image(60), image(40)], "max_rows": 40000})
             self.assertTrue(hdr["ok"])
             self.assertEqual(len(data), 100 * 8 * 2)
+            out, blobs = self.enc.handle({"images": [image(60), image(40)]})
+            self.assertEqual(len(blobs), 2)
+            self.assertEqual(data, b"".join(blobs), "multi-image wire bytes concatenate per-image chunks")
+            self.assertNotEqual(blobs[0], blobs[1], "distinct images carry distinct byte content")
             hdr, data = ask({"images": []})
             self.assertEqual((hdr["ok"], hdr.get("code")), (False, None), "other errors carry no code")
         finally:
@@ -156,13 +162,13 @@ class CacheTests(unittest.TestCase):
 
     def test_cache_hit_skips_measure_and_encode(self):
         enc = self.enc
-        out, data = enc.handle({"images": [image(30), image(30)]})
+        out, blobs = enc.handle({"images": [image(30), image(30)]})
         self.assertEqual((len(enc.measured), len(enc.calls)), (1, 1))
         self.assertEqual(out[0]["rows"], out[1]["rows"])
         self.assertEqual(out[0]["hash"], out[1]["hash"])
         self.assertTrue(out[1].get("cached"))
-        n = 30 * 8 * 2
-        self.assertEqual(data[:n], data[n:2 * n], "cache hit returns the exact same blob bytes")
+        self.assertEqual(len(blobs), 2)
+        self.assertEqual(blobs[0], blobs[1], "cache hit returns the exact same blob bytes")
         self.assertEqual(enc._cache_stats()["hits"], 1)
 
     def test_cache_hit_enforces_max_rows(self):
@@ -174,6 +180,17 @@ class CacheTests(unittest.TestCase):
             enc.handle({"images": [image(60), image(60)], "max_rows": 100})
         self.assertEqual(str(e.exception), "at most 100 image tokens per request; the first 2 of 2 images already take 120")
         self.assertEqual(enc.measured, [])
+        self.assertEqual(enc.calls, [])
+
+    def test_mixed_hit_and_miss_enforces_prompt_order_cap(self):
+        enc = self.enc
+        enc.handle({"images": [image(60)]})
+        enc.measured.clear()
+        enc.calls.clear()
+        with self.assertRaises(enc.TooManyRows) as e:
+            enc.handle({"images": [image(60), image(50), image(10)], "max_rows": 100})
+        self.assertEqual(str(e.exception), "at most 100 image tokens per request; the first 2 of 3 images already take 110")
+        self.assertEqual(enc.measured, [b"50"])
         self.assertEqual(enc.calls, [])
 
     def test_cache_lru_eviction_and_zero_disable(self):
@@ -223,12 +240,14 @@ class CacheTests(unittest.TestCase):
 
     def test_cache_distinct_bytes_not_aliased(self):
         enc = self.enc
-        out, data = enc.handle({"images": [image(30), image(31)]})
+        out, blobs = enc.handle({"images": [image(30), image(31)]})
         self.assertEqual([i["rows"] for i in out], [30, 31])
         self.assertEqual((len(enc.measured), len(enc.calls)), (2, 2))
         self.assertFalse(out[0].get("cached", False))
         self.assertFalse(out[1].get("cached", False))
-        self.assertEqual(len(data), (30 + 31) * 8 * 2)
+        self.assertEqual(len(blobs), 2)
+        self.assertEqual([len(b) for b in blobs], [30 * 8 * 2, 31 * 8 * 2])
+        self.assertEqual(sum(len(b) for b in blobs), (30 + 31) * 8 * 2)
 
 
 if __name__ == "__main__":

@@ -633,7 +633,7 @@ def handle(req):
             blobs.append(blob)
             out.append({"rows": rows, "hash": hash64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
             log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
-    return out, b"".join(blobs)
+    return out, blobs
 
 
 def recv_exact(s, n):
@@ -665,23 +665,27 @@ class H(socketserver.BaseRequestHandler):
                 req = json.loads(recv_exact(s, n))
                 if "videos" in req:
                     try:
-                        hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
+                        hdr, data_chunks = {"ok": True, "videos": decode_videos(req)}, []
                     except MediaError:
                         raise
                     except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
                         log("video error:", repr(e))
                         raise MediaError("the video could not be processed") from e
                 else:
-                    imgs, data = handle(req)
+                    imgs, data_chunks = handle(req)
                     hdr = {"ok": True, "images": imgs}
             except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
                 log("error:", repr(e))
-                hdr, data = {"ok": False, "error": str(e)[:500]}, b""
+                hdr, data_chunks = {"ok": False, "error": str(e)[:500]}, []
                 if isinstance(e, TooManyRows):
                     hdr["code"] = "too_many_rows"
             _last = time.time()
             j = json.dumps(hdr).encode()
-            s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+            total_bytes = sum(len(b) for b in data_chunks)
+            s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", total_bytes))
+            for chunk in data_chunks:
+                if chunk:
+                    s.sendall(chunk)
 
 
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):

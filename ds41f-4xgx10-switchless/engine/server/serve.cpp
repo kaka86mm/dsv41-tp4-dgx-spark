@@ -2414,7 +2414,7 @@ class Server {
           const bool src_live = src->slot >= 0 && fits(src->slot, need) &&
                                 (src == ex || !flying_.count(h.base_session_id)) &&
                                 !(is_big_slot(src->slot) && promo_big > 0 && avail_big <= 0);
-          if (!src_live && pick_slot({pin_sid}, need, bw) < 0) ok = false;
+          if (!src_live && pick_slot({pin_sid}, need, bw, /*allow_evict_rot=*/false) < 0) ok = false;
           if (ok) {
             pl = choose(*src, src_live, p, n, /*allow_disk=*/false, /*resume=*/false);
             if (pl.how == kCold || pl.q <= 0 || n - pl.q < 1 || n - pl.q > rem_budget) ok = false;
@@ -2558,11 +2558,11 @@ class Server {
         }
         const int pre_p =
             clamp_image_prefix(std::min(lcp(pre_src->hist, prompt), n - 1), pre_src->img_spans, f.rq.spans);
-        const int pre_q = choose(*pre_src, pre_src->slot >= 0 && !m_.state_info(pre_src->h).on_disk, pre_p, n,
-                                 /*allow_disk=*/true, /*resume=*/false)
-                              .q;
-        if (pre_q < max_omitted_end) {
-          f.q = pre_q;
+        const Plan pre_pl = choose(*pre_src, pre_src->slot >= 0 && !m_.state_info(pre_src->h).on_disk, pre_p, n,
+                                   /*allow_disk=*/true, /*resume=*/false);
+        if (pre_pl.q < max_omitted_end) {
+          f.q = pre_pl.q;
+          f.pl = pre_pl;
           return ended(f, fe::kNeedImages);
         }
       }
@@ -2851,7 +2851,10 @@ class Server {
         c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | ((h.flags & fe::kFlagLoop) ? kCmdLoop : 0) |
                   ((h.flags & fe::kFlagGlp) ? kCmdGlp : 0);
         const int rest = n - pos - R;
-        c.next = (!last && want_yield) ? 0 : (rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(chunk_cap, rest) : 0);
+        const bool can_yield_after = allow_yield && !resume && (!clear_imgs || pos + R >= img_end);
+        c.next = (!last && can_yield_after && pf_yield_chunk > 0 && (!rot_.empty() || pf_admit_max_tok > 0))
+                     ? 0
+                     : (rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(chunk_cap, rest) : 0);
         for (int i = 0; i < c.n_snaps; ++i)
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
         issue(c);
@@ -2878,7 +2881,7 @@ class Server {
         m_.set_images(0, nullptr, nullptr, nullptr);
         clear_imgs = false;
       }
-      if (!last && yield_cfg && !cancelled) {
+      if (!last && allow_yield && !resume && !clear_imgs && !cancelled) {
         if (Io::cancelled(f.rq)) {
           cancelled = true;
           break;
@@ -3045,7 +3048,6 @@ class Server {
       }
       if (present) row_off += rq.spans[i].rows;
     }
-    const size_t total_present_rows = row_off;
     if (need_spans.empty()) {
       Cmd c{};
       c.op = kCmdImages;
@@ -3054,14 +3056,16 @@ class Server {
       m_.set_images(0, nullptr, nullptr, nullptr);
       return;
     }
-    bool contiguous = slices[0].first == 0;
-    for (size_t k = 1; contiguous && k < slices.size(); ++k)
-      if (slices[k].first != slices[k - 1].first + slices[k - 1].second) contiguous = false;
-    if (contiguous) contiguous = slices.back().first + slices.back().second == total_present_rows;
+    bool contiguous = true;
+    for (size_t k = 1; k < slices.size(); ++k)
+      if (slices[k].first != slices[k - 1].first + slices[k - 1].second) {
+        contiguous = false;
+        break;
+      }
     std::vector<uint16_t> sub_img;
     const uint16_t* data = nullptr;
-    if (contiguous && total_need_rows == total_present_rows) {
-      data = rq.img.data();
+    if (contiguous) {
+      data = rq.img.data() + slices[0].first * fe::kImageDim;
     } else {
       sub_img.resize(total_need_rows * fe::kImageDim);
       size_t dst = 0;
@@ -3080,7 +3084,7 @@ class Server {
     for (size_t i = 0; i < need_spans.size(); ++i)
       lh[i] = (int32_t)need_spans[i].start, lh[need_spans.size() + i] = (int32_t)(need_spans[i].start + need_spans[i].rows);
     bcast_payload(ring_, lh.data(), lh.size() * 4, 0);
-    // Zero-copy image broadcast when the selected slices are contiguous from offset 0.
+    // Zero-copy image broadcast when the selected slices are contiguous.
     bcast_payload_send(ring_, data, total_need_rows * fe::kImageDim * 2);
     m_.set_images(c.n, lh.data(), lh.data() + c.n, data);
     std::printf("serve: req %llu images: %d/%zu spans, %zu rows, sent to every rank in %.1f ms\n",
@@ -3155,10 +3159,11 @@ class Server {
   }
   // A slot for a session that holds none, among those that hold `need` positions (with big slots, the small
   // ones first): a free one; else the least recently used one whose session no request uses (small slots
-  // first, its state goes to the store); else, with time-slicing, the slot of the paused request whose turn
-  // comes last (small slots first, and never evicting an in-flight scarce big session to NVMe). Never the
-  // slot of a session in `keep`. -1: none.
-  int pick_slot(const std::set<uint64_t>& keep, int need = 0, bool extra_bw = false) const {
+  // first, its state goes to the store); else, with time-slicing and allow_evict_rot, the slot of the paused
+  // request whose turn comes last (small slots first, and never evicting an in-flight scarce big session to
+  // NVMe). Never the slot of a session in `keep`. -1: none.
+  int pick_slot(const std::set<uint64_t>& keep, int need = 0, bool extra_bw = false,
+                bool allow_evict_rot = true) const {
     const int ns = (int)slot_.size();
     const bool protect_big = !needs_big_slot(need) && (extra_bw || big_waiting());
     for (int sz = 0; sz < 2; ++sz) {
@@ -3179,7 +3184,7 @@ class Server {
       }
       if (best >= 0) return best;
     }
-    if (o_.slice <= 0) return -1;
+    if (o_.slice <= 0 || !allow_evict_rot) return -1;
     for (int sz = 0; sz < 2; ++sz) {
       if (sz == 1 && protect_big) break;
       for (auto it = rot_.rbegin(); it != rot_.rend(); ++it) {

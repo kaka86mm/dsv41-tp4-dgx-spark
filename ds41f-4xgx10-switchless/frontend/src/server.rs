@@ -2781,7 +2781,7 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
         )));
     }
     if images.len() > 0 {
-        return start_images(app, p, images, pass, info).await;
+        return start_images(app, p, images, pass, info, submit_epoch).await;
     }
     let glp = p.glp;
     let prompt_text: Arc<str> = Arc::from(p.prompt.as_str());
@@ -2921,7 +2921,7 @@ async fn start_inner(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass:
 /// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded into
 /// their spans, and a session of its own that the engine frees at the end (no KEEP) and the text table
 /// never sees, so text requests' prefix reuse is untouched.
-async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
+async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass: Pass, info: crate::protocol::HelloEngine, submit_epoch: u64) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
     let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
@@ -2983,12 +2983,14 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
                     if e.starts_with("at most ") {
                         let miss_total = e
                             .rsplit_once("take ")
-                            .and_then(|(_, n)| n.trim().parse::<usize>().ok())
-                            .unwrap_or_else(|| app.cfg.max_image_rows.saturating_add(1).saturating_sub(cached_rows));
-                        bad(crate::vision::too_many_rows(
-                            app.cfg.max_image_rows,
-                            cached_rows.saturating_add(miss_total),
-                        ))
+                            .and_then(|(_, n)| n.trim().parse::<usize>().ok());
+                        if let Some(miss_total) = miss_total {
+                            let combined = cached_rows.saturating_add(miss_total);
+                            if cached_rows > 0 && combined > app.cfg.max_image_rows {
+                                return bad(crate::vision::too_many_rows(app.cfg.max_image_rows, combined));
+                            }
+                        }
+                        bad(e)
                     } else {
                         bad(e)
                     }
@@ -3043,12 +3045,12 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         .zip(&hashes)
         .map(|((&start, &rows), &hash)| crate::session::ImageSpanKey { start, rows, hash })
         .collect();
-    let epoch = app.sync_engine_epoch();
+    if app.sync_engine_epoch() != submit_epoch {
+        return Err(unavailable("engine restarted".into()));
+    }
     let (plan, released) = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).plan_images(ids, &img_spans, p.glp);
     let mut guard = PlanGuard::new(app.clone(), plan.session_id, true);
-    for id in released {
-        app.engine.release(id);
-    }
+    release_evicted(app, submit_epoch, released);
     let session_id = plan.session_id;
     let mut need_extra: Vec<usize> = Vec::new();
     for i in 0..n_records {
@@ -3063,7 +3065,12 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         let enc = crate::vision::encode(&addr, &extra_records, extra_timeout, app.cfg.max_image_rows)
             .await
             .map_err(|e| if crate::vision::is_request_error(&e) { bad(e) } else { unavailable(e) })?;
-        if enc.rows.len() != need_extra.len() || enc.hashes.len() != need_extra.len() {
+        let mismatch = enc.rows.len() != need_extra.len()
+            || enc.hashes.len() != need_extra.len()
+            || need_extra.iter().enumerate().any(|(pos, &orig_idx)| {
+                enc.rows[pos] != rows[orig_idx] || enc.hashes[pos] != hashes[orig_idx]
+            });
+        if mismatch {
             let mut cache = app.image_meta_cache.lock().unwrap_or_else(|e| e.into_inner());
             for &orig_idx in &need_extra {
                 if let Some(k) = keys[orig_idx] {
@@ -3071,14 +3078,6 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
                 }
             }
             return Err(unavailable("image encoder: cached metadata mismatch".into()));
-        }
-        for (pos, &orig_idx) in need_extra.iter().enumerate() {
-            if enc.rows[pos] != rows[orig_idx] || enc.hashes[pos] != hashes[orig_idx] {
-                if let Some(k) = keys[orig_idx] {
-                    app.image_meta_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
-                }
-                return Err(unavailable("image encoder: cached metadata mismatch".into()));
-            }
         }
         encoder_ms += enc.ms;
         let enc_idx = encs.len();
@@ -3142,7 +3141,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
             prefix_hint: plan.reused as u32,
             stop_ids: stop_ids.clone(),
             base_session_id: plan.base_session_id,
-            epoch,
+            epoch: submit_epoch,
             retried: false,
         };
         (flags_dense | crate::protocol::FLAG_IMAGES_SPARSE, payload, Some(retry))
@@ -3165,7 +3164,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         images: Some(images_payload),
         prediction: Vec::new(),
     };
-    let (req_id, rx) = match app.engine.submit_for_epoch(submit, Some(epoch)) {
+    let (req_id, rx) = match app.engine.submit_for_epoch(submit, Some(submit_epoch)) {
         Ok(v) => v,
         Err(e) => return Err(unavailable(e)),
     };
@@ -3215,7 +3214,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, images: ImageInput<'_>, pass
         logprobs_queue: VecDeque::new(),
         lp_passed_bytes: 0,
         rows_held: None,
-        submit_epoch: epoch,
+        submit_epoch,
         retry_images,
     };
     guard.disarm();
@@ -7185,6 +7184,10 @@ pub(crate) mod tests {
             assert!(ch["logprobs"].is_null(), "{c}");
             if ch["delta"] == json!({}) && ch["finish_reason"].is_null() {
                 assert!(!finished, "no keepalive after finish_reason: {body}");
+                assert_eq!(c["object"], "chat.completion.chunk", "{c}");
+                for f in ["id", "object", "created", "model"] {
+                    assert_eq!(c[f], chunks[0][f], "keepalive envelope {f} matches: {c}");
+                }
                 keepalives += 1;
                 continue;
             }
@@ -7313,6 +7316,7 @@ pub(crate) mod tests {
         let engine = crate::engine::EngineClient::start(sock.clone());
         assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
         let app = App::new(cfg(), tok.clone(), engine);
+        app.set_cancel_keep_min_tok(0);
         app.set_sse_data_keepalive(Duration::from_millis(25));
         let srv = serve_app(app.clone()).await;
         let req = json!({"messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 16}).to_string();
@@ -7775,6 +7779,100 @@ pub(crate) mod tests {
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert!(err.2.contains("at most 5 image tokens per request"), "{}", err.2);
         assert_eq!(enc_calls.lock().unwrap().len(), 1, "no encoder call for the refused request");
+        eng_handle.abort();
+        enc_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    async fn spawn_error_vision_encoder(header: Value) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let mut n4 = [0u8; 4];
+            if s.read_exact(&mut n4).await.is_err() {
+                return;
+            }
+            let mut body = vec![0u8; u32::from_le_bytes(n4) as usize];
+            if s.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            let hdr = header.to_string().into_bytes();
+            let _ = s.write_all(&(hdr.len() as u32).to_le_bytes()).await;
+            let _ = s.write_all(&hdr).await;
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn sparse_vision_too_many_rows_preserves_lower_encoder_cap_when_no_cached_rows() {
+        let tok = vision_tokenizer();
+        let (enc_addr, enc_handle) = spawn_error_vision_encoder(json!({
+            "ok": false,
+            "code": "too_many_rows",
+            "error": "at most 5 image tokens per request; the first 2 of 2 images already take 6"
+        }))
+        .await;
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let mut c = cfg();
+        c.vision_addr = Some(enc_addr);
+        c.max_image_rows = 100;
+        let app = App::new(c, tok.clone(), engine);
+        let a = "data:image/png;base64,QUJD";
+        let b = "data:image/png;base64,REVG";
+
+        let mut p = prepare(&app.cfg, &vision_request(&[a, b])).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let err = start_mut(&app, &mut p, pass).await.err().expect("encoder cap refusal");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.2, "at most 5 image tokens per request; the first 2 of 2 images already take 6");
+        assert!(!err.2.contains("at most 100"), "lower encoder cap must not be rewritten: {}", err.2);
+        eng_handle.abort();
+        enc_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn sparse_vision_need_extra_mismatch_evicts_all_extra_keys() {
+        let tok = vision_tokenizer();
+        let (enc_addr, enc_calls, enc_handle) = spawn_fake_vision_encoder().await;
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let (sock, _log, eng_handle) = spawn_script_engine(tok.clone(), 8192, replies).await;
+        let engine = crate::engine::EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let mut c = cfg();
+        c.vision_addr = Some(enc_addr);
+        let app = App::new(c, tok.clone(), engine);
+        let a = "data:image/png;base64,QUJD";
+        let b = "data:image/png;base64,REVG";
+        let rec_a = json!({"type": "image", "url": a});
+        let rec_b = json!({"type": "image", "url": b});
+        let key_a = crate::vision::inline_record_key(&rec_a).expect("inline key A");
+        let key_b = crate::vision::inline_record_key(&rec_b).expect("inline key B");
+        let hash_a = vision_image_hash(&rec_a);
+        let hash_b = vision_image_hash(&rec_b);
+        {
+            let mut cache = app.image_meta_cache.lock().unwrap();
+            cache.insert(key_a, 3, hash_a);
+            cache.insert(key_b, 3, hash_b ^ 1);
+            assert_eq!(cache.len(), 2);
+        }
+
+        let mut p = prepare(&app.cfg, &vision_request(&[a, b])).unwrap();
+        let pass = app.gate.enter(&app.engine).await.unwrap();
+        let err = start_mut(&app, &mut p, pass).await.err().expect("cached metadata mismatch");
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.2, "image encoder: cached metadata mismatch");
+        assert_eq!(enc_calls.lock().unwrap().len(), 1, "one extra encoder call");
+        let mut cache = app.image_meta_cache.lock().unwrap();
+        assert_eq!(cache.get(&key_a), None, "key A evicted on mismatch");
+        assert_eq!(cache.get(&key_b), None, "key B evicted on mismatch");
+        assert_eq!(cache.len(), 0);
+        drop(cache);
         eng_handle.abort();
         enc_handle.abort();
         let _ = std::fs::remove_file(&sock);

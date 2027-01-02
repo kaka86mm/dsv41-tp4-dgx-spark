@@ -695,7 +695,7 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// The `data:...;base64,` payload after its first comma, when the URL is an inline data URL.
 fn inline_data_payload(url: &str) -> Option<&str> {
-    if url.len() < 5 || !url.as_bytes()[..5].eq_ignore_ascii_case(b"data:") {
+    if !url.starts_with("data:") {
         return None;
     }
     let comma = url.find(',')?;
@@ -706,33 +706,46 @@ fn inline_data_payload(url: &str) -> Option<&str> {
 }
 
 /// The cache key of a deterministic inline image record; None for remote/mutable URLs.
-/// Field precedence matches the encoder's `fetch()`: a non-empty top-level `url` wins, then
-/// `source` (an object with both `data` and `url` is ambiguous and never cached), then top-level
-/// `data`.
+/// Only one of a non-empty top-level `url`, a non-null `source`, or a non-empty top-level
+/// `data` may be present, and `source` itself must not carry both `data` and `url`.
 pub fn inline_record_key(rec: &Value) -> Option<[u8; 32]> {
-    if let Some(s) = rec.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        return inline_data_payload(s).map(|p| sha256(p.as_bytes()));
+    let top_url = rec.get("url").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let source = rec.get("source").filter(|v| !v.is_null());
+    let top_data = rec.get("data").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let fields = usize::from(top_url.is_some()) + usize::from(source.is_some()) + usize::from(top_data.is_some());
+    if fields != 1 {
+        return None;
     }
-    match rec.get("source") {
-        Some(Value::Object(src)) => {
-            let has_data = src.get("data").is_some_and(|v| !v.is_null());
-            let has_url = src.get("url").is_some_and(|v| !v.is_null());
-            if has_data && has_url {
-                return None;
-            }
-            if let Some(s) = src.get("data").and_then(Value::as_str) {
+    if let Some(url) = top_url {
+        return inline_data_payload(url).map(|p| sha256(p.as_bytes()));
+    }
+    if let Some(src) = source {
+        let Value::Object(src) = src else { return None };
+        let has_data = src.get("data").is_some_and(|v| !v.is_null());
+        let has_url = src.get("url").is_some_and(|v| !v.is_null());
+        if has_data && has_url {
+            return None;
+        }
+        if let Some(v) = src.get("data") {
+            if !v.is_null() {
+                let s = v.as_str()?;
+                if s.is_empty() {
+                    return None;
+                }
                 return Some(sha256(s.as_bytes()));
             }
-            if let Some(s) = src.get("url").and_then(Value::as_str) {
-                return inline_data_payload(s).map(|p| sha256(p.as_bytes()));
+        }
+        if let Some(v) = src.get("url") {
+            if v.is_null() {
+                return None;
             }
-            None
+            let s = v.as_str()?;
+            return inline_data_payload(s).map(|p| sha256(p.as_bytes()));
         }
-        Some(Value::Null) | None => {
-            rec.get("data").and_then(Value::as_str).map(|d| sha256(d.as_bytes()))
-        }
-        Some(_) => None,
+        return None;
     }
+    let data = top_data?;
+    Some(sha256(data.as_bytes()))
 }
 
 /// Bounded LRU of deterministic inline image metadata: key -> (rows, hash).
@@ -1083,7 +1096,7 @@ pub(crate) mod tests {
     #[test]
     fn inline_record_key_only_caches_deterministic_inline_payloads() {
         assert_eq!(inline_record_key(&json!({"url": "data:image/png;base64,QUJD"})), Some(sha256(b"QUJD")));
-        assert_eq!(inline_record_key(&json!({"url": "DATA:image/jpeg;base64,QQ=="})), Some(sha256(b"QQ==")));
+        assert_eq!(inline_record_key(&json!({"url": "DATA:image/jpeg;base64,QQ=="})), None);
         assert_eq!(inline_record_key(&json!({"source": {"data": "aGVsbG8="}})), Some(sha256(b"aGVsbG8=")));
         assert_eq!(inline_record_key(&json!({"data": "cmF3"})), Some(sha256(b"cmF3")));
         assert_eq!(
@@ -1110,6 +1123,43 @@ pub(crate) mod tests {
             Some(sha256(b"QUJD"))
         );
         assert_eq!(inline_record_key(&json!({"url": "", "data": "cmF3"})), Some(sha256(b"cmF3")));
+    }
+
+    #[test]
+    fn inline_record_key_rejects_ambiguous_and_empty_records() {
+        let data_url = "data:image/png;base64,QUJD";
+        let ambiguous = [
+            json!({"url": data_url, "source": {"data": "cmF3"}}),
+            json!({"url": data_url, "data": "cmF3"}),
+            json!({"source": {"data": "cmF3"}, "data": "cmF3"}),
+            json!({"source": {"data": "cmF3", "url": data_url}}),
+        ];
+        for rec in &ambiguous {
+            assert_eq!(inline_record_key(rec), None, "ambiguous record must not be cached: {rec}");
+        }
+        let empty = [
+            json!({"source": {"data": ""}}),
+            json!({"data": ""}),
+            json!({"url": ""}),
+            json!({"url": "", "source": {"data": ""}}),
+        ];
+        for rec in &empty {
+            assert_eq!(inline_record_key(rec), None, "empty record must not be cached: {rec}");
+        }
+        assert_eq!(inline_record_key(&json!({"url": "DATA:image/png;base64,QUJD"})), None);
+        assert_eq!(inline_record_key(&json!({"source": {"url": "DATA:image/png;base64,QUJD"}})), None);
+    }
+
+    #[test]
+    fn image_meta_cache_remove_targets_only_the_given_key() {
+        let mut c = ImageMetaCache::new(4);
+        let (k1, k2) = ([1u8; 32], [2u8; 32]);
+        c.insert(k1, 10, 100);
+        c.insert(k2, 20, 200);
+        c.remove(&k1);
+        assert_eq!(c.get(&k1), None);
+        assert_eq!(c.get(&k2), Some((20, 200)));
+        assert_eq!(c.len(), 1);
     }
 
     #[test]
