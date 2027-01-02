@@ -110,6 +110,18 @@ pub struct PreparedFinish {
     pub special_spans: Option<Vec<(usize, usize)>>,
 }
 
+impl PreparedFinish {
+    fn shrink_to_fit(mut self) -> Self {
+        self.text.shrink_to_fit();
+        self.ids.shrink_to_fit();
+        self.ends.shrink_to_fit();
+        if let Some(sp) = &mut self.special_spans {
+            sp.shrink_to_fit();
+        }
+        self
+    }
+}
+
 pub struct SessionTable {
     sessions: HashMap<u64, Session>,
     img_sessions: HashMap<u64, ImageSession>,
@@ -925,9 +937,10 @@ impl SessionTable {
         if at != text.len() {
             // Lossy raw token-id prompts (e.g. non-UTF-8 completions input): keep the ids only, so
             // text-based matching skips it safely instead of panicking.
-            return PreparedFinish { text: String::new(), ids, ends: Vec::new(), prompt_len: 0, special_spans: None };
+            return PreparedFinish { text: String::new(), ids, ends: Vec::new(), prompt_len: 0, special_spans: None }
+                .shrink_to_fit();
         }
-        PreparedFinish { text, ids, ends, prompt_len: prompt_text.len(), special_spans }
+        PreparedFinish { text, ids, ends, prompt_len: prompt_text.len(), special_spans }.shrink_to_fit()
     }
 
     /// Build a partial prefix finish for a request cancelled mid-prefill: keep the longest
@@ -951,13 +964,16 @@ impl SessionTable {
             full_ends.push(at);
         }
         if prompt_text.is_empty() {
-            return Some(PreparedFinish {
-                text: String::new(),
-                ids: prompt_ids[..k_orig].to_vec(),
-                ends: full_ends,
-                prompt_len: 0,
-                special_spans: None,
-            });
+            return Some(
+                PreparedFinish {
+                    text: String::new(),
+                    ids: prompt_ids[..k_orig].to_vec(),
+                    ends: full_ends,
+                    prompt_len: 0,
+                    special_spans: None,
+                }
+                .shrink_to_fit(),
+            );
         }
         let mut k = k_orig;
         let mut ends = full_ends.clone();
@@ -979,19 +995,25 @@ impl SessionTable {
             ends.truncate(k);
             let text = prompt_text[..byte_end].to_string();
             let special_spans = special_spans.map(|v| v.into_iter().filter(|&(_, e)| e <= byte_end).collect());
-            return Some(PreparedFinish { text, ids: prompt_ids[..k].to_vec(), ends, prompt_len: byte_end, special_spans });
+            return Some(
+                PreparedFinish { text, ids: prompt_ids[..k].to_vec(), ends, prompt_len: byte_end, special_spans }
+                    .shrink_to_fit(),
+            );
         }
         // Lossy raw token-id prompt (e.g. non-UTF-8 bytes in /v1/completions): the decoded bytes
         // never equal `prompt_text` verbatim, but keeping the ids with non-zero `ends` lets
         // `plan_ids` reuse the partial session safely (text-based matching skips it).
         if String::from_utf8_lossy(&tok.decode_bytes(prompt_ids)) == prompt_text {
-            return Some(PreparedFinish {
-                text: String::new(),
-                ids: prompt_ids[..k_orig].to_vec(),
-                ends: full_ends,
-                prompt_len: 0,
-                special_spans: None,
-            });
+            return Some(
+                PreparedFinish {
+                    text: String::new(),
+                    ids: prompt_ids[..k_orig].to_vec(),
+                    ends: full_ends,
+                    prompt_len: 0,
+                    special_spans: None,
+                }
+                .shrink_to_fit(),
+            );
         }
         None
     }
@@ -1211,6 +1233,11 @@ impl SessionTable {
     #[cfg(test)]
     pub(crate) fn test_session(&self, id: u64) -> Option<(String, Vec<u32>, usize, bool)> {
         self.sessions.get(&id).map(|s| (s.text.clone(), s.ids.clone(), s.prompt_len, s.busy))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_image_busy(&self, id: u64) -> Option<bool> {
+        self.img_sessions.get(&id).map(|s| s.busy)
     }
 }
 

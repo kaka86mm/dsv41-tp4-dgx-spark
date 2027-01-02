@@ -11,6 +11,7 @@
 //! the rows are read.
 
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -376,7 +377,7 @@ pub(crate) fn validate_media_url(url: &str, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn too_many_rows(max_rows: usize, total: usize) -> String {
+pub(crate) fn too_many_rows(max_rows: usize, total: usize) -> String {
     // video frames are images by now (video.rs): they count like any other
     format!("at most {max_rows} image tokens per request (--max-image-rows); the images and video frames of this request take {total}")
 }
@@ -413,9 +414,8 @@ fn spans(h: &Value, n_records: usize, max_rows: usize) -> Result<(Vec<u32>, Vec<
     Ok((rows, hashes))
 }
 
-/// The images' rows from the encoder. `max_rows` caps the rows of all the images together: over it the
-/// request is refused (an error that `is_request_error`) before any row is read from the encoder.
-pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: usize) -> Result<Encoded, String> {
+/// Validate every image record up front: the count and every URL before any encoder call.
+pub fn validate_records(records: &[Value]) -> Result<(), String> {
     if records.len() > MAX_IMAGES {
         return Err(format!("at most {MAX_IMAGES} images per request"));
     }
@@ -431,6 +431,13 @@ pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: 
             validate_media_url(s, "image")?;
         }
     }
+    Ok(())
+}
+
+/// The images' rows from the encoder. `max_rows` caps the rows of all the images together: over it the
+/// request is refused (an error that `is_request_error`) before any row is read from the encoder.
+pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: usize) -> Result<Encoded, String> {
+    validate_records(records)?;
     let max_rows = max_rows.min(MAX_TOTAL_IMAGE_ROWS);
     let t0 = Instant::now();
     let fut = async {
@@ -515,6 +522,267 @@ pub fn payload(starts: &[u32], e: Encoded) -> Vec<u8> {
         table[at + 8..at + 16].copy_from_slice(&e.hashes[i].to_le_bytes());
     }
     v
+}
+
+/// The per-image bf16 row slice inside `enc.data` (after the span table).
+pub fn row_slice(enc: &Encoded, idx: usize) -> &[u8] {
+    let base = span_table_len(enc.rows.len());
+    let before: usize = enc.rows[..idx].iter().map(|&r| r as usize).sum();
+    let start = base + before * IMAGE_DIM * 2;
+    let end = start + enc.rows[idx] as usize * IMAGE_DIM * 2;
+    &enc.data[start..end]
+}
+
+/// The SUBMIT's sparse image part: u32 n, n spans, u64 present_lo, u64 present_hi, then the bf16 rows
+/// of only the present images in span order.
+pub fn payload_sparse(starts: &[u32], rows: &[u32], hashes: &[u64], present: &[bool], row_bytes: &[u8]) -> Vec<u8> {
+    assert_eq!(starts.len(), rows.len(), "one span per image");
+    assert_eq!(starts.len(), hashes.len(), "one hash per image");
+    assert_eq!(starts.len(), present.len(), "one present bit per image");
+    assert!(starts.len() <= MAX_IMAGES, "at most {MAX_IMAGES} images");
+    let mut mask_lo = 0u64;
+    let mut mask_hi = 0u64;
+    let mut present_rows = 0usize;
+    for i in 0..starts.len() {
+        if present[i] {
+            if i < 64 {
+                mask_lo |= 1u64 << i;
+            } else {
+                mask_hi |= 1u64 << (i - 64);
+            }
+            present_rows += rows[i] as usize;
+        }
+    }
+    assert_eq!(row_bytes.len(), present_rows * IMAGE_DIM * 2, "row bytes match present spans");
+    let mut v = Vec::with_capacity(4 + 16 * starts.len() + 16 + row_bytes.len());
+    v.extend_from_slice(&(starts.len() as u32).to_le_bytes());
+    for i in 0..starts.len() {
+        v.extend_from_slice(&starts[i].to_le_bytes());
+        v.extend_from_slice(&rows[i].to_le_bytes());
+        v.extend_from_slice(&hashes[i].to_le_bytes());
+    }
+    v.extend_from_slice(&mask_lo.to_le_bytes());
+    v.extend_from_slice(&mask_hi.to_le_bytes());
+    v.extend_from_slice(row_bytes);
+    v
+}
+
+/// The SUBMIT's sparse image part, built directly from the present images' row slices (no
+/// intermediate row buffer copy): u32 n, n spans, u64 present_lo, u64 present_hi, then the bf16
+/// rows of only the present images in span order.
+pub fn payload_sparse_from_slices(
+    starts: &[u32],
+    rows: &[u32],
+    hashes: &[u64],
+    present: &[bool],
+    slices: &[&[u8]],
+) -> Vec<u8> {
+    assert_eq!(starts.len(), rows.len(), "one span per image");
+    assert_eq!(starts.len(), hashes.len(), "one hash per image");
+    assert_eq!(starts.len(), present.len(), "one present bit per image");
+    assert!(starts.len() <= MAX_IMAGES, "at most {MAX_IMAGES} images");
+    let mut mask_lo = 0u64;
+    let mut mask_hi = 0u64;
+    let mut present_rows = 0usize;
+    let mut present_count = 0usize;
+    for i in 0..starts.len() {
+        if present[i] {
+            if i < 64 {
+                mask_lo |= 1u64 << i;
+            } else {
+                mask_hi |= 1u64 << (i - 64);
+            }
+            present_rows += rows[i] as usize;
+            present_count += 1;
+        }
+    }
+    assert_eq!(slices.len(), present_count, "one slice per present image");
+    let mut si = 0usize;
+    for i in 0..starts.len() {
+        if present[i] {
+            assert_eq!(slices[si].len(), rows[i] as usize * IMAGE_DIM * 2, "row slice matches span");
+            si += 1;
+        }
+    }
+    let total_bytes = present_rows * IMAGE_DIM * 2;
+    let mut v = Vec::with_capacity(4 + 16 * starts.len() + 16 + total_bytes);
+    v.extend_from_slice(&(starts.len() as u32).to_le_bytes());
+    for i in 0..starts.len() {
+        v.extend_from_slice(&starts[i].to_le_bytes());
+        v.extend_from_slice(&rows[i].to_le_bytes());
+        v.extend_from_slice(&hashes[i].to_le_bytes());
+    }
+    v.extend_from_slice(&mask_lo.to_le_bytes());
+    v.extend_from_slice(&mask_hi.to_le_bytes());
+    for slice in slices {
+        v.extend_from_slice(slice);
+    }
+    v
+}
+
+/// FIPS 180-4 SHA-256, zero dependencies.
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    fn compress(h: &mut [u32; 8], chunk: &[u8; 64], k: &[u32; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
+        compress(&mut h, chunk.try_into().unwrap(), &K);
+    }
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_len = if rem.len() < 56 { 64 } else { 128 };
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, tail[..64].try_into().unwrap(), &K);
+    if tail_len == 128 {
+        compress(&mut h, tail[64..128].try_into().unwrap(), &K);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+/// The `data:...;base64,` payload after its first comma, when the URL is an inline data URL.
+fn inline_data_payload(url: &str) -> Option<&str> {
+    if url.len() < 5 || !url.as_bytes()[..5].eq_ignore_ascii_case(b"data:") {
+        return None;
+    }
+    let comma = url.find(',')?;
+    if !url[..comma].to_ascii_lowercase().contains(";base64") {
+        return None;
+    }
+    Some(&url[comma + 1..])
+}
+
+/// The cache key of a deterministic inline image record; None for remote/mutable URLs.
+/// Field precedence matches the encoder's `fetch()`: a non-empty top-level `url` wins, then
+/// `source` (an object with both `data` and `url` is ambiguous and never cached), then top-level
+/// `data`.
+pub fn inline_record_key(rec: &Value) -> Option<[u8; 32]> {
+    if let Some(s) = rec.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return inline_data_payload(s).map(|p| sha256(p.as_bytes()));
+    }
+    match rec.get("source") {
+        Some(Value::Object(src)) => {
+            let has_data = src.get("data").is_some_and(|v| !v.is_null());
+            let has_url = src.get("url").is_some_and(|v| !v.is_null());
+            if has_data && has_url {
+                return None;
+            }
+            if let Some(s) = src.get("data").and_then(Value::as_str) {
+                return Some(sha256(s.as_bytes()));
+            }
+            if let Some(s) = src.get("url").and_then(Value::as_str) {
+                return inline_data_payload(s).map(|p| sha256(p.as_bytes()));
+            }
+            None
+        }
+        Some(Value::Null) | None => {
+            rec.get("data").and_then(Value::as_str).map(|d| sha256(d.as_bytes()))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Bounded LRU of deterministic inline image metadata: key -> (rows, hash).
+pub struct ImageMetaCache {
+    map: HashMap<[u8; 32], (u32, u64, u64)>,
+    cap: usize,
+    clock: u64,
+}
+
+impl ImageMetaCache {
+    pub fn new(cap: usize) -> Self {
+        ImageMetaCache { map: HashMap::new(), cap, clock: 0 }
+    }
+
+    pub fn get(&mut self, key: &[u8; 32]) -> Option<(u32, u64)> {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        if let Some((rows, hash, used)) = self.map.get_mut(key) {
+            *used = now;
+            Some((*rows, *hash))
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: [u8; 32], rows: u32, hash: u64) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        if let Some(v) = self.map.get_mut(&key) {
+            *v = (rows, hash, now);
+            return;
+        }
+        if self.cap == 0 {
+            return;
+        }
+        if self.map.len() >= self.cap {
+            if let Some(victim) = self.map.iter().min_by_key(|(k, v)| (v.2, **k)).map(|(k, _)| *k) {
+                self.map.remove(&victim);
+            }
+        }
+        self.map.insert(key, (rows, hash, now));
+    }
+
+    pub fn remove(&mut self, key: &[u8; 32]) {
+        self.map.remove(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
 }
 
 /// The encoder's request, serialised from the image records in place.
@@ -796,5 +1064,128 @@ pub(crate) mod tests {
         let rec = vec![json!({"url": "http://127.0.0.1:1/secret.png"})];
         let err = encode("127.0.0.1:1", &rec, T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert!(is_request_error(&err), "must fail as 400 request error before TCP connect: {err}");
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn sha256_nist_vectors() {
+        assert_eq!(hex(&sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(hex(&sha256(&vec![b'a'; 55])), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
+        assert_eq!(hex(&sha256(&vec![b'a'; 56])), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
+        assert_eq!(hex(&sha256(&vec![b'a'; 64])), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+        assert_eq!(hex(&sha256(&vec![b'a'; 1000])), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+    }
+
+    #[test]
+    fn inline_record_key_only_caches_deterministic_inline_payloads() {
+        assert_eq!(inline_record_key(&json!({"url": "data:image/png;base64,QUJD"})), Some(sha256(b"QUJD")));
+        assert_eq!(inline_record_key(&json!({"url": "DATA:image/jpeg;base64,QQ=="})), Some(sha256(b"QQ==")));
+        assert_eq!(inline_record_key(&json!({"source": {"data": "aGVsbG8="}})), Some(sha256(b"aGVsbG8=")));
+        assert_eq!(inline_record_key(&json!({"data": "cmF3"})), Some(sha256(b"cmF3")));
+        assert_eq!(
+            inline_record_key(&json!({"source": {"url": "data:image/png;base64,QUJD"}})),
+            Some(sha256(b"QUJD"))
+        );
+        assert_eq!(inline_record_key(&json!({"url": "http://example.com/a.png"})), None);
+        assert_eq!(inline_record_key(&json!({"url": "https://example.com/a.png"})), None);
+        assert_eq!(inline_record_key(&json!({"source": {"url": "https://example.com/a.png", "data": "cmF3"}})), None);
+        assert_eq!(inline_record_key(&json!({"url": "data:image/png,notbase64"})), None);
+    }
+
+    #[test]
+    fn inline_record_key_source_precedence_matches_fetch() {
+        assert_eq!(
+            inline_record_key(&json!({"source": {"data": "cmF3", "url": "data:image/png;base64,QUJD"}})),
+            None,
+            "both data and url in source is ambiguous"
+        );
+        assert_eq!(inline_record_key(&json!({"source": null, "data": "cmF3"})), Some(sha256(b"cmF3")));
+        assert_eq!(inline_record_key(&json!({"source": {"data": "aGVsbG8="}})), Some(sha256(b"aGVsbG8=")));
+        assert_eq!(
+            inline_record_key(&json!({"source": {"url": "data:image/png;base64,QUJD"}})),
+            Some(sha256(b"QUJD"))
+        );
+        assert_eq!(inline_record_key(&json!({"url": "", "data": "cmF3"})), Some(sha256(b"cmF3")));
+    }
+
+    #[test]
+    fn image_meta_cache_lru_eviction() {
+        let mut c = ImageMetaCache::new(2);
+        let (k1, k2, k3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        assert_eq!(c.get(&k1), None);
+        c.insert(k1, 10, 100);
+        c.insert(k2, 20, 200);
+        assert_eq!(c.get(&k1), Some((10, 100))); // k1 is most recently used; k2 is LRU
+        c.insert(k3, 30, 300);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.get(&k2), None, "LRU entry evicted");
+        assert_eq!(c.get(&k1), Some((10, 100)));
+        assert_eq!(c.get(&k3), Some((30, 300)));
+        c.insert(k1, 11, 101);
+        assert_eq!(c.get(&k1), Some((11, 101)));
+        assert_eq!(c.len(), 2);
+        let mut z = ImageMetaCache::new(0);
+        z.insert(k1, 1, 2);
+        assert_eq!((z.len(), z.get(&k1)), (0, None));
+    }
+
+    #[test]
+    fn payload_sparse_exact_binary_layout() {
+        let starts = [5u32, 20, 40];
+        let rows = [3u32, 4, 5];
+        let hashes = [7u64, 8, 9];
+        // 0 present
+        let p = payload_sparse(&starts, &rows, &hashes, &[false, false, false], &[]);
+        assert_eq!(p.len(), 4 + 16 * 3 + 16);
+        assert_eq!(u32::from_le_bytes(p[0..4].try_into().unwrap()), 3);
+        for (i, ((&s, r), h)) in starts.iter().zip(rows).zip(hashes).enumerate() {
+            let at = 4 + 16 * i;
+            assert_eq!(u32::from_le_bytes(p[at..at + 4].try_into().unwrap()), s);
+            assert_eq!(u32::from_le_bytes(p[at + 4..at + 8].try_into().unwrap()), r);
+            assert_eq!(u64::from_le_bytes(p[at + 8..at + 16].try_into().unwrap()), h);
+        }
+        assert_eq!(u64::from_le_bytes(p[52..60].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(p[60..68].try_into().unwrap()), 0);
+        // partial present: images 0 and 2
+        let present = [true, false, true];
+        let rb: Vec<u8> = (0..(3 + 5) * IMAGE_DIM * 2).map(|i| (i % 251) as u8).collect();
+        let p = payload_sparse(&starts, &rows, &hashes, &present, &rb);
+        let at = 4 + 16 * 3;
+        assert_eq!(u64::from_le_bytes(p[at..at + 8].try_into().unwrap()), 0b101);
+        assert_eq!(u64::from_le_bytes(p[at + 8..at + 16].try_into().unwrap()), 0);
+        assert_eq!(&p[at + 16..], &rb[..]);
+        // all present
+        let rb: Vec<u8> = vec![9u8; 12 * IMAGE_DIM * 2];
+        let p = payload_sparse(&starts, &rows, &hashes, &[true, true, true], &rb);
+        assert_eq!(u64::from_le_bytes(p[at..at + 8].try_into().unwrap()), 0b111);
+        assert_eq!(&p[at + 16..], &rb[..]);
+        // bit 64 lives in mask_hi
+        let starts65 = vec![1u32; 65];
+        let rows65 = vec![3u32; 65];
+        let hashes65 = vec![0u64; 65];
+        let mut present65 = vec![false; 65];
+        present65[64] = true;
+        let rb = vec![1u8; 3 * IMAGE_DIM * 2];
+        let p = payload_sparse(&starts65, &rows65, &hashes65, &present65, &rb);
+        let at = 4 + 16 * 65;
+        assert_eq!(u64::from_le_bytes(p[at..at + 8].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(p[at + 8..at + 16].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn row_slice_matches_prefix_sums() {
+        let rows = vec![3u32, 4, 5];
+        let total: usize = rows.iter().sum::<u32>() as usize;
+        let mut data = vec![0u8; 4 + 16 * 3 + total * IMAGE_DIM * 2];
+        data[4 + 16 * 3..].iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8);
+        let enc = Encoded { rows: rows.clone(), hashes: vec![1, 2, 3], data, ms: 0.0 };
+        assert_eq!(row_slice(&enc, 0).len(), 3 * IMAGE_DIM * 2);
+        assert_eq!(row_slice(&enc, 1).len(), 4 * IMAGE_DIM * 2);
+        assert_eq!(row_slice(&enc, 2).len(), 5 * IMAGE_DIM * 2);
+        assert_eq!(row_slice(&enc, 1)[0], ((3 * IMAGE_DIM * 2) % 251) as u8);
     }
 }

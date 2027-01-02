@@ -7,6 +7,7 @@ and for the ViT, so only the request handling runs: how many rows a request may 
 encoding stops, and what the reply says.
 """
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -22,7 +23,7 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def load_encoder(max_rows=100):
+def load_encoder(max_rows=100, cache_mib=64):
     """vision_encoder imported against a stand-in checkpoint directory, with --max-rows MAX_ROWS."""
     model = tempfile.mkdtemp(prefix="vision-test-model-")
     os.makedirs(os.path.join(model, "inference"))
@@ -41,7 +42,10 @@ def load_encoder(max_rows=100):
     saved = {k: sys.modules.get(k) for k in ("image_processor", "vision", "vision_encoder")}
     sys.modules.update({"image_processor": ip, "vision": vision})
     sys.modules.pop("vision_encoder", None)
-    argv, sys.argv = sys.argv, ["vision_encoder.py", "--model", model, "--max-rows", str(max_rows)]
+    argv_list = ["vision_encoder.py", "--model", model, "--max-rows", str(max_rows)]
+    if cache_mib is not None:
+        argv_list += ["--cache-mib", str(cache_mib)]
+    argv, sys.argv = sys.argv, argv_list
     sys.path.insert(0, HERE)
     try:
         import vision_encoder as enc
@@ -70,14 +74,18 @@ def load_encoder(max_rows=100):
     return enc
 
 
+def payload_image(data):
+    return {"url": "data:image/png;base64," + base64.b64encode(data).decode()}
+
+
 def image(rows):
-    return {"url": "data:image/png;base64," + base64.b64encode(str(rows).encode()).decode()}
+    return payload_image(str(rows).encode())
 
 
 class RowLimitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.enc = load_encoder(max_rows=100)
+        cls.enc = load_encoder(max_rows=100, cache_mib=0)
 
     def setUp(self):
         self.enc.calls.clear()
@@ -99,7 +107,7 @@ class RowLimitTests(unittest.TestCase):
         self.assertEqual(self.enc.calls, [b"30"] * 3, "the image that crosses the cap is refused before the ViT runs on it")
 
     def test_41_full_size_images_cost_40_encodes(self):
-        enc = load_encoder(max_rows=40000)
+        enc = load_encoder(max_rows=40000, cache_mib=0)
         with self.assertRaises(enc.TooManyRows) as e:
             enc.handle({"images": [image(994)] * 41})
         self.assertEqual(str(e.exception), "at most 40000 image tokens per request; the first 41 of 41 images already take 40754")
@@ -140,6 +148,87 @@ class RowLimitTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self.enc = load_encoder(max_rows=100)
+
+    def test_cache_hit_skips_measure_and_encode(self):
+        enc = self.enc
+        out, data = enc.handle({"images": [image(30), image(30)]})
+        self.assertEqual((len(enc.measured), len(enc.calls)), (1, 1))
+        self.assertEqual(out[0]["rows"], out[1]["rows"])
+        self.assertEqual(out[0]["hash"], out[1]["hash"])
+        self.assertTrue(out[1].get("cached"))
+        n = 30 * 8 * 2
+        self.assertEqual(data[:n], data[n:2 * n], "cache hit returns the exact same blob bytes")
+        self.assertEqual(enc._cache_stats()["hits"], 1)
+
+    def test_cache_hit_enforces_max_rows(self):
+        enc = self.enc
+        enc.handle({"images": [image(60)]})
+        enc.measured.clear()
+        enc.calls.clear()
+        with self.assertRaises(enc.TooManyRows) as e:
+            enc.handle({"images": [image(60), image(60)], "max_rows": 100})
+        self.assertEqual(str(e.exception), "at most 100 image tokens per request; the first 2 of 2 images already take 120")
+        self.assertEqual(enc.measured, [])
+        self.assertEqual(enc.calls, [])
+
+    def test_cache_lru_eviction_and_zero_disable(self):
+        enc = self.enc
+        blob_bytes = 10 * 8 * 2  # the encode stand-in returns 8 bf16 columns
+        enc._cache_max_bytes = 2 * blob_bytes
+        a_img, b_img, c_img = payload_image(b"10"), payload_image(b"010"), payload_image(b"0010")
+        enc.handle({"images": [a_img]})
+        enc.handle({"images": [b_img]})
+        enc.measured.clear()
+        enc.calls.clear()
+        out, _ = enc.handle({"images": [a_img]})
+        self.assertTrue(out[0].get("cached"))
+        self.assertEqual((len(enc.measured), len(enc.calls)), (0, 0))
+        enc.handle({"images": [c_img]})
+        da, db, dc = (hashlib.sha256(p).digest() for p in (b"10", b"010", b"0010"))
+        self.assertIn(da, enc._cache)
+        self.assertNotIn(db, enc._cache)
+        self.assertIn(dc, enc._cache)
+        self.assertEqual(enc._cache_bytes, 2 * blob_bytes)
+        # cache_mib=0 disables caching entirely
+        enc0 = load_encoder(max_rows=100, cache_mib=0)
+        out0, _ = enc0.handle({"images": [image(30), image(30)]})
+        self.assertEqual((len(enc0.measured), len(enc0.calls)), (2, 2))
+        self.assertEqual(len(enc0._cache), 0)
+        self.assertEqual(enc0._cache_bytes, 0)
+        self.assertFalse(out0[1].get("cached", False))
+
+    def test_env_negative_cache_mib_clamps_to_zero_and_disables(self):
+        old = os.environ.get("VISION_CACHE_MIB")
+        os.environ["VISION_CACHE_MIB"] = "-1"
+        try:
+            enc = load_encoder(max_rows=100, cache_mib=None)
+        finally:
+            if old is None:
+                os.environ.pop("VISION_CACHE_MIB", None)
+            else:
+                os.environ["VISION_CACHE_MIB"] = old
+        self.assertEqual(enc.a.cache_mib, 0)
+        self.assertEqual(enc._cache_max_bytes, 0)
+        out, _ = enc.handle({"images": [image(30), image(30)]})
+        self.assertEqual((len(enc.measured), len(enc.calls)), (2, 2))
+        self.assertEqual(len(enc._cache), 0)
+        self.assertFalse(out[1].get("cached", False))
+        self.assertEqual(enc._cache_stats()["misses"], 0)
+        self.assertEqual(enc._cache_stats()["hits"], 0)
+
+    def test_cache_distinct_bytes_not_aliased(self):
+        enc = self.enc
+        out, data = enc.handle({"images": [image(30), image(31)]})
+        self.assertEqual([i["rows"] for i in out], [30, 31])
+        self.assertEqual((len(enc.measured), len(enc.calls)), (2, 2))
+        self.assertFalse(out[0].get("cached", False))
+        self.assertFalse(out[1].get("cached", False))
+        self.assertEqual(len(data), (30 + 31) * 8 * 2)
 
 
 if __name__ == "__main__":

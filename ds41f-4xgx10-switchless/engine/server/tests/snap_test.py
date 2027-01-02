@@ -25,7 +25,11 @@ from serve_test import Engine, compare, load_npy_i32, same, show  # noqa: E402
 
 
 def keep_snap(s, E, every=1024):
-    """serve.cpp's keep_snap."""
+    """serve.cpp's keep_snap (DSGB10_SNAP_ANCHORS defaults to 1, keeping 8/16/32 * every)."""
+    e = os.environ.get('DSGB10_SNAP_ANCHORS')
+    anchors = e is None or not e.strip() or int(e) != 0
+    if anchors and every > 0 and s in (8 * every, 16 * every, 32 * every):
+        return True
     d, dense = E - s, 8 * every
     if d < dense:
         return True

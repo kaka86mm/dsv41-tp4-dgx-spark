@@ -50,6 +50,12 @@ enum SubmitFlags : uint32_t {
   kFlagLoop = 64,
   // GLP spec v3 (model/glp.h): steer this request through the file loaded with --glp-file.
   kFlagGlp = 128,
+  // Sparse vision (valid only together with kFlagImages): after prompt[] and the optional prediction[], the
+  // image payload is: u32 n_images (1..=100), ImageSpan spans[n_images] (16 bytes LE each: start, rows, hash),
+  // u64 present_lo, u64 present_hi (16 bytes LE bitmask; bit i is (present_lo >> i) & 1 for i < 64 and
+  // (present_hi >> (i - 64)) & 1 for 64 <= i < 100; all bits >= n_images must be 0), then bf16
+  // rows[sum(spans[i].rows for present bit i)][5120] in span order (may be 0 bytes when all bits are 0).
+  kFlagImagesSparse = 256,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -121,6 +127,7 @@ enum DoneReason : uint32_t {
   kCancelled = 2,  // CANCEL
   kContext = 3,    // context window full
   kError = 4,      // rejected or failed; error text follows
+  kNeedImages = 5, // sparse image submit omitted rows needed past engine restart point q; pre-existing session state untouched
 };
 
 struct DoneHeader {

@@ -93,6 +93,7 @@ namespace {
 
 // Image rows plus room for a 1M-token prompt and framing; matches frontend/src/protocol.rs.
 constexpr uint32_t kMaxFrame = fe::kMaxImages * fe::kMaxImageRows * fe::kImageDim * 2u + (8u << 20);
+static_assert(fe::kMaxImages <= 128);
 constexpr int kIoCpu = 12;
 
 std::atomic<bool> g_stop{false};
@@ -280,6 +281,7 @@ struct Request {
   double t_recv = 0;
   // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum rows][kImageDim]; empty for text
   std::vector<fe::ImageSpan> spans;
+  std::vector<uint8_t> span_present;  // sparse vision: 1 where spans[i]'s rows follow img; all-1 for dense
   std::vector<uint16_t> img;
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
 };
@@ -452,6 +454,7 @@ class Io {
       std::memcpy(&r.h, p.data(), sizeof r.h);
       const size_t npred = (r.h.flags & fe::kFlagPrediction) ? r.h.reserved : 0;  // copy drafts: the prediction
       const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
+      if ((r.h.flags & fe::kFlagImagesSparse) && !(r.h.flags & fe::kFlagImages)) return false;
       if (!(r.h.flags & fe::kFlagImages) ? p.size() != base : p.size() < base + 4) return false;
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
@@ -464,21 +467,52 @@ class Io {
         for (int32_t& t : r.pred)
           if (t < 0 || t >= model::kVocab) t = -1;  // never a draft
       }
-      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows
+      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows (or sparse presence mask + present rows)
         uint32_t ni = 0;
         std::memcpy(&ni, p.data() + base, 4);
         if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
         r.spans.resize(ni);
         std::memcpy(r.spans.data(), p.data() + base + 4, ni * sizeof(fe::ImageSpan));
-        size_t rows = 0;
-        for (const auto& s : r.spans) {
+        for (const auto& s : r.spans)
           if (s.rows < 3 || s.rows > fe::kMaxImageRows) return false;
-          rows += s.rows;
+        size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
+        size_t rows = 0;
+        if (r.h.flags & fe::kFlagImagesSparse) {
+          if (p.size() < off + 16) return false;
+          uint64_t mask_lo = 0, mask_hi = 0;
+          std::memcpy(&mask_lo, p.data() + off, 8);
+          std::memcpy(&mask_hi, p.data() + off + 8, 8);
+          // No stray bit >= ni: every omitted/unused bit must be 0 (shifts stay < 64; kMaxImages <= 128).
+          if (ni < 64) {
+            if ((mask_lo >> ni) != 0 || mask_hi != 0) return false;
+          } else if (ni == 64) {
+            if (mask_hi != 0) return false;
+          } else if (ni < 128) {
+            if ((mask_hi >> (ni - 64)) != 0) return false;
+          } else {
+            return false;
+          }
+          r.span_present.resize(ni);
+          for (uint32_t i = 0; i < ni; ++i) {
+            const bool bit = i < 64 ? ((mask_lo >> i) & 1) != 0 : ((mask_hi >> (i - 64)) & 1) != 0;
+            r.span_present[i] = bit ? 1 : 0;
+            if (bit) rows += r.spans[i].rows;
+          }
+          off += 16;
+          if (rows > (SIZE_MAX - off) / (fe::kImageDim * 2)) return false;
+          if (p.size() != off + rows * fe::kImageDim * 2) return false;
+          if (rows > 0) {
+            r.img.resize(rows * fe::kImageDim);
+            std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+          }
+        } else {
+          r.span_present.assign(ni, 1);
+          for (const auto& s : r.spans) rows += s.rows;
+          if (rows > (SIZE_MAX - off) / (fe::kImageDim * 2)) return false;
+          if (p.size() != off + rows * fe::kImageDim * 2) return false;
+          r.img.resize(rows * fe::kImageDim);
+          std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
         }
-        const size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
-        if (p.size() != off + rows * fe::kImageDim * 2) return false;
-        r.img.resize(rows * fe::kImageDim);
-        std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
       }
       r.conn = c;
       r.t_recv = now_s();
@@ -756,12 +790,46 @@ constexpr int kNever = 1 << 30;       // Session::dec_lo of rings that are valid
 // the end re-prefills at most d / 3 positions from the snapshot below it (at most a third of what the
 // client dropped), and a session holds O(log E) snapshots (28 at 250k positions, not 245). As E grows
 // the multiples coarsen, so a snapshot dropped once is never wanted again.
-bool keep_snap(int s, int E, int every) {
+static bool snap_anchors_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("DSGB10_SNAP_ANCHORS");
+    return !e || !*e || std::atoi(e) != 0;
+  }();
+  return on;
+}
+
+static bool keep_snap_impl(int s, int E, int every, bool anchors) {
+  if (anchors && every > 0 &&
+      (int64_t(s) == 8ll * every || int64_t(s) == 16ll * every || int64_t(s) == 32ll * every))
+    return true;
   const int64_t d = (int64_t)E - s, dense = 8ll * every;
   if (d < dense) return true;
   int64_t g = 2ll * every;
   for (int64_t lim = 2 * dense; d >= lim; lim *= 2) g *= 2;
   return s % g == 0;
+}
+
+bool keep_snap(int s, int E, int every) { return keep_snap_impl(s, E, every, snap_anchors_on()); }
+
+// Wave 11E: collision-free vision prefix guard — clamp common prefix before any differing image span
+// (start/rows/hash), and never reuse text inside an image span.
+int clamp_image_prefix(int p, const std::vector<fe::ImageSpan>& a, const std::vector<fe::ImageSpan>& b) {
+  if (!a.empty() || !b.empty()) {
+    const size_t ncmp = std::max(a.size(), b.size());
+    for (size_t k = 0; k < ncmp; ++k) {
+      const bool ha = k < a.size(), hb = k < b.size();
+      if (ha && hb && a[k].start == b[k].start && a[k].rows == b[k].rows && a[k].hash == b[k].hash)
+        continue;
+      int cut = p;
+      if (ha) cut = std::min(cut, (int)a[k].start);
+      if (hb) cut = std::min(cut, (int)b[k].start);
+      p = std::max(0, cut);
+      break;
+    }
+    for (const fe::ImageSpan& sp : b)
+      if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
+  }
+  return p;
 }
 
 enum { kCold, kLive, kEnd, kSnap };
@@ -1504,23 +1572,7 @@ class Server {
       const uint32_t h_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
       const bool reuse_src = (x->mode_flags == h_mode);  // engine-side mode isolation
       int p = reuse_src ? std::min(lcp(x->hist, prompt), std::max(0, n - 1)) : 0;
-      // Wave 11E: collision-free vision prefix guard — clamp common prefix before any differing image span
-      if (reuse_src && (!x->img_spans.empty() || !spans.empty())) {
-        const size_t ncmp = std::max(x->img_spans.size(), spans.size());
-        for (size_t k = 0; k < ncmp; ++k) {
-          const bool ha = k < x->img_spans.size(), hb = k < spans.size();
-          if (ha && hb && x->img_spans[k].start == spans[k].start &&
-              x->img_spans[k].rows == spans[k].rows && x->img_spans[k].hash == spans[k].hash)
-            continue;
-          int cut = p;
-          if (ha) cut = std::min(cut, (int)x->img_spans[k].start);
-          if (hb) cut = std::min(cut, (int)spans[k].start);
-          p = std::max(0, cut);
-          break;
-        }
-        for (const fe::ImageSpan& sp : spans)
-          if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
-      }
+      if (reuse_src) p = clamp_image_prefix(p, x->img_spans, spans);
       const Plan pre_pl = reuse_src ? choose(*x, false, p, n, /*allow_disk=*/true, resume) : Plan{};
       if (pre_pl.how == kCold) {
         if (!allow_drop) return false;  // leave go() to validate and drop cleanly
@@ -1539,6 +1591,7 @@ class Server {
         if (drop_at < si.saved || si.end_pos > drop_at) upto = drop_at;
       }
     }
+    if (!allow_drop) upto = 0;  // never trim/drop state before sparse kNeedImages is ruled out
     const double t0 = now_s();
     state({{kStUnspill, x->h, upto, 0}});
     m_.drain();
@@ -1822,8 +1875,7 @@ class Server {
           const uint32_t h_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
           bool warm_ok = false;
           if (bp_warm && ex->mode_flags == h_mode && n <= kBatchWarmMaxCtx && !m_.state_info(ex->h).on_disk) {
-            int p = std::min(lcp(ex->hist, rq.prompt), n - 1);
-            if (!ex->img_spans.empty()) p = std::min(p, (int)ex->img_spans[0].start);  // vision: no text reuse inside an image span
+            int p = clamp_image_prefix(std::min(lcp(ex->hist, rq.prompt), n - 1), ex->img_spans, rq.spans);
             const Plan epl = choose(*ex, src_live, p, n);
             const int new_len = n - epl.q;
             const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
@@ -1857,24 +1909,7 @@ class Server {
             if (src->mode_flags != h_mode) {
               src = nullptr;  // different mode: force a cold start, never reuse its KV/snapshots
             } else {
-              int p = std::min(lcp(src->hist, rq.prompt), n - 1);
-              // Wave 11E: collision-free vision prefix guard: clamp common prefix before any differing image span
-              if (!src->img_spans.empty() || !rq.spans.empty()) {
-                const size_t ncmp = std::max(src->img_spans.size(), rq.spans.size());
-                for (size_t k = 0; k < ncmp; ++k) {
-                  const bool ha = k < src->img_spans.size(), hb = k < rq.spans.size();
-                  if (ha && hb && src->img_spans[k].start == rq.spans[k].start &&
-                      src->img_spans[k].rows == rq.spans[k].rows && src->img_spans[k].hash == rq.spans[k].hash)
-                    continue;
-                  int cut = p;
-                  if (ha) cut = std::min(cut, (int)src->img_spans[k].start);
-                  if (hb) cut = std::min(cut, (int)rq.spans[k].start);
-                  p = std::max(0, cut);
-                  break;
-                }
-                for (const fe::ImageSpan& sp : rq.spans)
-                  if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
-              }
+              int p = clamp_image_prefix(std::min(lcp(src->hist, rq.prompt), n - 1), src->img_spans, rq.spans);
               const Plan fpl = choose(*src, false, p, n, /*allow_disk=*/true);
               if (fpl.how != kCold) {
                 if (m_.state_info(src->h).on_disk) {
@@ -2315,9 +2350,101 @@ class Server {
     return true;
   }
 
+  // Tier 2B: admit up to 2 ready warm requests whose cumulative new tokens fit max_new_tok, for ANY
+  // context length (up to 1M) strictly from in-RAM sessions (no disk unspill, no image injection).
+  bool try_admit_short_warm(int max_new_tok, uint64_t pin_sid) {
+    forget_evicted();
+    if (max_new_tok <= 0) return false;
+    static constexpr int kMaxAdmit = 2;
+    const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
+    const size_t scan_lim = std::min<size_t>(ready_.size(), (size_t)cap_n * 2);
+    int rem_budget = max_new_tok, admitted_count = 0;
+    std::deque<Request> skipped;
+    std::unordered_set<uint64_t> blocked_sid;
+    bool bw = big_waiting();  // snapshot across pops (protects big slots even after a big request moves to skipped)
+    size_t scanned = 0;
+    while (!ready_.empty() && admitted_count < kMaxAdmit && scanned < scan_lim) {
+      forget_evicted();
+      bw = bw || big_waiting();
+      Request rq = std::move(ready_.front());
+      ready_.pop_front();
+      ++scanned;
+      const fe::SubmitHeader& h = rq.h;
+      const int n = (int)rq.prompt.size();
+      bool ok = n >= 1 && n < o_.max_ctx && h.session_id != 0 && h.max_new_tokens >= 1 &&
+                h.max_new_tokens <= (uint32_t)INT32_MAX && rq.stop.size() <= (size_t)kMaxStop &&
+                !(h.flags & fe::kFlagLoop) && !Io::cancelled(rq) && std::isfinite(h.temperature) &&
+                h.temperature >= 0.f && std::isfinite(h.top_p) && h.top_p > 0.f && h.top_p <= 1.f &&
+                !((h.flags & fe::kFlagGlp) && !m_.glp_loaded()) && !flying_.count(h.session_id) &&
+                h.session_id != pin_sid && h.base_session_id != pin_sid &&
+                !blocked_sid.count(h.session_id) && !(h.base_session_id && blocked_sid.count(h.base_session_id));
+      Session* ex = ok ? find(h.session_id) : nullptr;
+      Session* src = ok ? (ex ? ex : (h.base_session_id ? find(h.base_session_id) : nullptr)) : nullptr;
+      const uint32_t h_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
+      if (ok && (!src || src->mode_flags != h_mode || m_.state_info(src->h).on_disk)) ok = false;
+      if (ok && !ex && src->slot >= 0) ok = false;  // never persist a live base inside a yield
+      if (ok && !rq.spans.empty()) {  // vision: spans valid and fully at/before restart point q (no new images)
+        size_t end = 0;
+        for (const fe::ImageSpan& sp : rq.spans) {
+          if (sp.rows < 3 || sp.rows > fe::kMaxImageRows || sp.start < end ||
+              (size_t)sp.start + sp.rows >= (size_t)n) {
+            ok = false;
+            break;
+          }
+          for (uint32_t k = 0; k < sp.rows; ++k)
+            if ((uint32_t)rq.prompt[sp.start + k] != fe::kImageTokenId) {
+              ok = false;
+              break;
+            }
+          if (!ok) break;
+          end = (size_t)sp.start + sp.rows;
+        }
+      }
+      Plan pl{};
+      if (ok) {
+        const int p = clamp_image_prefix(std::min(lcp(src->hist, rq.prompt), n - 1), src->img_spans, rq.spans);
+        const int need = admit_need(rq);
+        const int promo_big = promoted_waiting_count();
+        const int avail_big = avail_big_for_new();
+        if (src->slot >= 0 && is_big_slot(src->slot) && promo_big > 0 && avail_big <= 0) {
+          ok = false;
+        } else if (needs_big_slot(need) && avail_big <= 0) {
+          ok = false;
+        } else {
+          const bool src_live = src->slot >= 0 && fits(src->slot, need) &&
+                                (src == ex || !flying_.count(h.base_session_id)) &&
+                                !(is_big_slot(src->slot) && promo_big > 0 && avail_big <= 0);
+          if (!src_live && pick_slot({pin_sid}, need, bw) < 0) ok = false;
+          if (ok) {
+            pl = choose(*src, src_live, p, n, /*allow_disk=*/false, /*resume=*/false);
+            if (pl.how == kCold || pl.q <= 0 || n - pl.q < 1 || n - pl.q > rem_budget) ok = false;
+          }
+        }
+      }
+      if (ok && !rq.spans.empty()) {
+        for (const fe::ImageSpan& sp : rq.spans)
+          if ((int)(sp.start + sp.rows) > pl.q) {
+            ok = false;
+            break;
+          }
+      }
+      if (!ok) {
+        blocked_sid.insert(h.session_id);
+        skipped.push_back(std::move(rq));
+        continue;
+      }
+      const int new_len = n - pl.q;
+      if (start_one_no_yield(std::move(rq), pin_sid, bw)) {
+        ++admitted_count;
+        rem_budget -= new_len;
+      }
+    }
+    for (auto it = skipped.rbegin(); it != skipped.rend(); ++it) ready_.push_front(std::move(*it));
+    return admitted_count > 0;
+  }
+
   // A request checked, then its flight's first run.
-  void start(Request&& rq) {
-    Flight f;
+  bool prepare_flight(Request&& rq, Flight& f) {
     f.rq = std::move(rq);
     const fe::SubmitHeader& h = f.rq.h;
     f.t_start = now_s();
@@ -2344,7 +2471,8 @@ class Server {
     }
     if (!err.empty() || Io::cancelled(f.rq)) {
       done(f.rq, err.empty() ? fe::kCancelled : fe::kError, 0, 0, f.t_start, 0, err);
-      return Io::forget(f.rq);
+      Io::forget(f.rq);
+      return false;
     }
     f.sp.temperature = h.temperature;
     f.sp.top_p = h.top_p;
@@ -2362,11 +2490,28 @@ class Server {
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
     }
     f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
-    flying_.insert(h.session_id);
+    return true;
+  }
+
+  void start(Request&& rq) {
+    Flight f;
+    if (!prepare_flight(std::move(rq), f)) return;
+    flying_.insert(f.rq.h.session_id);
     if (go(f, false)) {  // it decodes in the next run, first
       f.t_paused = now_s();
       rot_.push_front(std::move(f));
     }
+  }
+
+  bool start_one_no_yield(Request&& rq, uint64_t pin_sid, bool extra_bw = false) {
+    Flight f;
+    if (!prepare_flight(std::move(rq), f)) return false;
+    flying_.insert(f.rq.h.session_id);
+    if (go(f, false, {pin_sid}, /*allow_yield=*/false, extra_bw)) {
+      f.t_paused = now_s();
+      rot_.push_front(std::move(f));
+    }
+    return true;
   }
 
   // Flight f's prompt run in a slot: the request's first (resume false), or the resume of a request whose
@@ -2375,7 +2520,8 @@ class Server {
   // not take). Either way it sends a token, the flight's next to feed, and leaves its session live in the
   // slot; false when that token (or a cancel) ended the request. The sampler's noise is a function of the
   // seed and the position, so a request run in pieces samples what a single run would.
-  bool go(Flight& f, bool resume, const std::set<uint64_t>& keep = {}) {
+  bool go(Flight& f, bool resume, const std::set<uint64_t>& keep = {}, bool allow_yield = true,
+          bool extra_bw = false) {
     const fe::SubmitHeader& h = f.rq.h;
     const double t0 = now_s();
     std::vector<int32_t> cont;
@@ -2392,7 +2538,36 @@ class Server {
     Turn resumed;
     Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
     forget_evicted();
-    const bool cold_skipped = unspill(f.rq, prompt, f.rq.spans, true, resume);
+    if (Io::cancelled(f.rq)) return ended(f, fe::kCancelled);
+    const bool sparse_mask = !f.rq.spans.empty() && !f.rq.span_present.empty();
+    int max_omitted_end = 0;
+    if (!resume && sparse_mask) {
+      if (f.rq.span_present.size() != f.rq.spans.size()) die("serve: span_present size mismatch");
+      for (size_t i = 0; i < f.rq.spans.size(); ++i) {
+        const fe::ImageSpan& sp = f.rq.spans[i];
+        if (!f.rq.span_present[i]) max_omitted_end = std::max(max_omitted_end, (int)(sp.start + sp.rows));
+      }
+      if (max_omitted_end > 0) {
+        // Rule out kNeedImages BEFORE unspill()/persist_slot() can drop or trim pre-existing session state.
+        Session* pre_s = find(h.session_id);
+        Session* pre_src = pre_s ? pre_s : (h.base_session_id ? find(h.base_session_id) : nullptr);
+        const uint32_t pre_mode = h.flags & (fe::kFlagGlp | fe::kFlagLoop);
+        if (!pre_src || pre_src->mode_flags != pre_mode) {
+          f.q = 0;
+          return ended(f, fe::kNeedImages);
+        }
+        const int pre_p =
+            clamp_image_prefix(std::min(lcp(pre_src->hist, prompt), n - 1), pre_src->img_spans, f.rq.spans);
+        const int pre_q = choose(*pre_src, pre_src->slot >= 0 && !m_.state_info(pre_src->h).on_disk, pre_p, n,
+                                 /*allow_disk=*/true, /*resume=*/false)
+                              .q;
+        if (pre_q < max_omitted_end) {
+          f.q = pre_q;
+          return ended(f, fe::kNeedImages);
+        }
+      }
+    }
+    const bool cold_skipped = unspill(f.rq, prompt, f.rq.spans, max_omitted_end == 0, resume);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);
@@ -2421,7 +2596,7 @@ class Server {
         if (!src) reuse_src = false;
       }
     }
-    if (s < 0) s = pick_slot(keep, need);
+    if (s < 0) s = pick_slot(keep, need, extra_bw);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
     if (reuse_src && m_.state_info(src->h).on_disk) {
@@ -2430,26 +2605,13 @@ class Server {
                     (unsigned long long)h.req_id);
       reuse_src = false;
     }
-    int p = reuse_src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
-    // Wave 11E: collision-free vision prefix guard — clamp common prefix before any differing image span (start/rows/hash)
-    if (reuse_src && (!src->img_spans.empty() || !f.rq.spans.empty())) {
-      const size_t ncmp = std::max(src->img_spans.size(), f.rq.spans.size());
-      for (size_t k = 0; k < ncmp; ++k) {
-        const bool ha = k < src->img_spans.size(), hb = k < f.rq.spans.size();
-        if (ha && hb && src->img_spans[k].start == f.rq.spans[k].start &&
-            src->img_spans[k].rows == f.rq.spans[k].rows && src->img_spans[k].hash == f.rq.spans[k].hash)
-          continue;
-        int cut = p;
-        if (ha) cut = std::min(cut, (int)src->img_spans[k].start);
-        if (hb) cut = std::min(cut, (int)f.rq.spans[k].start);
-        p = std::max(0, cut);
-        break;
-      }
-      for (const fe::ImageSpan& sp : f.rq.spans)
-        if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
-    }
+    int p = reuse_src ? clamp_image_prefix(std::min(lcp(src->hist, prompt), n - 1), src->img_spans, f.rq.spans) : 0;
     const Plan pl = reuse_src ? choose(*src, src_live, p, n, /*allow_disk=*/false, resume) : Plan{};
     const int q = pl.q;
+    int img_end = 0;
+    for (const fe::ImageSpan& sp : f.rq.spans)
+      if ((int)(sp.start + sp.rows) > q) img_end = std::max(img_end, (int)(sp.start + sp.rows));
+    bool clear_imgs = (img_end > 0);
     const int lvl = reuse_exact();
     const int src_pf = reuse_src ? src->pf : 0;  // WARM: the source's prefill frontier (S may be src: read it now)
     bool all_pf = true;                    // every row of this run went through the prefill path
@@ -2481,6 +2643,18 @@ class Server {
       std::printf("serve: req %llu restart: %s; reused %d (%s)\n", (unsigned long long)h.req_id, from, q, kHow[pl.how]);
     }
     if (Io::cancelled(f.rq)) return ended(f, fe::kCancelled);  // never mutate S or issue kStDrop/kCmdTokens for a cancelled request
+    if (sparse_mask) {
+      if (f.rq.span_present.size() != f.rq.spans.size()) die("serve: span_present size mismatch");
+      for (size_t i = 0; i < f.rq.spans.size(); ++i) {
+        const fe::ImageSpan& sp = f.rq.spans[i];
+        if ((int)(sp.start + sp.rows) > q && !f.rq.span_present[i]) {
+          if (resume) return ended(f, fe::kError);
+          std::printf("serve: req %llu need-images (span %zu [%u..%u) > q=%d)\n", (unsigned long long)h.req_id, i,
+                      sp.start, sp.start + sp.rows, q);
+          return ended(f, fe::kNeedImages);
+        }
+      }
+    }
     std::vector<StateOp> v;
     if (slot_[s] && slot_[s] != h.session_id) {  // the slot's session (a fork's base too) keeps its state in the store
       if (Session* y = find(slot_[s])) {
@@ -2598,20 +2772,15 @@ class Server {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
       }
-      bool need_imgs = false;
-      for (const fe::ImageSpan& sp : f.rq.spans)
-        if ((int)(sp.start + sp.rows) > q) { need_imgs = true; break; }
-      if (need_imgs) images(f.rq);
+      if (clear_imgs) images(f.rq, q);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
-    bool clear_imgs = false;
-    for (const fe::ImageSpan& sp : f.rq.spans)
-      if ((int)(sp.start + sp.rows) > q) { clear_imgs = true; break; }
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
     int pos = q;
     model::SampleOut first{};
     int first_row = 0;
     bool cancelled = false;
+    bool ops_gpu_captured = false;
     // Wave 4D: For a CED prefill whose latest snap_every multiple is >256 tokens behind n, schedule one
     // encoder-only tail snapshot near (n - 192) & ~1 on whichever chunk contains it. Slashes shared-system-prompt
     // agentic re-prefill (e.g. 753 -> 185 tokens) and recovers prefix reuse on repeated even-length prompts,
@@ -2635,8 +2804,9 @@ class Server {
         break;
       }
       read_live_pd_yield(pf_yield_chunk, pf_yield_steps, pf_admit_max_tok);
-      const bool want_yield = !resume && !clear_imgs && (pf_yield_chunk > 0 && !rot_.empty());
-      const bool want_admit_cfg = !resume && !clear_imgs && pf_admit_max_tok > 0;
+      const bool yield_cfg = allow_yield && !resume && !clear_imgs;
+      const bool want_yield = yield_cfg && (pf_yield_chunk > 0 && !rot_.empty());
+      const bool want_admit_cfg = yield_cfg && pf_admit_max_tok > 0;
       const int eff_chunk = (want_yield || want_admit_cfg) && pf_yield_chunk > 0 ? pf_yield_chunk : o_.prefill_rows;
       const int chunk_cap = std::min(o_.prefill_rows, std::max(std::max(256, o_.small_rows + 1), eff_chunk));
       if (first_chunk && ced) S->dec_lo = kNever;  // until the replay has run
@@ -2694,9 +2864,21 @@ class Server {
         S->w = std::max(S->w, pos + R);
       }
       wd_.started = 0;
+      if (!last && !ops_gpu_captured) {  // !last already drained; capture before mid-prefill admit/yield can overwrite marks
+        tu.ops_gpu_ms = m_.mark_ms(0, 1);
+        ops_gpu_captured = true;
+      }
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
-      if (!last && !resume && !clear_imgs && !cancelled) {
+      if (clear_imgs && pos >= img_end) {
+        Cmd ic{};
+        ic.op = kCmdImages;
+        ic.n = 0;
+        issue(ic);
+        m_.set_images(0, nullptr, nullptr, nullptr);
+        clear_imgs = false;
+      }
+      if (!last && yield_cfg && !cancelled) {
         if (Io::cancelled(f.rq)) {
           cancelled = true;
           break;
@@ -2711,8 +2893,16 @@ class Server {
           }
           drain_admissible_wait(std::min<int>((int)slot_.size(), model::ops::kMaxSess));
           const int eff_admit = std::min(pf_admit_max_tok, std::min(batch_prefill_opts().max_len, m_.prefill_cap()));
+          bool admitted = false;
           if (eff_admit > 0 && !ready_.empty()) {
-            try_batch_start(eff_admit, /*min_n=*/1, /*pin_sid=*/h.session_id, /*max_total_tok=*/eff_admit);
+            if (try_batch_start(eff_admit, /*min_n=*/1, /*pin_sid=*/h.session_id, /*max_total_tok=*/eff_admit))
+              admitted = true;
+            else if (try_admit_short_warm(eff_admit, /*pin_sid=*/h.session_id))
+              admitted = true;
+          }
+          if (admitted) {
+            S = find(h.session_id);
+            if (!S || S->slot != s) die("serve: pinned prefill session lost after mid-prefill admit");
           }
         }
         // Tier 2A: deterministic speculative decode burst (full DSpark/CopySam drafting, c.ahead=1)
@@ -2810,7 +3000,7 @@ class Server {
     tokens(f.rq, first, first_row);
     f.out.push_back(tok0);
     drain();
-    tu.ops_gpu_ms = m_.mark_ms(0, 1);
+    if (!ops_gpu_captured) tu.ops_gpu_ms = m_.mark_ms(0, 1);
     if (tu.pending) tu.add_split(m_);  // the last chunk's
     tu.tail_ms = 1e3 * (now_s() - t_first);
     // the window snapshot at the prompt's end (a first run's): a later request that keeps the prompt but
@@ -2837,22 +3027,64 @@ class Server {
     return true;
   }
 
-  // Vision: rq's spans and rows to every rank (kCmdImages), for the prefill chunks that follow.
-  void images(const Request& rq) {
+  // Vision: rq's spans and rows to every rank (kCmdImages), for the prefill chunks that follow. Only spans
+  // whose rows extend past restart point q are sent (sparse submits may omit rows at/before q).
+  void images(const Request& rq, int q) {
     const double t0 = now_s();
+    std::vector<fe::ImageSpan> need_spans;
+    std::vector<std::pair<size_t, size_t>> slices;  // (row offset in rq.img, rows)
+    size_t row_off = 0, total_need_rows = 0;
+    for (size_t i = 0; i < rq.spans.size(); ++i) {
+      const bool present = rq.span_present.empty() || rq.span_present[i] != 0;
+      const bool needed = (int)(rq.spans[i].start + rq.spans[i].rows) > q;
+      if (needed) {
+        if (!present) die("serve: missing image rows past q");
+        need_spans.push_back(rq.spans[i]);
+        slices.emplace_back(row_off, (size_t)rq.spans[i].rows);
+        total_need_rows += rq.spans[i].rows;
+      }
+      if (present) row_off += rq.spans[i].rows;
+    }
+    const size_t total_present_rows = row_off;
+    if (need_spans.empty()) {
+      Cmd c{};
+      c.op = kCmdImages;
+      c.n = 0;
+      issue(c);
+      m_.set_images(0, nullptr, nullptr, nullptr);
+      return;
+    }
+    bool contiguous = slices[0].first == 0;
+    for (size_t k = 1; contiguous && k < slices.size(); ++k)
+      if (slices[k].first != slices[k - 1].first + slices[k - 1].second) contiguous = false;
+    if (contiguous) contiguous = slices.back().first + slices.back().second == total_present_rows;
+    std::vector<uint16_t> sub_img;
+    const uint16_t* data = nullptr;
+    if (contiguous && total_need_rows == total_present_rows) {
+      data = rq.img.data();
+    } else {
+      sub_img.resize(total_need_rows * fe::kImageDim);
+      size_t dst = 0;
+      for (const auto& sl : slices) {
+        const size_t elems = sl.second * fe::kImageDim;
+        std::memcpy(sub_img.data() + dst, rq.img.data() + sl.first * fe::kImageDim, elems * 2);
+        dst += elems;
+      }
+      data = sub_img.data();
+    }
     Cmd c{};
     c.op = kCmdImages;
-    c.n = (int)rq.spans.size();
+    c.n = (int)need_spans.size();
     issue(c);
-    std::vector<int32_t> lh(2 * rq.spans.size());
-    for (size_t i = 0; i < rq.spans.size(); ++i)
-      lh[i] = (int32_t)rq.spans[i].start, lh[rq.spans.size() + i] = (int32_t)(rq.spans[i].start + rq.spans[i].rows);
+    std::vector<int32_t> lh(2 * need_spans.size());
+    for (size_t i = 0; i < need_spans.size(); ++i)
+      lh[i] = (int32_t)need_spans[i].start, lh[need_spans.size() + i] = (int32_t)(need_spans[i].start + need_spans[i].rows);
     bcast_payload(ring_, lh.data(), lh.size() * 4, 0);
-    // Zero-copy image broadcast (avoids cloning up to 400 MiB of vision embeddings on rank 0).
-    bcast_payload_send(ring_, rq.img.data(), rq.img.size() * 2);
-    m_.set_images(c.n, lh.data(), lh.data() + c.n, rq.img.data());
-    std::printf("serve: req %llu images: %d spans, %zu rows, sent to every rank in %.1f ms\n",
-                (unsigned long long)rq.h.req_id, c.n, rq.img.size() / fe::kImageDim, 1e3 * (now_s() - t0));
+    // Zero-copy image broadcast when the selected slices are contiguous from offset 0.
+    bcast_payload_send(ring_, data, total_need_rows * fe::kImageDim * 2);
+    m_.set_images(c.n, lh.data(), lh.data() + c.n, data);
+    std::printf("serve: req %llu images: %d/%zu spans, %zu rows, sent to every rank in %.1f ms\n",
+                (unsigned long long)rq.h.req_id, c.n, rq.spans.size(), total_need_rows, 1e3 * (now_s() - t0));
   }
 
   bool ended(Flight& f, uint32_t why) {
@@ -2926,9 +3158,9 @@ class Server {
   // first, its state goes to the store); else, with time-slicing, the slot of the paused request whose turn
   // comes last (small slots first, and never evicting an in-flight scarce big session to NVMe). Never the
   // slot of a session in `keep`. -1: none.
-  int pick_slot(const std::set<uint64_t>& keep, int need = 0) const {
+  int pick_slot(const std::set<uint64_t>& keep, int need = 0, bool extra_bw = false) const {
     const int ns = (int)slot_.size();
-    const bool protect_big = !needs_big_slot(need) && big_waiting();
+    const bool protect_big = !needs_big_slot(need) && (extra_bw || big_waiting());
     for (int sz = 0; sz < 2; ++sz) {
       if (sz == 1 && protect_big) break;
       for (int s = 0; s < ns; ++s)
@@ -3452,6 +3684,26 @@ class Server {
     const fe::SubmitHeader& h = f.rq.h;
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run
     flying_.erase(h.session_id);
+    if (why == fe::kNeedImages) {  // sparse image submit omitted rows past q: answer, leave pre-existing state untouched
+      done(f.rq, fe::kNeedImages, (uint32_t)f.q, 0, f.t_start, 0, "omitted image rows needed past restart point", 0);
+      Io::forget(f.rq);
+      if (later_.erase(h.session_id)) release(h.session_id);
+      for (auto it = held_.begin(); it != held_.end();)  // the session's held requests go on, in order
+        if (it->h.session_id == h.session_id) ready_.push_back(std::move(*it)), it = held_.erase(it);
+        else ++it;
+      return;
+    }
+    if (why == fe::kError) {  // sparse vision session state lost during resume: drop only this flight's broken session
+      done(f.rq, fe::kError, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first,
+           "sparse vision session state lost during resume", 0);
+      Io::forget(f.rq);
+      later_.erase(h.session_id);
+      release(h.session_id);
+      for (auto it = held_.begin(); it != held_.end();)  // the session's held requests go on, in order
+        if (it->h.session_id == h.session_id) ready_.push_back(std::move(*it)), it = held_.erase(it);
+        else ++it;
+      return;
+    }
     const bool released = later_.erase(h.session_id) > 0;  // the front-end let it go meanwhile
     forget_evicted();
     Session* S = (h.flags & fe::kFlagKeep) && !released ? find(h.session_id) : nullptr;

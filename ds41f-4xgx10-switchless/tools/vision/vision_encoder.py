@@ -37,6 +37,7 @@ import tempfile
 import threading
 import time
 import warnings
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -61,6 +62,21 @@ p.add_argument("--max-bytes", type=int, default=32 << 20)  # per fetched image
 p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
+
+
+def _default_cache_mib():
+    v = os.environ.get("VISION_CACHE_MIB")
+    if v is None:
+        return 2048
+    try:
+        return max(0, int(v))
+    except ValueError:
+        if v != "":
+            print(f"warning: invalid VISION_CACHE_MIB={v!r}; defaulting to 2048", file=sys.stderr, flush=True)
+        return 2048
+
+
+p.add_argument("--cache-mib", type=int, default=_default_cache_mib())
 a = p.parse_args()
 
 sys.path.insert(0, os.path.join(a.model, "inference"))
@@ -97,6 +113,30 @@ _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
 _last = time.time()
+
+# Bounded LRU cache of encoded image spans, keyed by the full SHA-256 of the raw image bytes.
+# _cache_lock is a leaf lock: never acquire _lock inside it, and never do PIL/CUDA work under it.
+_cache = OrderedDict()
+_cache_bytes = 0
+_cache_max_bytes = max(0, a.cache_mib) << 20
+_cache_lock = threading.Lock()
+_cache_hits = 0
+_cache_misses = 0
+
+
+def _cache_clear():
+    global _cache_bytes, _cache_hits, _cache_misses
+    with _cache_lock:
+        _cache.clear()
+        _cache_bytes = 0
+        _cache_hits = 0
+        _cache_misses = 0
+
+
+def _cache_stats():
+    with _cache_lock:
+        return {"hits": _cache_hits, "misses": _cache_misses, "entries": len(_cache),
+                "bytes": _cache_bytes, "max_bytes": _cache_max_bytes}
 
 
 def log(*x):
@@ -515,6 +555,7 @@ def row_limit(req):
 
 
 def handle(req):
+    global _cache_bytes, _cache_hits, _cache_misses
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
@@ -525,21 +566,73 @@ def handle(req):
         t0 = time.time()
         # Fetch and CPU preprocessing happen OUTSIDE _lock: only the GPU forward pass is serialized.
         raw = fetch(r, deadline=deadline)
+        digest = hashlib.sha256(raw).digest()
+        hash64 = int.from_bytes(digest[:8], "little")
+        hit = None
+        if _cache_max_bytes > 0:
+            with _cache_lock:
+                if digest in _cache:
+                    _cache.move_to_end(digest)
+                    hit = _cache[digest]
+                    _cache_hits += 1
+        if hit is not None:
+            rows, cached_hash64, g, blob = hit
+            total += rows
+            if total > limit:  # enforce the cap identically on a cache hit, before emitting anything
+                raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                  % (limit, k, len(recs), total))
+            ms = 1e3 * (time.time() - t0)
+            blobs.append(blob)
+            out.append({"rows": rows, "hash": cached_hash64, "grid": g, "ms": round(ms, 1),
+                        "bytes": len(raw), "cached": True})
+            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms [cache hit]")
+            continue
         patches, types, grid = measure(raw)
         total += types.numel()
         if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
             raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                               % (limit, k, len(recs), total))
+        cached_entry = None
         with _lock:
-            span, g = encode(patches, types, grid)
-        assert span.shape[0] == types.numel(), (span.shape, types.numel())
-        torch.cuda.synchronize()
+            if _cache_max_bytes > 0:
+                with _cache_lock:  # double-check: another thread may have populated this digest meanwhile
+                    if digest in _cache:
+                        _cache.move_to_end(digest)
+                        cached_entry = _cache[digest]
+                        _cache_hits += 1
+            if cached_entry is not None:
+                rows, cached_hash64, g, blob = cached_entry
+                if rows != types.numel():
+                    raise AssertionError("cached rows %d != measured rows %d" % (rows, types.numel()))
+            else:
+                span, g = encode(patches, types, grid)
+                assert span.shape[0] == types.numel(), (span.shape, types.numel())
+                torch.cuda.synchronize()
+                rows = span.shape[0]
+                blob = span.view(torch.int16).cpu().numpy().tobytes()
+                if _cache_max_bytes > 0:
+                    with _cache_lock:
+                        _cache_misses += 1
+                        if len(blob) <= _cache_max_bytes:
+                            old = _cache.pop(digest, None)
+                            if old is not None:
+                                _cache_bytes -= len(old[3])
+                            while _cache_bytes + len(blob) > _cache_max_bytes and _cache:
+                                _, (_, _, _, old_blob) = _cache.popitem(last=False)
+                                _cache_bytes -= len(old_blob)
+                            _cache[digest] = (rows, hash64, g, blob)
+                            _cache_bytes += len(blob)
         ms = 1e3 * (time.time() - t0)
-        blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-        h = hashlib.sha256(raw).digest()
-        out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
-                    "bytes": len(raw)})
-        log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
+        if cached_entry is not None:
+            rows, cached_hash64, g, blob = cached_entry
+            blobs.append(blob)
+            out.append({"rows": rows, "hash": cached_hash64, "grid": g, "ms": round(ms, 1),
+                        "bytes": len(raw), "cached": True})
+            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms [cache hit]")
+        else:
+            blobs.append(blob)
+            out.append({"rows": rows, "hash": hash64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
+            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
     return out, b"".join(blobs)
 
 

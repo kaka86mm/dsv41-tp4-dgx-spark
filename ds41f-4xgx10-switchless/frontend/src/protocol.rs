@@ -27,6 +27,9 @@ pub const FLAG_KEEP: u32 = 2;
 pub const FLAG_LOGPROBS: u32 = 4;
 /// vision: the image part (vision::payload) follows prompt[]
 pub const FLAG_IMAGES: u32 = 8;
+/// vision: the image part is sparse (vision::payload_sparse): spans, present mask, then only the
+/// present images' rows. Valid only together with FLAG_IMAGES.
+pub const FLAG_IMAGES_SPARSE: u32 = 256;
 /// copy drafts: the client's `prediction` as token ids after prompt[], their count in the header's
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
@@ -45,6 +48,7 @@ pub enum DoneReason {
     Cancelled = 2,
     Context = 3,
     Error = 4,
+    NeedImages = 5,
 }
 
 impl DoneReason {
@@ -54,6 +58,8 @@ impl DoneReason {
             1 => DoneReason::Length,
             2 => DoneReason::Cancelled,
             3 => DoneReason::Context,
+            4 => DoneReason::Error,
+            5 => DoneReason::NeedImages,
             _ => DoneReason::Error,
         }
     }
@@ -297,6 +303,9 @@ impl Frame {
                 let stop_ids = r.u32s(n_stop)?;
                 let prompt = r.u32s(n_prompt)?;
                 let prediction = if flags & FLAG_PREDICTION != 0 { r.u32s(n_pred)? } else { Vec::new() };
+                if flags & FLAG_IMAGES_SPARSE != 0 && flags & FLAG_IMAGES == 0 {
+                    return Err("SUBMIT with FLAG_IMAGES_SPARSE but not FLAG_IMAGES".into());
+                }
                 // vision: the image part, taken only when it is laid out as rank 0 requires it
                 // (engine/server/serve.cpp): u32 n, n spans, then exactly the spans' rows
                 let images = if flags & FLAG_IMAGES != 0 {
@@ -305,7 +314,7 @@ impl Frame {
                     if !(1..=crate::vision::MAX_IMAGES).contains(&n) {
                         return Err(format!("SUBMIT with {n} images"));
                     }
-                    let mut rows = 0usize;
+                    let mut span_rows = Vec::with_capacity(n);
                     for _ in 0..n {
                         r.u32()?; // start
                         let span = r.u32()? as usize;
@@ -313,9 +322,34 @@ impl Frame {
                         if !(3..=crate::vision::MAX_IMAGE_ROWS).contains(&span) {
                             return Err(format!("SUBMIT with an image span of {span} rows"));
                         }
-                        rows += span;
+                        span_rows.push(span);
                     }
-                    r.bytes(rows * crate::vision::IMAGE_DIM * 2).map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
+                    if flags & FLAG_IMAGES_SPARSE != 0 {
+                        let mask_lo = r.u64()?;
+                        let mask_hi = r.u64()?;
+                        for i in n..128 {
+                            let bit = if i < 64 { (mask_lo >> i) & 1 } else { (mask_hi >> (i - 64)) & 1 };
+                            if bit != 0 {
+                                return Err(format!("SUBMIT sparse image mask has bit {i} set for {n} images"));
+                            }
+                        }
+                        let mut present_rows = 0usize;
+                        for (i, &rows) in span_rows.iter().enumerate() {
+                            let bit = if i < 64 { (mask_lo >> i) & 1 } else { (mask_hi >> (i - 64)) & 1 };
+                            if bit != 0 {
+                                present_rows += rows;
+                            }
+                        }
+                        let want = present_rows * crate::vision::IMAGE_DIM * 2;
+                        let remaining = r.p.len() - r.i;
+                        if remaining != want {
+                            return Err("SUBMIT: the sparse image rows do not match the present mask".into());
+                        }
+                        r.bytes(want)?;
+                    } else {
+                        let rows: usize = span_rows.iter().sum();
+                        r.bytes(rows * crate::vision::IMAGE_DIM * 2).map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
+                    }
                     Some(part[..part.len() - (r.p.len() - r.i)].to_vec())
                 } else {
                     None
@@ -631,5 +665,113 @@ mod tests {
         assert!(matches!(decoded, Frame::Submit(ref x) if x.images.is_none()));
         let with = Frame::Submit(Submit { flags: FLAG_IMAGES, ..s }).encode();
         assert!(with.len() > without.len());
+    }
+
+    #[test]
+    fn done_reason_need_images_roundtrip() {
+        assert_eq!(DoneReason::from_u32(5), DoneReason::NeedImages);
+        let d = Done {
+            req_id: 9,
+            reason: DoneReason::NeedImages,
+            prompt_tokens: 1,
+            cached_tokens: 2,
+            completion_tokens: 3,
+            queue_us: 4,
+            prefill_us: 5,
+            decode_us: 6,
+            prefilled_tokens: 7,
+            error: String::new(),
+        };
+        let b = Frame::Done(d.clone()).encode();
+        assert_eq!(u32::from_le_bytes(b[8 + 8..8 + 12].try_into().unwrap()), 5);
+        assert_eq!(Frame::decode(T_DONE, &b[8..], |_| 0).unwrap(), Frame::Done(d));
+    }
+
+    fn sparse_submit(prompt: Vec<u32>, images: Vec<u8>, flags: u32) -> Submit {
+        Submit {
+            req_id: 1,
+            session_id: 2,
+            base_session_id: 0,
+            seed: 0,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 8,
+            flags,
+            n_top_logprobs: 0,
+            prefix_hint: 0,
+            stop_ids: vec![1],
+            prompt,
+            images: Some(images),
+            prediction: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sparse_image_part_roundtrip() {
+        use crate::vision::{payload_sparse, IMAGE_DIM, IMAGE_TOKEN_ID};
+        let starts = [1u32, 5];
+        let rows = [3u32, 4];
+        let hashes = [11u64, 22];
+        let mut prompt = vec![0u32; 10];
+        prompt[1..4].fill(IMAGE_TOKEN_ID);
+        prompt[5..9].fill(IMAGE_TOKEN_ID);
+        let flags = FLAG_IMAGES | FLAG_IMAGES_SPARSE;
+        for (present, rb_len) in [
+            (vec![false, false], 0usize),
+            (vec![true, false], 3 * IMAGE_DIM * 2),
+            (vec![true, true], 7 * IMAGE_DIM * 2),
+        ] {
+            let rb: Vec<u8> = (0..rb_len).map(|i| (i % 251) as u8).collect();
+            let part = payload_sparse(&starts, &rows, &hashes, &present, &rb);
+            let s = sparse_submit(prompt.clone(), part.clone(), flags);
+            let b = Frame::Submit(s.clone()).encode();
+            let got = Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap();
+            assert_eq!(got, Frame::Submit(s.clone()));
+            assert_eq!(s.image_spans().unwrap(), vec![(1, 3, 11), (5, 4, 22)]);
+            let Frame::Submit(decoded) = got else { unreachable!() };
+            assert_eq!(decoded.images, Some(part));
+        }
+    }
+
+    fn raw_sparse(n: usize, mask_lo: u64, mask_hi: u64, row_len: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&(n as u32).to_le_bytes());
+        for i in 0..n {
+            v.extend_from_slice(&((i * 4) as u32).to_le_bytes());
+            v.extend_from_slice(&3u32.to_le_bytes());
+            v.extend_from_slice(&(i as u64).to_le_bytes());
+        }
+        v.extend_from_slice(&mask_lo.to_le_bytes());
+        v.extend_from_slice(&mask_hi.to_le_bytes());
+        v.extend_from_slice(&vec![0u8; row_len]);
+        v
+    }
+
+    #[test]
+    fn sparse_image_part_rejects_bad_masks_flags_and_lengths() {
+        let flags = FLAG_IMAGES | FLAG_IMAGES_SPARSE;
+        let dec = |s: Submit| Frame::decode(T_SUBMIT, &Frame::Submit(s).encode()[8..], |_| 0);
+        // sparse without FLAG_IMAGES
+        let mut s = sparse_submit(vec![0; 4], Vec::new(), FLAG_IMAGES_SPARSE);
+        assert!(dec(s.clone()).unwrap_err().contains("FLAG_IMAGES_SPARSE"));
+        // stray bits at n, 64 and 100
+        s = sparse_submit(vec![0; 4], raw_sparse(1, 1 << 1, 0, 0), flags);
+        assert!(dec(s).unwrap_err().contains("sparse image mask has bit 1"));
+        s = sparse_submit(vec![0; 4], raw_sparse(64, 0, 1, 0), flags);
+        assert!(dec(s).unwrap_err().contains("sparse image mask has bit 64"));
+        s = sparse_submit(vec![0; 4], raw_sparse(100, 0, 1 << 36, 0), flags);
+        assert!(dec(s).unwrap_err().contains("sparse image mask has bit 100"));
+        // wrong row byte lengths for n=1, span 3 rows
+        let want = 3 * crate::vision::IMAGE_DIM * 2;
+        s = sparse_submit(vec![0; 4], raw_sparse(1, 1, 0, want - 2), flags);
+        assert!(dec(s).unwrap_err().contains("sparse image rows do not match"));
+        s = sparse_submit(vec![0; 4], raw_sparse(1, 1, 0, want + 2), flags);
+        assert!(dec(s).unwrap_err().contains("sparse image rows do not match"));
+        s = sparse_submit(vec![0; 4], raw_sparse(1, 0, 0, 2), flags);
+        assert!(dec(s).unwrap_err().contains("sparse image rows do not match"));
+        // valid 0-present and 1-present still decode
+        assert!(dec(sparse_submit(vec![0; 4], raw_sparse(1, 0, 0, 0), flags)).is_ok());
+        assert!(dec(sparse_submit(vec![0; 4], raw_sparse(1, 1, 0, want), flags)).is_ok());
     }
 }
